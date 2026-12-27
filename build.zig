@@ -1,9 +1,9 @@
 const std = @import("std");
 
 pub fn build(b: *std.Build) void {
-    const optimize = b.standardOptimizeOption(.{
-        .preferred_optimize_mode = .ReleaseFast,
-    });
+    // Default to ReleaseFast (-O3) so bare-metal Pi 1 runs full-speed without extra flags.
+    const debug_mode = b.option(bool, "debug", "Build unoptimized Debug kernels") orelse false;
+    const optimize: std.builtin.OptimizeMode = if (debug_mode) .Debug else .ReleaseFast;
 
     // kernel.img — Raspberry Pi 1 (A/B/A+/B+) & Pi Zero / Zero W (BCM2835, ARM1176JZF-S ARMv6 + VFPv2)
     const rpi1_target = b.resolveTargetQuery(.{

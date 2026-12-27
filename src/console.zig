@@ -125,7 +125,7 @@ pub fn fillRect(
     }
 }
 
-pub fn drawCharScaled(
+pub fn drawCharScaledXY(
     buf: [*]volatile u32,
     pitch_u32: usize,
     fb_w: usize,
@@ -135,7 +135,8 @@ pub fn drawCharScaled(
     ch: u8,
     fg: u32,
     bg: ?u32,
-    scale: usize,
+    scale_x: usize,
+    scale_y: usize,
 ) void {
     const idx: usize = if (ch >= 32 and ch <= 126) ch - 32 else '?' - 32;
     const glyph = FONT8X8[idx];
@@ -147,20 +148,41 @@ pub fn drawCharScaled(
             const on = (bits & (@as(u8, 0x80) >> @intCast(gx))) != 0;
             const col: ?u32 = if (on) fg else bg;
             if (col) |c| {
-                const bx = x + gx * scale;
-                const by = y + gy * scale;
+                const bx = x + gx * scale_x;
+                const by = y + gy * scale_y;
                 var sy: usize = 0;
-                while (sy < scale) : (sy += 1) {
+                while (sy < scale_y) : (sy += 1) {
                     if (by + sy >= fb_h) break;
                     const row = buf + (by + sy) * pitch_u32;
                     var sx: usize = 0;
-                    while (sx < scale) : (sx += 1) {
+                    while (sx < scale_x) : (sx += 1) {
                         if (bx + sx >= fb_w) break;
                         row[bx + sx] = c;
                     }
                 }
             }
         }
+    }
+}
+
+pub fn drawStringXY(
+    buf: [*]volatile u32,
+    pitch_u32: usize,
+    fb_w: usize,
+    fb_h: usize,
+    x: usize,
+    y: usize,
+    text: []const u8,
+    fg: u32,
+    bg: ?u32,
+    scale_x: usize,
+    scale_y: usize,
+) void {
+    var cx = x;
+    for (text) |ch| {
+        if (cx + 8 * scale_x > fb_w) break;
+        drawCharScaledXY(buf, pitch_u32, fb_w, fb_h, cx, y, ch, fg, bg, scale_x, scale_y);
+        cx += 8 * scale_x;
     }
 }
 
@@ -176,12 +198,7 @@ pub fn drawString(
     bg: ?u32,
     scale: usize,
 ) void {
-    var cx = x;
-    for (text) |ch| {
-        if (cx + 8 * scale > fb_w) break;
-        drawCharScaled(buf, pitch_u32, fb_w, fb_h, cx, y, ch, fg, bg, scale);
-        cx += 8 * scale;
-    }
+    drawStringXY(buf, pitch_u32, fb_w, fb_h, x, y, text, fg, bg, scale, scale);
 }
 
 pub const Console = struct {
@@ -203,14 +220,14 @@ pub const Console = struct {
         };
     }
 
-    pub fn printLine(self: *Console, fg: u32, scale: usize, comptime fmt: []const u8, args: anytype) void {
+    pub fn printLine(self: *Console, fg: u32, scale_x: usize, comptime fmt: []const u8, args: anytype) void {
         var line_buf: [160]u8 = undefined;
         const text = std.fmt.bufPrint(&line_buf, fmt, args) catch line_buf[0..];
         hw.uartPuts(text);
         hw.uartPuts("\n");
 
-        if (self.fb.ok and self.cursor_y + 8 * scale + 3 <= self.fb.height) {
-            drawString(
+        if (self.fb.ok and self.cursor_y + 10 <= self.fb.height) {
+            drawStringXY(
                 self.buf,
                 self.pitch_u32,
                 self.fb.width,
@@ -220,30 +237,31 @@ pub const Console = struct {
                 text,
                 fg,
                 self.bg_color,
-                scale,
+                scale_x,
+                1,
             );
-            self.cursor_y += 8 * scale + 3;
+            self.cursor_y += 10;
         }
     }
 
     pub fn drawHeaderBar(self: *Console, title: []const u8) void {
         if (!self.fb.ok) return;
-        fillRect(self.buf, self.pitch_u32, self.fb.width, self.fb.height, 0, 0, self.fb.width, 32, 0xFF14_3A7A);
-        fillRect(self.buf, self.pitch_u32, self.fb.width, self.fb.height, 0, 32, self.fb.width, 2, 0xFF40_C8FF);
-        drawString(self.buf, self.pitch_u32, self.fb.width, self.fb.height, 14, 8, title, 0xFFFF_F080, null, 2);
-        self.cursor_y = 42;
+        fillRect(self.buf, self.pitch_u32, self.fb.width, self.fb.height, 0, 0, self.fb.width, 24, 0xFF14_3A7A);
+        fillRect(self.buf, self.pitch_u32, self.fb.width, self.fb.height, 0, 24, self.fb.width, 1, 0xFF40_C8FF);
+        drawStringXY(self.buf, self.pitch_u32, self.fb.width, self.fb.height, 16, 4, title, 0xFFFF_F080, null, 2, 2);
+        self.cursor_y = 30;
     }
 
     pub fn drawStatusFooter(self: *Console, y: usize, text: []const u8, progress_pct: u32) void {
         if (!self.fb.ok) return;
         const w = self.fb.width;
-        fillRect(self.buf, self.pitch_u32, w, self.fb.height, 14, y, w - 28, 30, 0xFF0A_1224);
-        drawString(self.buf, self.pitch_u32, w, self.fb.height, 16, y + 2, text, 0xFF80_FF90, 0xFF0A_1224, 1);
+        fillRect(self.buf, self.pitch_u32, w, self.fb.height, 14, y, w - 28, 22, 0xFF0A_1224);
+        drawStringXY(self.buf, self.pitch_u32, w, self.fb.height, 16, y + 1, text, 0xFF80_FF90, 0xFF0A_1224, 1, 1);
         // Progress bar
         const bar_x: usize = 16;
-        const bar_y: usize = y + 14;
+        const bar_y: usize = y + 12;
         const bar_w: usize = w - 32;
-        const bar_h: usize = 10;
+        const bar_h: usize = 6;
         fillRect(self.buf, self.pitch_u32, w, self.fb.height, bar_x, bar_y, bar_w, bar_h, 0xFF1E_2C48);
         const fill_w = (bar_w * @min(progress_pct, 100)) / 100;
         if (fill_w > 0) {

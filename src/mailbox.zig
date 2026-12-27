@@ -83,6 +83,42 @@ pub fn getClockMeasured(clk_id: u32) u32 {
     return mbox_buf[6];
 }
 
+pub fn getMaxClockRate(clk_id: u32) u32 {
+    mbox_buf[2] = 0x0003_0004; // Get max clock rate
+    mbox_buf[3] = 8;
+    mbox_buf[4] = 4;
+    mbox_buf[5] = clk_id;
+    mbox_buf[6] = 0;
+    mbox_buf[7] = 0;
+    if (!callProp(8)) return 0;
+    return mbox_buf[6];
+}
+
+pub fn setClockRate(clk_id: u32, rate_hz: u32) u32 {
+    mbox_buf[2] = 0x0003_8002; // Set clock rate
+    mbox_buf[3] = 12;
+    mbox_buf[4] = 12;
+    mbox_buf[5] = clk_id;
+    mbox_buf[6] = rate_hz;
+    mbox_buf[7] = 0; // Allow turbo voltage scaling
+    mbox_buf[8] = 0;
+    if (!callProp(9)) return 0;
+    return mbox_buf[6];
+}
+
+/// Bare-metal CPU/Core turbo governor: raises ARM (clk 3) and Core (clk 4)
+/// to their firmware-configured maximums from config.txt (e.g. 1000MHz / 500MHz).
+pub fn boostTurboClocks() void {
+    const max_arm = getMaxClockRate(3);
+    if (max_arm > 700_000_000) {
+        _ = setClockRate(3, max_arm);
+    }
+    const max_core = getMaxClockRate(4);
+    if (max_core > 250_000_000) {
+        _ = setClockRate(4, max_core);
+    }
+}
+
 pub const BoardInfo = struct {
     firmware_rev: u32,
     board_model: u32,

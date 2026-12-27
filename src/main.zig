@@ -11,11 +11,17 @@ extern const __kernel_end: u8;
 extern const __dma_start: u8;
 extern const __dma_end: u8;
 
-// Static in-place DemoEngine & render buffer (zero heap allocation!)
+// Static in-place DemoEngine & Amiga AGA HIRES 640x256 render buffer (zero heap!)
+// Centered inside an 864x256 16:9 framebuffer -> VideoCore HVS hardware-scales to 1080p50
+// with exact 4:3 aspect ratio and pure OLED black side pillars on LG CX.
 var demo_engine: engine.DemoEngine = undefined;
-const RENDER_W: usize = 320;
-const RENDER_H: usize = 240;
-var render_buf: [RENDER_W * RENDER_H]u32 align(16) = undefined;
+const FB_W: u32 = 864;
+const FB_H: u32 = 256;
+const RENDER_W: usize = 640;
+const RENDER_H: usize = 256;
+const HUD_H: usize = 10;
+
+var render_buf: [RENDER_W * RENDER_H]u32 align(32) = undefined;
 var silent_audio_step_buf: [engine.AUDIO_SAMPLES_PER_VBL * 2]i16 = undefined;
 var audio_dev: hdmi_audio.HdmiAudio = .{};
 
@@ -30,241 +36,184 @@ fn mixEngineAudio(eng: *engine.DemoEngine, out: []i16) void {
     eng.mixAudio(out);
 }
 
-/// Fast 2x integer upscale from 320x240 render_buf into centered 640x480 4:3 viewport
-/// inside the 16:9 framebuffer (pure OLED black side pillars on LG CX!).
-fn blit2x(
+/// Fast burst copy of 640x256 rendered frame into centered 4:3 window of 864x256 framebuffer.
+/// Uses non-volatile @memcpy so LLVM emits 32-byte LDMIA/STMIA bursts into write-combining FB.
+fn blitCentered(
     src: [*]const u32,
-    dst: [*]volatile u32,
+    dst_arm_addr: usize,
     pitch_u32: usize,
     dst_w: usize,
     dst_h: usize,
     hud_h: usize,
 ) void {
-    const view_w = @min(RENDER_W * 2, dst_w);
+    const view_w = @min(RENDER_W, dst_w);
     const x_off = (dst_w - view_w) / 2;
-    const start_src_y = hud_h / 2;
-    const max_src_y = @min(RENDER_H, dst_h / 2);
-    const max_src_x = view_w / 2;
+    const max_y = @min(RENDER_H, dst_h);
+    const dst: [*]u32 = @ptrFromInt(dst_arm_addr);
 
-    var sy: usize = start_src_y;
-    while (sy < max_src_y) : (sy += 1) {
-        const srow = src + sy * RENDER_W;
-        const drow0 = dst + (sy * 2) * pitch_u32 + x_off;
-        const drow1 = dst + (sy * 2 + 1) * pitch_u32 + x_off;
-        var sx: usize = 0;
-        while (sx < max_src_x) : (sx += 1) {
-            const px = srow[sx];
-            const dx = sx * 2;
-            drow0[dx] = px;
-            drow0[dx + 1] = px;
-            drow1[dx] = px;
-            drow1[dx + 1] = px;
-        }
+    var y: usize = hud_h;
+    while (y < max_y) : (y += 1) {
+        const srow = src[y * RENDER_W ..][0..view_w];
+        const drow = dst[y * pitch_u32 + x_off ..][0..view_w];
+        @memcpy(drow, srow);
     }
 }
 
-fn drawLiveHud(
+fn drawCompactHud(
     dst: [*]volatile u32,
     pitch_u32: usize,
     fb_w: usize,
     fb_h: usize,
-    board_short: []const u8,
+    arm_mhz: u32,
     fps_x10: u32,
     render_us: u32,
+    blit_us: u32,
     vbl: u64,
     sw: u16,
     stage_label: []const u8,
 ) void {
-    const hud_h: usize = 24;
-    console_mod.fillRect(dst, pitch_u32, fb_w, fb_h, 0, 0, fb_w, hud_h, 0xFF0A_1224);
-    console_mod.fillRect(dst, pitch_u32, fb_w, fb_h, 0, hud_h - 1, fb_w, 1, 0xFF30_90E0);
+    console_mod.fillRect(dst, pitch_u32, fb_w, fb_h, 0, 0, fb_w, HUD_H, 0xFF0A_1224);
+    console_mod.fillRect(dst, pitch_u32, fb_w, fb_h, 0, HUD_H - 1, fb_w, 1, 0xFF30_90E0);
 
-    var line1: [120]u8 = undefined;
-    const s1 = std.fmt.bufPrint(&line1, "REMO [{s}] {s} | {s}", .{
-        hw.KERNEL_NAME,
-        board_short,
-        stage_label,
-    }) catch line1[0..];
-    console_mod.drawString(dst, pitch_u32, fb_w, fb_h, 6, 3, s1, 0xFFFF_E870, 0xFF0A_1224, 1);
-
-    var line2: [120]u8 = undefined;
-    const s2 = std.fmt.bufPrint(
-        &line2,
-        "FPS:{d}.{d} REN:{d}.{d}ms VBL:{d} SYNC:${X:0>2}:{X:0>2} HDMI:{s} CH:{d} CB:{d} MAI:{X:0>4}",
+    var line: [120]u8 = undefined;
+    const text = std.fmt.bufPrint(
+        &line,
+        "REMO {d}MHz | FPS:{d}.{d} REN:{d}.{d}ms BLT:{d}.{d}ms | VBL:{d} ${X:0>2}:{X:0>2} | HDMI:{s} CH:{d} | {s}",
         .{
+            arm_mhz,
             fps_x10 / 10,
             fps_x10 % 10,
             render_us / 1000,
             (render_us % 1000) / 100,
+            blit_us / 1000,
+            (blit_us % 1000) / 100,
             vbl,
             sw >> 8,
             sw & 0xFF,
             @tagName(audio_dev.diag.status),
             audio_dev.diag.chunks_filled,
-            audio_dev.diag.dma_cb_cur,
-            audio_dev.diag.mai_ctl_after & 0xFFFF,
+            stage_label,
         },
-    ) catch line2[0..];
-    console_mod.drawString(dst, pitch_u32, fb_w, fb_h, 6, 13, s2, 0xFF70_F0FF, 0xFF0A_1224, 1);
+    ) catch line[0..];
+    console_mod.drawStringXY(dst, pitch_u32, fb_w, fb_h, 8, 1, text, 0xFF80_F4FF, 0xFF0A_1224, 1, 1);
 }
 
 export fn kernelMain(r0: u32, r1: u32, r2: u32, boot_cpsr: u32) callconv(.c) noreturn {
+    _ = r0;
+    _ = r1;
+    _ = r2;
     hw.uartInit();
-    hw.uartPuts("\n=== REMO BARE-METAL ZIG OS (NEXUS 7) ===\n");
+    hw.uartPuts("\n=== REMO v0.2 BARE-METAL ZIG OS (TURBO + HIRES 640x256) ===\n");
+
+    // Engage bare-metal Turbo Clock Governor (raises ARM/Core to config.txt max)
+    mailbox.boostTurboClocks();
 
     const midr = hw.readMidr();
     const board = mailbox.queryBoardInfo();
-    // 864x480 (16:9, 16-byte aligned) so 640x480 4:3 Nexus 7 renders unstretched with OLED black pillars!
-    const fb = mailbox.initFramebuffer(864, 480, true);
+    const fb = mailbox.initFramebuffer(FB_W, FB_H, true);
     const mmu_rep = mmu.enable(fb.arm_addr, fb.size);
 
     var con = console_mod.Console.init(fb);
-    con.drawHeaderBar("REMO OS v0.1 - BARE-METAL DEBUG");
+    con.drawHeaderBar("REMO OS v0.2 - TURBO HIRES 640x256");
 
     const board_name = mailbox.decodeBoardName(board.board_rev);
     const soc_name = mailbox.decodeSocName(board.board_rev);
     const cpu_name = hw.decodeCpuPart(midr);
+    const arm_mhz = board.clk_arm / 1_000_000;
 
-    // Section 1: CPU & Board Identity
-    con.printLine(0xFF40_C8FF, 1, "-- SYSTEM & CPU ---------------------------------------------------------", .{});
-    con.printLine(0xFFFF_FFFF, 1, "Kernel : {s}.img  Arch: {s}  Periph: 0x{X:0>8}", .{
-        hw.KERNEL_NAME,
-        if (hw.IS_ARMV7) "ARMv7-A (NEON)" else "ARMv6 (VFPv2)",
-        hw.PERIPH_BASE,
-    });
-    con.printLine(0xFFFF_FFFF, 1, "Board  : {s} ({s})  Rev: 0x{X:0>8}", .{
+    con.printLine(0xFFFF_FFFF, 1, "Board  : {s} ({s}) Rev=0x{X:0>8}  Kernel={s}.img", .{
         board_name,
         soc_name,
         board.board_rev,
+        hw.KERNEL_NAME,
     });
-    con.printLine(0xFFFF_FFFF, 1, "CPU    : {s}  MIDR: 0x{X:0>8}  CPSR: 0x{X:0>8}", .{
+    con.printLine(0xFFFF_FFFF, 1, "CPU    : {s}  MIDR=0x{X:0>8}  CPSR=0x{X:0>8}  Opt=ReleaseFast", .{
         cpu_name,
         midr,
         boot_cpsr,
     });
-    con.printLine(0xFFCC_DDFF, 1, "FW Rev : 0x{X:0>8}  Model: {d}  Serial: {X:0>8}{X:0>8}  BootR: {X}/{X}/{X}", .{
-        board.firmware_rev,
-        board.board_model,
-        board.serial_hi,
-        board.serial_lo,
-        r0,
-        r1,
-        r2,
-    });
-
-    // Section 2: Memory & MMU
-    con.printLine(0xFF40_C8FF, 1, "-- MEMORY, MMU & CACHES -------------------------------------------------", .{});
-    con.printLine(0xFFFF_FFFF, 1, "ARM RAM: {d} MB (0x{X:0>8})   VC RAM: {d} MB (0x{X:0>8})", .{
+    con.printLine(0xFF80_FF90, 1, "Turbo  : ARM={d}MHz  Core={d}MHz  ARM_RAM={d}MB  VC_RAM={d}MB", .{
+        arm_mhz,
+        board.clk_core / 1_000_000,
         board.arm_mem_size / (1024 * 1024),
-        board.arm_mem_base,
         board.vc_mem_size / (1024 * 1024),
-        board.vc_mem_base,
     });
-    con.printLine(0xFFCC_DDFF, 1, "Kernel : 0x{X:0>8}..0x{X:0>8} ({d} KB)  DMA: 0x{X:0>8}..0x{X:0>8}", .{
-        @intFromPtr(&__kernel_start),
-        @intFromPtr(&__kernel_end),
-        (@intFromPtr(&__kernel_end) - @intFromPtr(&__kernel_start)) / 1024,
-        @intFromPtr(&__dma_start),
-        @intFromPtr(&__dma_end),
-    });
-    con.printLine(0xFF80_FF90, 1, "MMU+L1 : SCTLR 0x{X:0>8} -> 0x{X:0>8}  (M={d} C={d} I={d} Z={d})", .{
+    con.printLine(0xFF80_FF90, 1, "MMU+L1 : SCTLR 0x{X:0>8} -> 0x{X:0>8} (M={d} C={d} I={d} Z={d})  Kernel={d}KB", .{
         mmu_rep.sctlr_before,
         mmu_rep.sctlr_after,
         (mmu_rep.sctlr_after >> 0) & 1,
         (mmu_rep.sctlr_after >> 2) & 1,
         (mmu_rep.sctlr_after >> 12) & 1,
         (mmu_rep.sctlr_after >> 11) & 1,
+        (@intFromPtr(&__kernel_end) - @intFromPtr(&__kernel_start)) / 1024,
     });
-
-    // Section 3: Clocks & Display
-    con.printLine(0xFF40_C8FF, 1, "-- CLOCKS & VIDEO -------------------------------------------------------", .{});
-    con.printLine(0xFFFF_FFFF, 1, "Clocks : ARM={d}MHz  Core={d}MHz  Pixel={d}kHz  PWM={d}kHz", .{
-        board.clk_arm / 1_000_000,
-        board.clk_core / 1_000_000,
-        board.clk_pixel / 1_000,
-        board.clk_pwm / 1_000,
-    });
-    con.printLine(0xFFFF_FFFF, 1, "Display: Native={d}x{d}  FB={d}x{d} (virtH={d}) {d}bpp pitch={d} ord={d}", .{
+    con.printLine(0xFFFF_FFFF, 1, "Video  : Native={d}x{d}  FB={d}x{d} (virtH={d}) 32bpp pitch={d} bus=0x{X:0>8}", .{
         board.disp_w,
         board.disp_h,
         fb.width,
         fb.height,
         fb.virt_height,
-        fb.depth,
         fb.pitch,
-        fb.pixel_order,
-    });
-    con.printLine(0xFFCC_DDFF, 1, "FB Addr: bus=0x{X:0>8} arm=0x{X:0>8} size={d} KB", .{
         fb.bus_addr,
-        fb.arm_addr,
-        fb.size / 1024,
     });
 
-    // Section 4: HDMI MAI Audio Probe & Init
-    con.printLine(0xFF40_C8FF, 1, "-- HDMI DIRECT AUDIO (MAI + DMA CH5 DREQ17) -----------------------------", .{});
+    // HDMI MAI Audio init
     const audio_ok = audio_dev.init(board.clk_pixel);
     const ad = &audio_dev.diag;
     con.printLine(
         if (audio_ok) 0xFF80_FF90 else 0xFFFF_9060,
         1,
-        "Status : {s}   CoreRev=0x{X:0>8}  SchedCtl=0x{X:0>8}",
-        .{ @tagName(ad.status), ad.core_rev, ad.sched_ctl },
+        "HDMI   : {s}  HSM={d}Hz  Pix={d}Hz  CTS={d}  PktStat=0x{X:0>4}  MAI=0x{X:0>4}",
+        .{
+            @tagName(ad.status),
+            ad.hsm_hz,
+            ad.pixel_hz,
+            ad.cts_reg,
+            ad.ram_pkt_stat_after & 0xFFFF,
+            ad.mai_ctl_after & 0xFFFF,
+        },
     );
-    con.printLine(0xFFFF_FFFF, 1, "PktRAM : cfg_pre=0x{X:0>8} cfg_post=0x{X:0>8} stat=0x{X:0>8}", .{
-        ad.ram_pkt_cfg_before,
-        ad.ram_pkt_cfg_after,
-        ad.ram_pkt_stat_after,
-    });
-    con.printLine(0xFFFF_FFFF, 1, "Clocks : HSM={d}Hz (ctl=0x{X:0>4} div=0x{X:0>6})  Pix={d}Hz", .{
-        ad.hsm_hz,
-        ad.cm_hsmctl & 0xFFFF,
-        ad.cm_hsmdiv & 0xFFFFFF,
-        ad.pixel_hz,
-    });
-    con.printLine(0xFFCC_DDFF, 1, "HDMIReg: MAI_SMP=0x{X:0>8} CRP=0x{X:0>8} CTS={d} MAI_CTL=0x{X:0>8}", .{
-        ad.mai_smp_reg,
-        ad.crp_cfg_reg,
-        ad.cts_reg,
-        ad.mai_ctl_after,
-    });
 
-    // Section 5: Nexus 7 Engine Init + Quick Benchmark
-    con.printLine(0xFF40_C8FF, 1, "-- NEXUS 7 ENGINE INIT --------------------------------------------------", .{});
+    // Initialize Nexus 7 engine and benchmark Part 1 & Part 2 Voxel at 640x256
     const t_init0 = hw.nowUs();
     demo_engine.initInPlace();
     const t_init_ms = (hw.nowUs() -% t_init0) / 1000;
 
-    // Benchmark 1 frame of Part 1 render at 320x240
-    const t_ren0 = hw.nowUs();
+    const t_p1_0 = hw.nowUs();
     demo_engine.stepVbl();
     demo_engine.render(&render_buf, RENDER_W, RENDER_H);
-    const t_ren_us = hw.nowUs() -% t_ren0;
-    // Reset cleanly back to $00:00 before launch
+    const t_p1_us = hw.nowUs() -% t_p1_0;
+
+    demo_engine.jumpToStage(.part2_voxel);
+    const t_p2_0 = hw.nowUs();
+    demo_engine.stepVbl();
+    demo_engine.render(&render_buf, RENDER_W, RENDER_H);
+    const t_p2_us = hw.nowUs() -% t_p2_0;
+
+    // Reset back to $00:00 before live launch
     demo_engine.initInPlace();
 
-    con.printLine(0xFF80_FF90, 1, "Engine : Ready in {d} ms (struct={d} KB)  Part1 320x240={d}.{d} ms/frame", .{
+    con.printLine(0xFFFF_F080, 1, "Nexus7 : Init={d}ms  Part1={d}.{d}ms  Voxel={d}.{d}ms  (640x256 HIRES PAL)", .{
         t_init_ms,
-        @sizeOf(engine.DemoEngine) / 1024,
-        t_ren_us / 1000,
-        (t_ren_us % 1000) / 100,
+        t_p1_us / 1000,
+        (t_p1_us % 1000) / 100,
+        t_p2_us / 1000,
+        (t_p2_us % 1000) / 100,
     });
 
-    // Hold diagnostic screen for 8 seconds so user can easily snap a photo,
-    // while streaming a 1s gentle HDMI test tone + showing live DMA progress!
-    const hold_us: u64 = 8_000_000;
+    // Brief 5-second diagnostic screen so user can snap a photo if desired
+    const hold_us: u64 = 5_000_000;
     const t_hold_start = hw.nowUs();
-    const footer_y: usize = @min(con.cursor_y + 8, fb.height - 36);
+    const footer_y: usize = @min(con.cursor_y + 10, fb.height - 26);
     var last_ui_us: u64 = 0;
 
     while (true) {
         const elapsed = hw.nowUs() -% t_hold_start;
         if (elapsed >= hold_us) break;
 
-        // First 1.2s: soft 440Hz HDMI test beep, then silence until demo starts
-        if (elapsed < 1_200_000) {
+        if (elapsed < 600_000) {
             audio_dev.pumpTestBeep();
         } else {
-            // Keep DMA running cleanly with silence
             audio_dev.pumpEngine(&demo_engine, struct {
                 fn silence(_: *engine.DemoEngine, out: []i16) void {
                     @memset(out, 0);
@@ -292,9 +241,8 @@ export fn kernelMain(r0: u32, r1: u32, r2: u32, boot_cpsr: u32) callconv(.c) nor
         }
     }
 
-    hw.uartPuts("=== LAUNCHING NEXUS 7 LIVE DEMO ===\n");
+    hw.uartPuts("=== LAUNCHING NEXUS 7 LIVE DEMO (640x256 HIRES) ===\n");
 
-    // --- LIVE NEXUS 7 DEMO LOOP (50 Hz PAL VBL) ---
     const pitch_u32: usize = @as(usize, fb.pitch) / 4;
     const double_buf = (fb.virt_height >= fb.height * 2);
     var cur_page: u32 = 0;
@@ -308,24 +256,48 @@ export fn kernelMain(r0: u32, r1: u32, r2: u32, boot_cpsr: u32) callconv(.c) nor
         hw.dsb();
     }
 
-    const pal_vbl_us: u64 = 20_000; // 50 Hz PAL
-    var next_vbl_us: u64 = hw.nowUs();
-    var fps_window_us: u64 = next_vbl_us;
+    // --- LIVE 50 Hz PAL DEMO LOOP WITH REAL-TIME VBL CATCH-UP SYNC ---
+    const pal_vbl_us: u64 = 20_000;
+    var last_tick_us: u64 = hw.nowUs();
+    var vbl_accum_us: u64 = pal_vbl_us; // Step first frame immediately
+    var fps_window_us: u64 = last_tick_us;
     var fps_frames: u32 = 0;
     var fps_x10: u32 = 500;
-    var last_render_us: u32 = @intCast(t_ren_us);
+    var last_render_us: u32 = @intCast(t_p1_us);
+    var last_blit_us: u32 = 0;
     var serial_tick: u32 = 0;
 
     while (true) {
-        // Pump HDMI audio continuously before & after render
+        // Keep HDMI audio DMA continuously topped up
         if (audio_dev.active) {
             audio_dev.pumpEngine(&demo_engine, mixEngineAudio);
-        } else {
-            // No HDMI audio hardware (e.g. QEMU/DVI): advance MOD sequencer 1 PAL tick
-            demo_engine.mixAudio(&silent_audio_step_buf);
         }
 
-        demo_engine.stepVbl();
+        // Wait until at least 1 PAL VBL (20ms) has elapsed since last step
+        while (true) {
+            const now = hw.nowUs();
+            vbl_accum_us +%= now -% last_tick_us;
+            last_tick_us = now;
+            if (vbl_accum_us >= pal_vbl_us) break;
+            if (audio_dev.active) {
+                audio_dev.pumpEngine(&demo_engine, mixEngineAudio);
+            }
+        }
+
+        // Step exact elapsed VBLs (catch up up to 4 VBLs if a complex stage >20ms)
+        var steps: u32 = 0;
+        while (vbl_accum_us >= pal_vbl_us and steps < 4) : (steps += 1) {
+            vbl_accum_us -= pal_vbl_us;
+            if (!audio_dev.active) {
+                // No HDMI audio (QEMU/DVI): step MOD sequencer in lockstep with PAL VBL
+                demo_engine.mixAudio(&silent_audio_step_buf);
+            }
+            demo_engine.stepVbl();
+        }
+        // Clamp excess lag after a huge spike so we don't spiral
+        if (vbl_accum_us > pal_vbl_us * 4) {
+            vbl_accum_us = 0;
+        }
 
         const r0_us = hw.nowUs();
         demo_engine.render(&render_buf, RENDER_W, RENDER_H);
@@ -337,18 +309,21 @@ export fn kernelMain(r0: u32, r1: u32, r2: u32, boot_cpsr: u32) callconv(.c) nor
         }
 
         if (fb.ok) {
+            const b0_us = hw.nowUs();
             const draw_page: u32 = if (double_buf) (1 - cur_page) else 0;
-            const dst = fb.backBuffer(draw_page);
+            const page_arm_addr = fb.arm_addr + @as(usize, draw_page) * @as(usize, fb.height) * @as(usize, fb.pitch);
+            const dst_vol: [*]volatile u32 = @ptrFromInt(page_arm_addr);
 
-            blit2x(&render_buf, dst, pitch_u32, fb.width, fb.height, 24);
-            drawLiveHud(
-                dst,
+            blitCentered(&render_buf, page_arm_addr, pitch_u32, fb.width, fb.height, HUD_H);
+            drawCompactHud(
+                dst_vol,
                 pitch_u32,
                 fb.width,
                 fb.height,
-                soc_name,
+                arm_mhz,
                 fps_x10,
                 last_render_us,
+                last_blit_us,
                 demo_engine.vbl_count,
                 demo_engine.syncWord(),
                 demo_engine.activePartLabel(),
@@ -359,43 +334,32 @@ export fn kernelMain(r0: u32, r1: u32, r2: u32, boot_cpsr: u32) callconv(.c) nor
                 cur_page = draw_page;
                 _ = mailbox.setVirtualOffset(0, cur_page * fb.height);
             }
+            last_blit_us = @intCast(hw.nowUs() -% b0_us);
         }
 
         fps_frames += 1;
-        const now = hw.nowUs();
-        const win_dt = now -% fps_window_us;
+        const now_fps = hw.nowUs();
+        const win_dt = now_fps -% fps_window_us;
         if (win_dt >= 1_000_000) {
             fps_x10 = @intCast((@as(u64, fps_frames) * 10_000_000) / win_dt);
             fps_frames = 0;
-            fps_window_us = now;
+            fps_window_us = now_fps;
 
             serial_tick += 1;
             if (serial_tick <= 5 or (serial_tick % 5 == 0)) {
-                var sbuf: [128]u8 = undefined;
-                const s = std.fmt.bufPrint(&sbuf, "LIVE: fps={d}.{d} ren={d}.{d}ms vbl={d} sync=${X:0>4} stage={s}\n", .{
+                var sbuf: [140]u8 = undefined;
+                const s = std.fmt.bufPrint(&sbuf, "LIVE: fps={d}.{d} ren={d}.{d}ms blt={d}.{d}ms vbl={d} sync=${X:0>4} {s}\n", .{
                     fps_x10 / 10,
                     fps_x10 % 10,
                     last_render_us / 1000,
                     (last_render_us % 1000) / 100,
+                    last_blit_us / 1000,
+                    (last_blit_us % 1000) / 100,
                     demo_engine.vbl_count,
                     demo_engine.syncWord(),
                     demo_engine.activePartLabel(),
                 }) catch sbuf[0..];
                 hw.uartPuts(s);
-            }
-        }
-
-        // Wait until next 50Hz PAL VBL tick while keeping HDMI DMA fed
-        next_vbl_us +%= pal_vbl_us;
-        const after_us = hw.nowUs();
-        if (after_us > next_vbl_us + 100_000) {
-            // Avoid spiral of death if a heavy stage ran >50ms
-            next_vbl_us = after_us;
-        } else {
-            while (hw.nowUs() < next_vbl_us) {
-                if (audio_dev.active) {
-                    audio_dev.pumpEngine(&demo_engine, mixEngineAudio);
-                }
             }
         }
     }
