@@ -230,12 +230,24 @@ pub const UsbEth = struct {
         hw.write32(GOTGCTL, hw.read32(GOTGCTL) & ~@as(u32, 1 << 10));
         flushFifos();
 
+        // Flush & halt all host channels cleanly (exact DWC2 two-pass sequence so CHDIS is never left latched!)
         var ch: u32 = 0;
         while (ch < 8) : (ch += 1) {
             var hcchar = hw.read32(hcReg(ch, HC_CHAR));
             hcchar &= ~@as(u32, HCCHAR_CHENA | HCCHAR_EPDIR_IN);
             hcchar |= HCCHAR_CHDIS;
             hw.write32(hcReg(ch, HC_CHAR), hcchar);
+        }
+        ch = 0;
+        while (ch < 8) : (ch += 1) {
+            var hcchar = hw.read32(hcReg(ch, HC_CHAR));
+            hcchar &= ~@as(u32, HCCHAR_EPDIR_IN);
+            hcchar |= HCCHAR_CHENA | HCCHAR_CHDIS;
+            hw.write32(hcReg(ch, HC_CHAR), hcchar);
+            var t: u32 = 0;
+            while ((hw.read32(hcReg(ch, HC_CHAR)) & HCCHAR_CHENA) != 0 and t < 50_000) : (t += 1) {
+                hw.delayUs(1);
+            }
             hw.write32(hcReg(ch, HC_INT), 0x3FFF);
             hw.write32(hcReg(ch, HC_INTMSK), 0);
         }

@@ -278,7 +278,7 @@ export fn kernelMain(r0: u32, r1: u32, r2: u32, boot_cpsr: u32) callconv(.c) nor
     const mmu_rep = mmu.enable(fb.arm_addr, fb.size);
 
     var con = console_mod.Console.init(fb);
-    con.drawHeaderBar("REMO OS v0.5 - USB HID + REMO-NET");
+    con.drawHeaderBar("REMO OS v0.6 - USB HID + REMO-NET");
 
     const board_name = mailbox.decodeBoardName(board.board_rev);
     const soc_name = mailbox.decodeSocName(board.board_rev);
