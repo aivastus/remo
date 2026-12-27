@@ -1,0 +1,299 @@
+//! REMOX BCM2836 Quad-Core SMP Bringup, ARMv7 Hardware Spinlocks & Per-Core Generic Timers.
+//! Gracefully degrades to single-core on Pi 1 (ARMv6).
+
+const std = @import("std");
+const hw = @import("hw.zig");
+const mmu = @import("mmu.zig");
+const sched = @import("sched.zig");
+
+pub const MAX_CORES: usize = if (hw.IS_ARMV7) 4 else 1;
+pub const SMP_PARK_STUB_ADDR: usize = 0x01F0_1000;
+
+// BCM2836 ARM Local Peripherals (0x4000_0000 on Pi 2B / Pi 3)
+const LOCAL_BASE: u32 = 0x4000_0000;
+const LOCAL_CONTROL: u32 = LOCAL_BASE + 0x00;
+const LOCAL_PRESCALER: u32 = LOCAL_BASE + 0x08;
+const CORE_TIMER_IRQCNTL_BASE: u32 = LOCAL_BASE + 0x40; // + core*4
+const CORE_IRQ_SOURCE_BASE: u32 = LOCAL_BASE + 0x60; // + core*4
+const MBOX3_SET_BASE: u32 = LOCAL_BASE + 0x8C; // + core*0x10
+const MBOX3_CLR_BASE: u32 = LOCAL_BASE + 0xCC; // + core*0x10
+
+// Uncached SMP handshake flags so Cores 0..3 stay coherent even before/after MMU toggle!
+var core_online_flags: [4]u32 align(32) linksection(".dma_uncached") = .{ 1, 0, 0, 0 };
+var core_park_req: u32 align(32) linksection(".dma_uncached") = 0;
+var core_parked_flags: [4]u32 align(32) linksection(".dma_uncached") = .{ 0, 0, 0, 0 };
+
+pub var online_core_count: u32 = 1;
+pub var timer_freq_hz: u32 = 19_200_000;
+pub var quantum_ticks: u32 = 192_000; // 10ms (100 Hz)
+
+/// Return current physical CPU core ID (0..3 on Pi 2B/3, always 0 on Pi 1).
+pub inline fn coreId() u32 {
+    if (!hw.IS_ARMV7) return 0;
+    const mpidr = asm volatile ("mrc p15, 0, %[r], c0, c0, 5"
+        : [r] "=r" (-> u32),
+    );
+    return mpidr & 3;
+}
+
+pub inline fn isCoreOnline(cid: usize) bool {
+    if (cid >= 4) return false;
+    return @atomicLoad(u32, &core_online_flags[cid], .acquire) != 0;
+}
+
+pub inline fn isParkRequested() bool {
+    return @atomicLoad(u32, &core_park_req, .acquire) != 0;
+}
+
+/// ARMv7 LDREX/STREX Hardware SpinLock with IRQ-save support (Dinosaur Book Ch. 6).
+pub const SpinLock = struct {
+    locked: u32 = 0,
+
+    pub fn lock(self: *SpinLock) void {
+        if (!hw.IS_ARMV7) return;
+        asm volatile (
+            \\1:
+            \\ldrex r1, [%[ptr]]
+            \\cmp   r1, #0
+            \\wfene
+            \\bne   1b
+            \\mov   r2, #1
+            \\strex r1, r2, [%[ptr]]
+            \\cmp   r1, #0
+            \\bne   1b
+            \\dmb   ish
+            :
+            : [ptr] "r" (&self.locked),
+            : .{ .r1 = true, .r2 = true, .cpsr = true, .memory = true }
+        );
+    }
+
+    pub fn unlock(self: *SpinLock) void {
+        if (!hw.IS_ARMV7) return;
+        asm volatile (
+            \\dmb   ish
+            \\mov   r1, #0
+            \\str   r1, [%[ptr]]
+            \\dsb   ish
+            \\sev
+            :
+            : [ptr] "r" (&self.locked),
+            : .{ .r1 = true, .memory = true }
+        );
+    }
+
+    pub fn lockIrqSave(self: *SpinLock) u32 {
+        if (!hw.IS_ARMV7) return 0;
+        const cpsr = asm volatile ("mrs %[r], cpsr"
+            : [r] "=r" (-> u32),
+        );
+        asm volatile ("cpsid i" ::: .{ .memory = true });
+        self.lock();
+        return cpsr;
+    }
+
+    pub fn unlockIrqRestore(self: *SpinLock, saved_cpsr: u32) void {
+        if (!hw.IS_ARMV7) return;
+        self.unlock();
+        if ((saved_cpsr & 0x80) == 0) {
+            asm volatile ("cpsie i" ::: .{ .memory = true });
+        }
+    }
+};
+
+/// Install REMOX ARMv7 Exception Vector Table into VBAR on the current core.
+pub fn installVectors() void {
+    if (!hw.IS_ARMV7) return;
+    const remox_vectors = @extern(*const u8, .{ .name = "remox_vectors" });
+    const vbar: u32 = @intFromPtr(remox_vectors);
+    asm volatile ("mcr p15, 0, %[v], c12, c0, 0"
+        :
+        : [v] "r" (vbar),
+        : .{ .memory = true }
+    );
+    hw.isb();
+}
+
+/// Enable the ARM Generic Physical Timer (CNTP) 100 Hz IRQ on the current core!
+pub fn initCoreTimer(cid: u32) void {
+    if (!hw.IS_ARMV7) return;
+    // Route Non-Secure Physical Timer IRQ (bit 1 = nCNTPNSIRQ) to this core's IRQ line
+    hw.write32(CORE_TIMER_IRQCNTL_BASE + cid * 4, 0x02);
+    // Program initial 10 ms countdown & enable CNTP_CTL (ENABLE=1, IMASK=0)
+    const ticks = quantum_ticks;
+    asm volatile (
+        \\mcr p15, 0, %[t], c14, c2, 0
+        \\mov r1, #1
+        \\mcr p15, 0, r1, c14, c2, 1
+        :
+        : [t] "r" (ticks),
+        : .{ .r1 = true, .memory = true }
+    );
+    hw.isb();
+}
+
+pub inline fn rearmCoreTimer() void {
+    if (!hw.IS_ARMV7) return;
+    const ticks = quantum_ticks;
+    asm volatile ("mcr p15, 0, %[t], c14, c2, 0"
+        :
+        : [t] "r" (ticks),
+        : .{ .memory = true }
+    );
+}
+
+pub inline fn disableCoreTimer(cid: u32) void {
+    if (!hw.IS_ARMV7) return;
+    asm volatile (
+        \\mov r1, #2
+        \\mcr p15, 0, r1, c14, c2, 1
+        ::: .{ .r1 = true, .memory = true }
+    );
+    hw.write32(CORE_TIMER_IRQCNTL_BASE + cid * 4, 0);
+}
+
+pub inline fn enableIrq() void {
+    if (!hw.IS_ARMV7) return;
+    asm volatile ("cpsie i" ::: .{ .memory = true });
+}
+
+pub inline fn disableIrq() void {
+    if (!hw.IS_ARMV7) return;
+    asm volatile ("cpsid i" ::: .{ .memory = true });
+}
+
+/// Read CNTFRQ (19.2 MHz on Pi 2B, 62.5 MHz on QEMU raspi2b) and configure 100 Hz quantum.
+pub fn initTimerFreq() void {
+    if (!hw.IS_ARMV7) return;
+    var frq = asm volatile ("mrc p15, 0, %[r], c14, c0, 0"
+        : [r] "=r" (-> u32),
+    );
+    if (frq == 0) frq = 19_200_000;
+    timer_freq_hz = frq;
+    quantum_ticks = frq / 100; // 100 Hz = 10 ms time slice!
+}
+
+/// Wake up Cores 1, 2, and 3 on BCM2836/2837 via Local Mailbox 3 + SEV!
+/// Returns total number of online cores (4 on Pi 2B / QEMU raspi2b, 1 on Pi 1).
+pub fn bootSecondaryCores() u32 {
+    if (!hw.IS_ARMV7) return 1;
+
+    // Reset uncached handshake flags via atomic release stores
+    @atomicStore(u32, &core_online_flags[0], 1, .release);
+    @atomicStore(u32, &core_online_flags[1], 0, .release);
+    @atomicStore(u32, &core_online_flags[2], 0, .release);
+    @atomicStore(u32, &core_online_flags[3], 0, .release);
+    @atomicStore(u32, &core_parked_flags[0], 0, .release);
+    @atomicStore(u32, &core_parked_flags[1], 0, .release);
+    @atomicStore(u32, &core_parked_flags[2], 0, .release);
+    @atomicStore(u32, &core_parked_flags[3], 0, .release);
+    @atomicStore(u32, &core_park_req, 0, .release);
+    hw.dsb();
+
+    const secondary_entry = @extern(*const u8, .{ .name = "secondary_entry" });
+    const entry_addr: u32 = @intFromPtr(secondary_entry);
+
+    // Kick Cores 1, 2, 3 via BCM2836 Mailbox 3 Set registers
+    var c: u32 = 1;
+    while (c < 4) : (c += 1) {
+        hw.write32(MBOX3_SET_BASE + c * 0x10, entry_addr);
+    }
+    hw.dsb();
+    asm volatile ("sev" ::: .{ .memory = true });
+
+    // Wait up to 250ms for all secondary cores to come online
+    const t0 = hw.nowUs();
+    while ((hw.nowUs() -% t0) < 250_000) {
+        if (@atomicLoad(u32, &core_online_flags[1], .acquire) != 0 and
+            @atomicLoad(u32, &core_online_flags[2], .acquire) != 0 and
+            @atomicLoad(u32, &core_online_flags[3], .acquire) != 0)
+        {
+            break;
+        }
+        hw.delayUs(500);
+    }
+
+    var count: u32 = 1;
+    if (@atomicLoad(u32, &core_online_flags[1], .acquire) != 0) count += 1;
+    if (@atomicLoad(u32, &core_online_flags[2], .acquire) != 0) count += 1;
+    if (@atomicLoad(u32, &core_online_flags[3], .acquire) != 0) count += 1;
+    online_core_count = count;
+    return count;
+}
+
+/// Safely park Cores 1..3 into the high-RAM stub (0x01F0_1000) before Core 0 hot-reloads a new kernel!
+pub fn parkSecondaryCoresForHotload() void {
+    if (!hw.IS_ARMV7) return;
+    if (online_core_count <= 1) return;
+
+    // 1. Copy position-independent parking stub to 0x01F0_1000 and clean to PoC
+    const s_start = @intFromPtr(@extern(*const u8, .{ .name = "smp_park_stub_start" }));
+    const s_end = @intFromPtr(@extern(*const u8, .{ .name = "smp_park_stub_end" }));
+    const s_len = s_end - s_start;
+    const src: [*]const u8 = @ptrFromInt(s_start);
+    const dst: [*]u8 = @ptrFromInt(SMP_PARK_STUB_ADDR);
+    @memcpy(dst[0..s_len], src[0..s_len]);
+
+    // Clean stub through L1+L2 to PoC
+    var a: usize = SMP_PARK_STUB_ADDR & ~@as(usize, 31);
+    while (a < SMP_PARK_STUB_ADDR + s_len + 64) : (a += 32) {
+        asm volatile ("mcr p15, 0, %[addr], c7, c10, 1"
+            :
+            : [addr] "r" (@as(u32, @truncate(a))),
+            : .{ .memory = true }
+        );
+    }
+    hw.dsb();
+
+    // 2. Signal secondary cores to park & wake them via SEV
+    @atomicStore(u32, &core_park_req, 1, .release);
+    hw.dsb();
+    asm volatile ("sev" ::: .{ .memory = true });
+
+    // 3. Wait up to 250ms for all online secondary cores to acknowledge parking
+    const t0 = hw.nowUs();
+    while ((hw.nowUs() -% t0) < 250_000) {
+        var all_done = true;
+        var c: usize = 1;
+        while (c < 4) : (c += 1) {
+            if (@atomicLoad(u32, &core_online_flags[c], .acquire) != 0 and
+                @atomicLoad(u32, &core_parked_flags[c], .acquire) == 0)
+            {
+                all_done = false;
+            }
+        }
+        if (all_done) break;
+        hw.delayUs(500);
+    }
+    // Brief grace delay so their last instruction enters the 0x01F0_1000 WFE loop
+    hw.delayMs(5);
+}
+
+/// Called from a secondary core when it sees park_req == 1. Never returns!
+pub fn enterParkStub(cid: u32) noreturn {
+    disableIrq();
+    disableCoreTimer(cid);
+    if (cid < 4) @atomicStore(u32, &core_parked_flags[cid], 1, .release);
+    hw.dsb();
+    const StubFn = *const fn () callconv(.c) noreturn;
+    const stub: StubFn = @ptrFromInt(SMP_PARK_STUB_ADDR);
+    stub();
+}
+
+/// Secondary core C/Zig bootstrap entry called from `secondary_entry` in start_v7.S.
+export fn secondaryCoreMain(cid: u32) callconv(.c) noreturn {
+    if (!hw.IS_ARMV7) while (true) {};
+
+    // 1. Join SMP cache coherency domain & enable MMU sharing Core 0's L1 page table!
+    mmu.enableSecondaryV7();
+    installVectors();
+
+    // 2. Announce online to Core 0
+    if (cid < 4) @atomicStore(u32, &core_online_flags[cid], 1, .release);
+    hw.dsb();
+    asm volatile ("sev" ::: .{ .memory = true });
+
+    // 3. Start per-core 100 Hz ARM Generic Physical Timer IRQ & enter REMOX scheduler!
+    initCoreTimer(cid);
+    sched.enterSecondaryScheduler(cid);
+}

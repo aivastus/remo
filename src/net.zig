@@ -5,6 +5,8 @@ const hw = @import("hw.zig");
 const usb_eth = @import("usb_eth.zig");
 const hotload = @import("hotload.zig");
 const log_mod = @import("log.zig");
+const sched = @import("sched.zig");
+const app_loader = @import("app_loader.zig");
 
 pub const REMO_UDP_PORT: u16 = 7777;
 pub const REMO_BEACON_PORT: u16 = 7778;
@@ -82,6 +84,7 @@ pub const NetStack = struct {
     ip_id: u16 = 1,
     udp_rx_count: u32 = 0,
     upload: UploadState = .{},
+    app_upload: UploadState = .{},
 
     rx_frame_buf: [1536]u8 = undefined,
     tx_frame_buf: [1536]u8 = undefined,
@@ -521,6 +524,104 @@ pub const NetStack = struct {
                 self.upload.active = false;
                 reply[4] = 0x93;
                 self.sendUdp(src_mac, self.ip, src_ip, REMO_UDP_PORT, src_port, reply[0..8]);
+                return .none;
+            },
+            0x20 => {
+                // REMOX PS: Dinosaur-book process table + 4-core SMP utilization!
+                reply[4] = 0xA0;
+                const txt = sched.formatPs(reply[8..]);
+                self.sendUdp(src_mac, self.ip, src_ip, REMO_UDP_PORT, src_port, reply[0 .. 8 + txt.len]);
+                return .none;
+            },
+            0x21 => {
+                // REMOX APPS: List installed live-updatable .rapp apps in RAM registry
+                reply[4] = 0xA1;
+                const txt = app_loader.formatAppList(reply[8..]);
+                self.sendUdp(src_mac, self.ip, src_ip, REMO_UDP_PORT, src_port, reply[0 .. 8 + txt.len]);
+                return .none;
+            },
+            0x22 => {
+                // REMOX RUN <app_name_or_slot>: Spawn installed .rapp on SMP Cores 1..3
+                reply[4] = 0xA2;
+                const pid = app_loader.launchByName(body);
+                std.mem.writeInt(u32, reply[8..12], pid, .little);
+                self.sendUdp(src_mac, self.ip, src_ip, REMO_UDP_PORT, src_port, reply[0..12]);
+                return .none;
+            },
+            0x23 => {
+                // REMOX KILL <pid:u32>: Terminate process cleanly
+                if (body.len < 4) return .none;
+                const pid = std.mem.readInt(u32, body[0..4], .little);
+                const ok = sched.killPid(pid);
+                reply[4] = 0xA3;
+                reply[8] = if (ok) 1 else 0;
+                self.sendUdp(src_mac, self.ip, src_ip, REMO_UDP_PORT, src_port, reply[0..9]);
+                return .none;
+            },
+            0x24 => {
+                // RAPP_BEGIN <total_size:u32> <crc32:u32> (live app install — ZERO reboot!)
+                if (body.len < 8) return .none;
+                const total_size = std.mem.readInt(u32, body[0..4], .little);
+                const exp_crc = std.mem.readInt(u32, body[4..8], .little);
+                if (total_size < 64 or total_size > app_loader.MAX_APP_SIZE) {
+                    reply[4] = 0xAF;
+                    self.sendUdp(src_mac, self.ip, src_ip, REMO_UDP_PORT, src_port, reply[0..8]);
+                    return .none;
+                }
+                self.app_upload = .{
+                    .active = true,
+                    .total_size = total_size,
+                    .expected_crc = exp_crc,
+                    .bytes_written = 0,
+                    .chunks_rx = 0,
+                    .last_rx_us = hw.nowUs(),
+                };
+                reply[4] = 0xA4;
+                std.mem.writeInt(u32, reply[8..12], total_size, .little);
+                self.sendUdp(src_mac, self.ip, src_ip, REMO_UDP_PORT, src_port, reply[0..12]);
+                return .none;
+            },
+            0x25 => {
+                // RAPP_CHUNK <offset:u32> <bytes...>
+                if (!self.app_upload.active or body.len < 4) return .none;
+                const off = std.mem.readInt(u32, body[0..4], .little);
+                const chunk = body[4..];
+                if (@as(u64, off) + chunk.len <= self.app_upload.total_size) {
+                    const dst = app_loader.stageSlice(self.app_upload.total_size);
+                    @memcpy(dst[off .. off + chunk.len], chunk);
+                    const end_off: u32 = off + @as(u32, @intCast(chunk.len));
+                    if (end_off > self.app_upload.bytes_written) self.app_upload.bytes_written = end_off;
+                    self.app_upload.chunks_rx +%= 1;
+                    self.app_upload.last_rx_us = hw.nowUs();
+                }
+                reply[4] = 0xA5;
+                std.mem.writeInt(u32, reply[8..12], off, .little);
+                self.sendUdp(src_mac, self.ip, src_ip, REMO_UDP_PORT, src_port, reply[0..12]);
+                return .none;
+            },
+            0x26 => {
+                // RAPP_COMMIT — verify CRC32 & hot-install into RAM App Registry (NO REBOOT!)
+                if (!self.app_upload.active) return .none;
+                const staged = app_loader.stageSlice(self.app_upload.total_size);
+                const actual_crc = hotload.crc32(staged);
+                self.app_upload.active = false;
+                if (actual_crc != self.app_upload.expected_crc) {
+                    reply[4] = 0xAF;
+                    std.mem.writeInt(u32, reply[8..12], actual_crc, .little);
+                    self.sendUdp(src_mac, self.ip, src_ip, REMO_UDP_PORT, src_port, reply[0..12]);
+                    return .none;
+                }
+                if (app_loader.installFromBytes(staged)) |slot| {
+                    reply[4] = 0xA6;
+                    reply[8] = @truncate(slot);
+                    reply[9] = @truncate(app_loader.apps[slot].version);
+                    const nm = app_loader.apps[slot].nameSlice();
+                    @memcpy(reply[10 .. 10 + nm.len], nm);
+                    self.sendUdp(src_mac, self.ip, src_ip, REMO_UDP_PORT, src_port, reply[0 .. 10 + nm.len]);
+                } else {
+                    reply[4] = 0xAE; // Invalid RAPP header
+                    self.sendUdp(src_mac, self.ip, src_ip, REMO_UDP_PORT, src_port, reply[0..8]);
+                }
                 return .none;
             },
             else => return .none,

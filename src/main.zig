@@ -11,6 +11,9 @@ const log_mod = @import("log.zig");
 const testcard = @import("testcard.zig");
 const desktop_mod = @import("desktop.zig");
 const usb_eth = @import("usb_eth.zig");
+const smp = @import("smp.zig");
+const sched = @import("sched.zig");
+const app_loader = @import("app_loader.zig");
 
 const OsMode = enum { desktop, nexus7, testcard };
 
@@ -307,8 +310,8 @@ noinline fn runDesktopLoop(
         }
 
         const now = hw.nowUs();
-        // Refresh System Inspector counters once per second even when idle
-        if (desk.dirty or (now -% last_refresh_us >= 1_000_000)) {
+        // Refresh SMP 4-Core CPU Bars & Process Table twice per second even when idle
+        if (desk.dirty or (now -% last_refresh_us >= 500_000)) {
             last_refresh_us = now;
             const dinfo: desktop_mod.DesktopInfo = .{
                 .board_name = board_name,
@@ -623,7 +626,7 @@ export fn kernelMain(r0: u32, r1: u32, r2: u32, boot_cpsr: u32) callconv(.c) nor
     _ = r1;
     _ = r2;
     hw.uartInit();
-    hw.uartPuts("\n=== REMO OS v0.12 ===\n");
+    hw.uartPuts("\n=== REMOX v1.0 (SMP + POSIX + RAPP) ===\n");
 
     // CRITICAL: Keep all pre-MMU code strictly 32-bit aligned (no std.fmt / memcpy before MMU is on!)
     mailbox.boostTurboClocks();
@@ -636,7 +639,7 @@ export fn kernelMain(r0: u32, r1: u32, r2: u32, boot_cpsr: u32) callconv(.c) nor
     _ = mmu.enable(vc_base, vc_size);
 
     // MMU + L1/L2 caches are now active — full Normal memory semantics (unaligned/NEON safe!)
-    log_mod.logFmt("=== REMO OS v0.12 - XEROX-INSPIRED DESKTOP + MARS ROVER ===", .{});
+    log_mod.logFmt("=== REMOX v1.0 - MULTICORE SMP + POSIX + XEROX DESKTOP ===", .{});
 
     const board_name = mailbox.decodeBoardName(board.board_rev);
     const cpu_name = hw.decodeCpuPart(midr);
@@ -644,11 +647,32 @@ export fn kernelMain(r0: u32, r1: u32, r2: u32, boot_cpsr: u32) callconv(.c) nor
     const core_mhz = board.clk_core / 1_000_000;
     const ram_mb = (board.arm_mem_size + board.vc_mem_size) / (1024 * 1024);
 
-    // Quick boot progress splash while USB + DHCP + Engine come up (~2 seconds!)
-    var con = console_mod.Console.init(boot_fb);
-    con.margin_x = 24;
-    con.drawHeaderBar("REMO OS v0.12 - BOOTING...");
+    // Fresh boot respects your LG CX OLED calibration (L=38 R=39 T=22 B=22 -> 640x360 /3 margins!)
+    var cal: testcard.CalibRect = .{ .left = 38, .right = 39, .top = 22, .bottom = 22 };
+    var con = console_mod.Console.initCalibrated(
+        boot_fb,
+        @intCast(@divTrunc(cal.left + 2, 3)),
+        @intCast(@divTrunc(cal.right + 2, 3)),
+        @intCast(@divTrunc(cal.top + 2, 3)),
+        @intCast(@divTrunc(cal.bottom + 2, 3)),
+    );
+    con.drawHeaderBar("REMOX v1.0 - SMP MULTICORE BOOT");
     con.printLine(0xFFFF_FFFF, 1, "Hardware : {s} | {s} @ {d}MHz (CPSR=0x{X:0>8})", .{ board_name, cpu_name, arm_mhz, boot_cpsr });
+    con.printLine(0xFF80_F4FF, 1, "Calib    : L={d} R={d} T={d} B={d} -> {d}x{d} OLED safe frame", .{
+        cal.left, cal.right, cal.top, cal.bottom, cal.activeW(), cal.activeH(),
+    });
+
+    // Wake up Cores 1, 2, 3 + install ARMv7 Exception Vectors + 100 Hz Preemptive Scheduler!
+    sched.init();
+    smp.initTimerFreq();
+    smp.installVectors();
+    const cores_up = smp.bootSecondaryCores();
+    smp.initCoreTimer(0);
+    smp.enableIrq();
+    sched.startSystemDaemons();
+    con.printLine(0xFF90_FFB0, 1, "SMP/Sched: {d}/{d} cores ONLINE | 100Hz Preemptive RR | POSIX SVC #0", .{
+        cores_up, smp.MAX_CORES,
+    });
 
     _ = audio_dev.init(board.clk_pixel);
     con.printLine(0xFF80_FF90, 1, "HDMI     : {s} (HSM={d}Hz Pix={d}Hz CTS={d})", .{
@@ -666,8 +690,8 @@ export fn kernelMain(r0: u32, r1: u32, r2: u32, boot_cpsr: u32) callconv(.c) nor
     });
 
     demo_engine.initInPlace();
+    _ = app_loader.installedCount();
 
-    var cal: testcard.CalibRect = .{ .left = 24, .right = 24, .top = 24, .bottom = 24 };
     var stats: net_mod.LiveStats = .{
         .arm_mhz = arm_mhz,
         .fps_x10 = 500,

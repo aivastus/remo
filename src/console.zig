@@ -208,17 +208,33 @@ pub const Console = struct {
     pitch_u32: usize,
     cursor_y: usize = 12,
     margin_x: usize = 16,
+    margin_r: usize = 16,
+    margin_y: usize = 0,
+    margin_b: usize = 0,
     bg_color: u32 = 0xFF0A_1224,
 
-    pub fn init(fb: mailbox.Framebuffer) Console {
+    pub fn initCalibrated(fb: mailbox.Framebuffer, ml: usize, mr: usize, mt: usize, mb: usize) Console {
         const buf = fb.backBuffer(0);
         const pitch_u32 = @as(usize, fb.pitch) / 4;
-        fillRect(buf, pitch_u32, fb.width, fb.height, 0, 0, fb.width, fb.height, 0xFF0A_1224);
+        // Pure OLED black outside the calibrated safe area, deep console blue inside!
+        fillRect(buf, pitch_u32, fb.width, fb.height, 0, 0, fb.width, fb.height, 0xFF00_0000);
+        const vw = if (fb.width > ml + mr) fb.width - ml - mr else fb.width;
+        const vh = if (fb.height > mt + mb) fb.height - mt - mb else fb.height;
+        fillRect(buf, pitch_u32, fb.width, fb.height, ml, mt, vw, vh, 0xFF0A_1224);
         return .{
             .fb = fb,
             .buf = buf,
             .pitch_u32 = pitch_u32,
+            .cursor_y = mt + 10,
+            .margin_x = ml + 6,
+            .margin_r = mr + 6,
+            .margin_y = mt,
+            .margin_b = mb,
         };
+    }
+
+    pub fn init(fb: mailbox.Framebuffer) Console {
+        return initCalibrated(fb, 0, 0, 0, 0);
     }
 
     pub fn printLine(self: *Console, fg: u32, scale_x: usize, comptime fmt: []const u8, args: anytype) void {
@@ -228,12 +244,14 @@ pub const Console = struct {
         hw.uartPuts("\n");
         log_mod.appendLine(text);
 
-        if (self.fb.ok and self.cursor_y + 10 <= self.fb.height) {
+        const max_y = if (self.fb.height > self.margin_b) self.fb.height - self.margin_b else self.fb.height;
+        const max_x = if (self.fb.width > self.margin_r) self.fb.width - self.margin_r else self.fb.width;
+        if (self.fb.ok and self.cursor_y + 10 <= max_y) {
             drawStringXY(
                 self.buf,
                 self.pitch_u32,
-                self.fb.width,
-                self.fb.height,
+                max_x,
+                max_y,
                 self.margin_x,
                 self.cursor_y,
                 text,
@@ -248,10 +266,14 @@ pub const Console = struct {
 
     pub fn drawHeaderBar(self: *Console, title: []const u8) void {
         if (!self.fb.ok) return;
-        fillRect(self.buf, self.pitch_u32, self.fb.width, self.fb.height, 0, 0, self.fb.width, 24, 0xFF14_3A7A);
-        fillRect(self.buf, self.pitch_u32, self.fb.width, self.fb.height, 0, 24, self.fb.width, 1, 0xFF40_C8FF);
-        drawStringXY(self.buf, self.pitch_u32, self.fb.width, self.fb.height, 16, 4, title, 0xFFFF_F080, null, 2, 2);
-        self.cursor_y = 30;
+        const ml = if (self.margin_x >= 6) self.margin_x - 6 else 0;
+        const mr = if (self.margin_r >= 6) self.margin_r - 6 else 0;
+        const mt = self.margin_y;
+        const vw = if (self.fb.width > ml + mr) self.fb.width - ml - mr else self.fb.width;
+        fillRect(self.buf, self.pitch_u32, self.fb.width, self.fb.height, ml, mt, vw, 24, 0xFF14_3A7A);
+        fillRect(self.buf, self.pitch_u32, self.fb.width, self.fb.height, ml, mt + 24, vw, 1, 0xFF40_C8FF);
+        drawStringXY(self.buf, self.pitch_u32, ml + vw, self.fb.height, self.margin_x, mt + 4, title, 0xFFFF_F080, null, 2, 2);
+        self.cursor_y = mt + 30;
     }
 
     pub fn drawStatusFooter(self: *Console, y: usize, text: []const u8, progress_pct: u32) void {

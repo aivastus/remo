@@ -12,6 +12,9 @@ const console_mod = @import("console.zig");
 const usb_eth = @import("usb_eth.zig");
 const testcard = @import("testcard.zig");
 const net_mod = @import("net.zig");
+const smp = @import("smp.zig");
+const sched = @import("sched.zig");
+const app_loader = @import("app_loader.zig");
 
 pub const DESK_W: u32 = 960;
 pub const DESK_H: u32 = 540;
@@ -102,14 +105,15 @@ pub const Desktop = struct {
     last_click_us: u64 = 0,
     last_click_icon: u8 = 255,
 
-    // Draggable windows (0 = Applications, 1 = System Inspector)
-    win_apps: Window = .{ .x = 52, .y = 56, .w = 576, .h = 198, .title = "Applications", .visible = true },
-    win_sys: Window = .{ .x = 332, .y = 282, .w = 576, .h = 208, .title = "Mars Rover System Inspector", .visible = true },
+    // Draggable windows (0 = Applications, 1 = System Inspector & SMP Monitor)
+    win_apps: Window = .{ .x = 46, .y = 48, .w = 576, .h = 202, .title = "Applications & Live .RAPP Registry", .visible = true },
+    win_sys: Window = .{ .x = 326, .y = 264, .w = 590, .h = 248, .title = "REMOX SMP Monitor & System Inspector", .visible = true },
     front_win: u8 = 0, // 0 = apps on top, 1 = sys on top
     dragging_win: ?u8 = null,
     drag_off_x: i32 = 0,
     drag_off_y: i32 = 0,
     last_flip_us: u64 = 0,
+    last_spawn_pid: u32 = 0,
     dirty: bool = true,
 
     pub fn enter(self: *Desktop, cal: *const testcard.CalibRect) bool {
@@ -327,21 +331,38 @@ pub const Desktop = struct {
             );
         }
 
-        // Bottom inline Launch button + contextual description (Norman's clear affordance!)
-        const sel = ICONS[self.selected_icon];
-        fillBox(buf, pitch, w.x + 8, w.y + w.h - 46, w.w - 16, 1, 0xFFC8_D0DC);
+        // Bottom row: Installed live `.rapp` app chips (click any chip to spawn on Cores 1..3!)
+        fillBox(buf, pitch, w.x + 8, w.y + w.h - 68, w.w - 16, 1, 0xFFC8_D0DC);
+        const rapp_y = w.y + w.h - 62;
+        var chip_x = w.x + 14;
+        var any_rapp = false;
+        for (&app_loader.apps) |*a| {
+            if (!a.used) continue;
+            any_rapp = true;
+            var cb: [36]u8 = undefined;
+            const ctxt = std.fmt.bufPrint(&cb, "[> {s} v{d}]", .{ a.nameSlice(), a.version }) catch a.nameSlice();
+            const cw: i32 = @intCast(ctxt.len * 8 + 10);
+            if (chip_x + cw > w.x + w.w - 102) break;
+            fillBox(buf, pitch, chip_x, rapp_y, cw, 20, 0xFF18_4A32);
+            strokeBox(buf, pitch, chip_x, rapp_y, cw, 20, 0xFF28_9860);
+            console_mod.drawStringXY(buf_vol, pitch, DESK_W, DESK_H, @intCast(chip_x + 5), @intCast(rapp_y + 6), ctxt, 0xFF90_FFB8, null, 1, 1);
+            chip_x += cw + 8;
+        }
+        if (!any_rapp) {
+            console_mod.drawStringXY(buf_vol, pitch, DESK_W, DESK_H, @intCast(@max(w.x + 14, 0)), @intCast(@max(rapp_y + 6, 0)), "Live .RAPP Apps: none yet (run: ./tools/remo.py install <app.rapp>)", 0xFF58_6880, null, 1, 1);
+        }
 
-        // Launch button
+        // Launch button + contextual description
+        const sel = ICONS[self.selected_icon];
         const btn_x = w.x + w.w - 92;
-        const btn_y = w.y + w.h - 36;
+        const btn_y = w.y + w.h - 34;
         fillBox(buf, pitch, btn_x, btn_y, 78, 24, 0xFF18_68C8);
         strokeBox(buf, pitch, btn_x, btn_y, 78, 24, 0xFF0A_2C58);
         console_mod.drawStringXY(buf_vol, pitch, DESK_W, DESK_H, @intCast(@max(btn_x + 14, 0)), @intCast(@max(btn_y + 8, 0)), "Launch", 0xFFFF_FFFF, null, 1, 1);
 
-        // Contextual hint (truncated cleanly to fit left of Launch button)
         const max_chars = @min(sel.desc.len, 56);
-        console_mod.drawStringXY(buf_vol, pitch, DESK_W, DESK_H, @intCast(@max(w.x + 14, 0)), @intCast(@max(w.y + w.h - 36, 0)), sel.desc[0..max_chars], 0xFF28_3448, null, 1, 1);
-        console_mod.drawStringXY(buf_vol, pitch, DESK_W, DESK_H, @intCast(@max(w.x + 14, 0)), @intCast(@max(w.y + w.h - 22, 0)), "Double-click icon or ENTER | Drag title bar to move", 0xFF60_7088, null, 1, 1);
+        console_mod.drawStringXY(buf_vol, pitch, DESK_W, DESK_H, @intCast(@max(w.x + 14, 0)), @intCast(@max(w.y + w.h - 34, 0)), sel.desc[0..max_chars], 0xFF28_3448, null, 1, 1);
+        console_mod.drawStringXY(buf_vol, pitch, DESK_W, DESK_H, @intCast(@max(w.x + 14, 0)), @intCast(@max(w.y + w.h - 20, 0)), "Double-click icon / ENTER | Click green .RAPP chip to spawn on SMP", 0xFF60_7088, null, 1, 1);
     }
 
     fn drawSysWindow(self: *const Desktop, buf: [*]u32, buf_vol: [*]volatile u32, pitch: usize, active: bool, info: *const DesktopInfo) void {
@@ -350,61 +371,74 @@ pub const Desktop = struct {
         drawWindowChrome(buf, buf_vol, pitch, w, active);
 
         const lx: usize = @intCast(@max(w.x + 14, 0));
-        var ly: usize = @intCast(@max(w.y + 34, 0));
-        var b: [100]u8 = undefined;
+        var ly: usize = @intCast(@max(w.y + 32, 0));
+        var b: [110]u8 = undefined;
 
-        const lines = .{
-            std.fmt.bufPrint(&b, "Hardware : {s} ({s})", .{ info.board_name, info.cpu_name }) catch b[0..0],
-        };
-        _ = lines;
-
-        const s0 = std.fmt.bufPrint(&b, "Board    : {s}", .{info.board_name}) catch b[0..0];
-        console_mod.drawStringXY(buf_vol, pitch, DESK_W, DESK_H, lx, ly, s0, 0xFF10_1828, null, 1, 1);
-        ly += 15;
-
-        const s1 = std.fmt.bufPrint(&b, "CPU/Mem  : {s} @ {d}MHz (Core {d}MHz) | {d} MB RAM", .{
-            info.cpu_name, info.arm_mhz, info.core_mhz, info.ram_mb,
+        const s0 = std.fmt.bufPrint(&b, "Hardware : {s} | {d}MHz | {d} MB RAM", .{
+            info.board_name, info.arm_mhz, info.ram_mb,
         }) catch b[0..0];
-        console_mod.drawStringXY(buf_vol, pitch, DESK_W, DESK_H, lx, ly, s1, 0xFF10_1828, null, 1, 1);
-        ly += 15;
+        console_mod.drawStringXY(buf_vol, pitch, DESK_W, DESK_H, lx, ly, s0, 0xFF10_1828, null, 1, 1);
+        ly += 14;
 
-        const s2 = std.fmt.bufPrint(&b, "Network  : IP {d}.{d}.{d}.{d}  MAC {X:0>2}:{X:0>2}:{X:0>2}:{X:0>2}:{X:0>2}:{X:0>2}", .{
-            info.ip[0], info.ip[1], info.ip[2], info.ip[3],
-            info.mac[0], info.mac[1], info.mac[2], info.mac[3], info.mac[4], info.mac[5],
+        const s2 = std.fmt.bufPrint(&b, "Network  : IP {d}.{d}.{d}.{d}  RX={d} TX={d}  Kbd={s} Mouse={s}", .{
+            info.ip[0], info.ip[1], info.ip[2], info.ip[3], info.rx_pkts, info.tx_pkts,
+            if (info.kbd_ok) "OK" else "-", if (info.mouse_ok) "OK" else "-",
         }) catch b[0..0];
         console_mod.drawStringXY(buf_vol, pitch, DESK_W, DESK_H, lx, ly, s2, 0xFF0A_5028, null, 1, 1);
-        ly += 15;
+        ly += 14;
 
-        const s3 = std.fmt.bufPrint(&b, "REMO-NET : UDP:7777 Live Hot-Reload  RX={d}  TX={d}", .{
-            info.rx_pkts, info.tx_pkts,
-        }) catch b[0..0];
-        console_mod.drawStringXY(buf_vol, pitch, DESK_W, DESK_H, lx, ly, s3, 0xFF18_4888, null, 1, 1);
-        ly += 15;
-
-        const s4 = std.fmt.bufPrint(&b, "HDMI Out : 1080p50 PAL  Audio={s}  Desktop=960x540 (2x2)", .{
-            info.hdmi_status,
-        }) catch b[0..0];
-        console_mod.drawStringXY(buf_vol, pitch, DESK_W, DESK_H, lx, ly, s4, 0xFF10_1828, null, 1, 1);
-        ly += 15;
-
-        const s5 = std.fmt.bufPrint(&b, "TV Calib : Visible {d}x{d} px  (L={d} R={d} T={d} B={d})", .{
+        const s5 = std.fmt.bufPrint(&b, "Display  : 1080p50 PAL  Cal={d}x{d} (L={d} R={d} T={d} B={d}) HDMI={s}", .{
             info.cal.activeW(), info.cal.activeH(),
-            info.cal.left,      info.cal.right, info.cal.top, info.cal.bottom,
+            info.cal.left, info.cal.right, info.cal.top, info.cal.bottom, info.hdmi_status,
         }) catch b[0..0];
         console_mod.drawStringXY(buf_vol, pitch, DESK_W, DESK_H, lx, ly, s5, 0xFF18_4888, null, 1, 1);
-        ly += 15;
+        ly += 16;
 
-        const s6 = std.fmt.bufPrint(&b, "USB HID  : Keyboard={s}   Mouse={s}", .{
-            if (info.kbd_ok) "Connected" else "None",
-            if (info.mouse_ok) "Connected" else "None",
+        // Live 4-Core SMP Load Bars (C0..C3)!
+        fillBox(buf, pitch, w.x + 12, @intCast(ly - 2), w.w - 24, 1, 0xFFC8_D0DC);
+        ly += 4;
+        const smp_hdr = std.fmt.bufPrint(&b, "REMOX SMP ({d}/4 Cores, 100Hz Preemptive)  Syscalls={d}  Jiffies={d}", .{
+            smp.online_core_count, sched.syscall_count, sched.total_jiffies,
         }) catch b[0..0];
-        console_mod.drawStringXY(buf_vol, pitch, DESK_W, DESK_H, lx, ly, s6, 0xFF10_1828, null, 1, 1);
+        console_mod.drawStringXY(buf_vol, pitch, DESK_W, DESK_H, lx, ly, smp_hdr, 0xFF10_2858, null, 1, 1);
+        ly += 14;
+
+        // Draw 4 side-by-side CPU load bars!
+        var c: usize = 0;
+        while (c < 4) : (c += 1) {
+            const bx: i32 = w.x + 14 + @as(i32, @intCast(c * 140));
+            const by: i32 = @intCast(ly);
+            const online = smp.isCoreOnline(c);
+            const pct = sched.core_stats[c].load_pct;
+            const bar_w: i32 = 82;
+            const clbl = std.fmt.bufPrint(&b, "C{d}:{d: >2}%", .{ c, pct }) catch "C?";
+            console_mod.drawStringXY(buf_vol, pitch, DESK_W, DESK_H, @intCast(bx), @intCast(by + 2), clbl, if (online) 0xFF10_1828 else 0xFF88_90A0, null, 1, 1);
+            fillBox(buf, pitch, bx + 50, by, bar_w, 12, 0xFFD4_DCE8);
+            strokeBox(buf, pitch, bx + 50, by, bar_w, 12, 0xFF60_7088);
+            if (online) {
+                const fill_w: i32 = @divTrunc(@as(i32, pct) * (bar_w - 2), 100);
+                const col: u32 = if (pct > 75) 0xFFE0_4030 else if (pct > 30) 0xFF20_90E0 else 0xFF20_A850;
+                if (fill_w > 0) fillBox(buf, pitch, bx + 51, by + 1, fill_w, 10, col);
+            }
+        }
         ly += 20;
 
-        fillBox(buf, pitch, w.x + 12, @intCast(ly - 6), w.w - 24, 1, 0xFFC8_D0DC);
-        console_mod.drawStringXY(buf_vol, pitch, DESK_W, DESK_H, lx, ly, "Safe Demo Exit: Press ESC 5x OR click L+R Mouse 5x", 0xFF80_2820, null, 1, 1);
-        ly += 14;
-        console_mod.drawStringXY(buf_vol, pitch, DESK_W, DESK_H, lx, ly, "Hot-Reload CLI: ./tools/remo.py push zig-out/bin/kernel7.img", 0xFF48_5870, null, 1, 1);
+        // Live Dinosaur-Book Process Table (top 6 non-idle PCBs)
+        console_mod.drawStringXY(buf_vol, pitch, DESK_W, DESK_H, lx, ly, "PID  ST   PRI CPU CORE  TICKS   PROCESS", 0xFF48_5870, null, 1, 1);
+        ly += 12;
+        var shown: usize = 0;
+        for (&sched.procs) |*p| {
+            if (p.state == .unused or p.pid == 0) continue;
+            if (shown >= 6) break;
+            const core_ch: u8 = if (p.running_core < 4) ('0' + p.running_core) else '-';
+            const pl = std.fmt.bufPrint(&b, "{d: >3}  {s}  {d}  {d: >3}%   {c}  {d: >6}  {s}", .{
+                p.pid, p.state.shortName(), p.priority, p.cpu_pct, core_ch, p.ticks_total, p.nameSlice(),
+            }) catch b[0..0];
+            const pcol: u32 = if (p.state == .running) 0xFF0A_5820 else if (p.state == .zombie) 0xFF90_3030 else 0xFF20_2C40;
+            console_mod.drawStringXY(buf_vol, pitch, DESK_W, DESK_H, lx, ly, pl, pcol, null, 1, 1);
+            ly += 12;
+            shown += 1;
+        }
     }
 
     fn drawCursor(self: *const Desktop, buf: [*]u32, pitch: usize) void {
@@ -467,7 +501,7 @@ pub const Desktop = struct {
         fillBox(buf, pitch, vis_x0, vis_y0 + bar_h - 1, vis_x1 - vis_x0, 1, 0xFF10_1828);
 
         var b: [140]u8 = undefined;
-        const left_bar = "REMO OS v0.12  |  [Apps]  [SysInfo]  [Calib]  [Nexus 7]";
+        const left_bar = "REMOX v1.0  |  [Apps]  [SysInfo]  [Calib]  [Nexus 7]";
         console_mod.drawStringXY(buf_vol, pitch, DESK_W, DESK_H, @intCast(@max(vis_x0 + 10, 0)), @intCast(@max(vis_y0 + 7, 0)), left_bar, 0xFF10_1828, null, 1, 1);
 
         const right_bar = std.fmt.bufPrint(&b, "IP {d}.{d}.{d}.{d}  |  {d}MHz  |  {d}x{d}", .{
@@ -649,8 +683,25 @@ pub const Desktop = struct {
 
                 // Applications window body clicks
                 if (wid == 0) {
+                    // Installed live `.rapp` chip click -> spawn immediately on SMP Cores 1..3!
+                    const rapp_y = win.y + win.h - 62;
+                    if (my >= rapp_y and my < rapp_y + 20) {
+                        var chip_x = win.x + 14;
+                        for (&app_loader.apps, 0..) |*a, sidx| {
+                            if (!a.used) continue;
+                            var cb: [36]u8 = undefined;
+                            const ctxt = std.fmt.bufPrint(&cb, "[> {s} v{d}]", .{ a.nameSlice(), a.version }) catch a.nameSlice();
+                            const cw: i32 = @intCast(ctxt.len * 8 + 10);
+                            if (mx >= chip_x and mx < chip_x + cw) {
+                                self.last_spawn_pid = app_loader.launchSlot(sidx);
+                                self.dirty = true;
+                                return .none;
+                            }
+                            chip_x += cw + 8;
+                        }
+                    }
                     // Launch button
-                    if (hitRect(mx, my, win.x + win.w - 92, win.y + win.h - 36, 78, 24)) {
+                    if (hitRect(mx, my, win.x + win.w - 92, win.y + win.h - 34, 78, 24)) {
                         return self.activateIcon(self.selected_icon);
                     }
                     // Icon single-click / double-click

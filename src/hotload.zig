@@ -2,6 +2,7 @@
 
 const hw = @import("hw.zig");
 const mmu = @import("mmu.zig");
+const smp = @import("smp.zig");
 
 pub const STAGE_ADDR: usize = 0x0200_0000; // 32 MB mark (safe above ~10 MB kernel)
 pub const MAX_IMAGE_SIZE: usize = 12 * 1024 * 1024;
@@ -84,7 +85,12 @@ fn cleanRangeToPoC(start: usize, len: usize) void {
 /// Copies the staged kernel image from 0x02000000 to 0x00008000 via high-RAM trampoline
 /// and cold-boots it immediately with a 15-second hardware watchdog safety net! Never returns.
 pub fn execStagedKernel(image_size: usize) noreturn {
-    // 0. Arm Mars-Rover 15s hardware watchdog so any broken kernel auto-recovers to SD ROM!
+    // 0. Safely park secondary cores (Cores 1..3) into high-RAM stub (0x01F01000) & stop Core 0 timer!
+    smp.disableIrq();
+    smp.disableCoreTimer(0);
+    smp.parkSecondaryCoresForHotload();
+
+    // 1. Arm Mars-Rover 15s hardware watchdog so any broken kernel auto-recovers to SD ROM!
     armWatchdog(15);
 
     // 1. Copy position-independent trampoline to 0x01F00000

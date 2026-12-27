@@ -1,0 +1,274 @@
+//! REMOX Independent Live-Updatable Application Loader (.rapp format) & RAM App Registry!
+//! Apps upload over REMO-NET UDP in ~30ms with ZERO reboot, verify CRC32, flush D/I caches,
+//! and spawn immediately as preemptively scheduled SMP processes on Cores 1..3!
+
+const std = @import("std");
+const hw = @import("hw.zig");
+const hotload = @import("hotload.zig");
+const sched = @import("sched.zig");
+const smp = @import("smp.zig");
+const log_mod = @import("log.zig");
+
+pub const MAX_APPS: usize = 8;
+pub const APP_MEM_BASE: usize = 0x0400_0000; // 64 MB mark (safe above kernel + 32MB hotload staging)
+pub const APP_SLOT_STRIDE: usize = 0x0040_0000; // 4 MB per installed app slot
+pub const MAX_APP_SIZE: usize = 2 * 1024 * 1024; // 2 MB max per .rapp binary
+pub const APP_STAGE_ADDR: usize = 0x0380_0000; // 56 MB mark (temporary receive staging)
+
+/// 64-byte header at offset 0 of every `.rapp` binary.
+pub const RappHeader = extern struct {
+    magic: [4]u8, // "RAPP"
+    abi_version: u16, // 1
+    flags: u16, // bit 0 = background SMP worker
+    entry_offset: u32, // offset from base of image to entry point (usually 64)
+    load_size: u32, // total file size in bytes
+    bss_size: u32, // extra zeroed bytes after load_size
+    crc32: u32, // CRC32 of bytes [24..load_size] (0 = skip internal check; outer UDP CRC32 always checked)
+    name: [24]u8, // null-terminated app name
+    desc: [16]u8, // null-terminated short description
+};
+
+/// Stable C-ABI kernel service table passed to every `.rapp` entry point in r0!
+/// Apps can ALSO invoke genuine ARM `svc #0` POSIX syscalls directly!
+pub const RemoxApi = extern struct {
+    abi_version: u32,
+    write: *const fn (fd: u32, ptr: [*]const u8, len: u32) callconv(.c) i32,
+    usleep: *const fn (usec: u32) callconv(.c) void,
+    yield: *const fn () callconv(.c) void,
+    getpid: *const fn () callconv(.c) u32,
+    getcpu: *const fn () callconv(.c) u32,
+    clock_us: *const fn () callconv(.c) u32,
+    exit: *const fn (code: i32) callconv(.c) noreturn,
+    slot_base: usize,
+    app_arg: usize,
+};
+
+pub const InstalledApp = struct {
+    used: bool = false,
+    slot_idx: usize = 0,
+    base_addr: usize = 0,
+    entry_addr: usize = 0,
+    code_size: u32 = 0,
+    version: u32 = 0, // Increments every time this app is hot-updated live!
+    name_len: usize = 0,
+    name: [24]u8 = @splat(0),
+    desc_len: usize = 0,
+    desc: [16]u8 = @splat(0),
+
+    pub fn nameSlice(self: *const InstalledApp) []const u8 {
+        return self.name[0..self.name_len];
+    }
+
+    pub fn descSlice(self: *const InstalledApp) []const u8 {
+        return self.desc[0..self.desc_len];
+    }
+};
+
+var app_lock: smp.SpinLock = .{};
+pub var apps: [MAX_APPS]InstalledApp = @splat(.{});
+var app_apis: [MAX_APPS]RemoxApi = undefined;
+
+fn apiWrite(fd: u32, ptr: [*]const u8, len: u32) callconv(.c) i32 {
+    return sched.posixWrite(fd, ptr[0..len]);
+}
+fn apiUsleep(usec: u32) callconv(.c) void {
+    sched.posixUsleep(usec);
+}
+fn apiYield() callconv(.c) void {
+    sched.posixYield();
+}
+fn apiGetPid() callconv(.c) u32 {
+    return sched.posixGetPid();
+}
+fn apiGetCpu() callconv(.c) u32 {
+    return sched.posixGetCpu();
+}
+fn apiClockUs() callconv(.c) u32 {
+    return sched.posixClockUs();
+}
+fn apiExit(code: i32) callconv(.c) noreturn {
+    sched.exitCurrentProcess(code);
+}
+
+pub fn stageSlice(size: usize) []u8 {
+    const ptr: [*]u8 = @ptrFromInt(APP_STAGE_ADDR);
+    return ptr[0..size];
+}
+
+fn cstrLen(buf: []const u8) usize {
+    for (buf, 0..) |b, i| {
+        if (b == 0) return i;
+    }
+    return buf.len;
+}
+
+/// Flush newly written app machine code from D-cache to PoC & invalidate I-cache across all cores!
+fn syncCodeCaches(start: usize, len: usize) void {
+    const line: usize = 32;
+    var a: usize = start & ~(line - 1);
+    const end: usize = start + len + 64;
+    while (a < end) : (a += line) {
+        asm volatile ("mcr p15, 0, %[addr], c7, c10, 1" // DCCMVAC
+            :
+            : [addr] "r" (@as(u32, @truncate(a))),
+            : .{ .memory = true }
+        );
+    }
+    hw.dsb();
+    // Invalidate entire instruction cache (+ Inner Shareable broadcast on ARMv7!)
+    if (hw.IS_ARMV7) {
+        asm volatile ("mcr p15, 0, %[z], c7, c1, 0" // ICIALLUIS
+            :
+            : [z] "r" (@as(u32, 0)),
+            : .{ .memory = true }
+        );
+    } else {
+        asm volatile ("mcr p15, 0, %[z], c7, c5, 0"
+            :
+            : [z] "r" (@as(u32, 0)),
+            : .{ .memory = true }
+        );
+    }
+    hw.dsb();
+    hw.isb();
+}
+
+/// Install or hot-update a `.rapp` binary from raw bytes into the RAM App Registry (ZERO reboot!).
+/// Returns slot index on success, or null if header/magic is invalid.
+pub fn installFromBytes(data: []const u8) ?usize {
+    if (data.len < @sizeOf(RappHeader) or data.len > MAX_APP_SIZE) return null;
+
+    const hdr: *align(1) const RappHeader = @ptrCast(data.ptr);
+    if (!std.mem.eql(u8, &hdr.magic, "RAPP")) return null;
+    if (hdr.abi_version != 1) return null;
+    if (hdr.entry_offset < @sizeOf(RappHeader) or hdr.entry_offset >= data.len) return null;
+
+    const nlen = cstrLen(&hdr.name);
+    if (nlen == 0) return null;
+    const app_name = hdr.name[0..nlen];
+    const dlen = cstrLen(&hdr.desc);
+
+    const flags = app_lock.lockIrqSave();
+    defer app_lock.unlockIrqRestore(flags);
+
+    // Hot-update existing app with same name, or allocate first free slot
+    var target: ?usize = null;
+    for (&apps, 0..) |*a, idx| {
+        if (a.used and std.mem.eql(u8, a.nameSlice(), app_name)) {
+            target = idx;
+            break;
+        }
+    }
+    if (target == null) {
+        for (&apps, 0..) |*a, idx| {
+            if (!a.used) {
+                target = idx;
+                break;
+            }
+        }
+    }
+    const slot = target orelse return null;
+
+    const base_addr = APP_MEM_BASE + slot * APP_SLOT_STRIDE;
+    const dst: [*]u8 = @ptrFromInt(base_addr);
+    @memcpy(dst[0..data.len], data);
+    const bss_len: usize = @min(hdr.bss_size, 256 * 1024);
+    if (bss_len > 0) {
+        @memset(dst[data.len .. data.len + bss_len], 0);
+    }
+    syncCodeCaches(base_addr, data.len + bss_len);
+
+    const prev_ver = if (apps[slot].used) apps[slot].version else 0;
+    apps[slot] = .{
+        .used = true,
+        .slot_idx = slot,
+        .base_addr = base_addr,
+        .entry_addr = base_addr + hdr.entry_offset,
+        .code_size = @intCast(data.len),
+        .version = prev_ver + 1,
+        .name_len = nlen,
+        .desc_len = dlen,
+    };
+    @memcpy(apps[slot].name[0..nlen], app_name);
+    @memcpy(apps[slot].desc[0..dlen], hdr.desc[0..dlen]);
+
+    app_apis[slot] = .{
+        .abi_version = 1,
+        .write = apiWrite,
+        .usleep = apiUsleep,
+        .yield = apiYield,
+        .getpid = apiGetPid,
+        .getcpu = apiGetCpu,
+        .clock_us = apiClockUs,
+        .exit = apiExit,
+        .slot_base = base_addr,
+        .app_arg = 0,
+    };
+
+    log_mod.logFmt("RAPP installed: '{s}' v{d} ({d}B) @ 0x{X:0>8} [slot {d}]", .{
+        app_name, apps[slot].version, data.len, base_addr, slot,
+    });
+    return slot;
+}
+
+/// Process trampoline that jumps into an installed `.rapp`'s entry point with `*const RemoxApi`.
+fn rappProcessWrapper(slot_arg: usize) callconv(.c) void {
+    if (slot_arg >= MAX_APPS or !apps[slot_arg].used) return;
+    const EntryFn = *const fn (*const RemoxApi) callconv(.c) void;
+    const entry: EntryFn = @ptrFromInt(apps[slot_arg].entry_addr);
+    entry(&app_apis[slot_arg]);
+}
+
+/// Launch an installed `.rapp` app by slot index as a real preemptively scheduled SMP process!
+pub fn launchSlot(slot: usize) u32 {
+    if (slot >= MAX_APPS or !apps[slot].used) return 0;
+    const name = apps[slot].nameSlice();
+    const pid = sched.spawn(name, rappProcessWrapper, slot, 2, -1, false);
+    if (pid != 0) {
+        log_mod.logFmt("Spawned RAPP '{s}' as PID {d} on SMP Cores 1..3", .{ name, pid });
+    }
+    return pid;
+}
+
+/// Launch an installed `.rapp` app by name (or numeric slot string "0".."7").
+pub fn launchByName(query: []const u8) u32 {
+    if (query.len == 1 and query[0] >= '0' and query[0] <= '7') {
+        return launchSlot(query[0] - '0');
+    }
+    for (&apps, 0..) |*a, idx| {
+        if (a.used and std.mem.eql(u8, a.nameSlice(), query)) {
+            return launchSlot(idx);
+        }
+    }
+    return 0;
+}
+
+pub fn installedCount() usize {
+    var n: usize = 0;
+    for (&apps) |*a| {
+        if (a.used) n += 1;
+    }
+    return n;
+}
+
+pub fn formatAppList(out: []u8) []const u8 {
+    var pos: usize = 0;
+    const hdr = std.fmt.bufPrint(out[pos..], "SLOT  VER   SIZE    ADDR        NAME              DESC\n", .{}) catch return out[0..0];
+    pos += hdr.len;
+    var any = false;
+    for (&apps, 0..) |*a, idx| {
+        if (!a.used) continue;
+        any = true;
+        const line = std.fmt.bufPrint(
+            out[pos..],
+            "  {d}   v{d: <3} {d: >6}B  0x{X:0>8}  {s: <16}  {s}\n",
+            .{ idx, a.version, a.code_size, a.base_addr, a.nameSlice(), a.descSlice() },
+        ) catch break;
+        pos += line.len;
+    }
+    if (!any) {
+        const msg = std.fmt.bufPrint(out[pos..], "(no .rapp apps installed yet — run: ./tools/remo.py install <app.rapp>)\n", .{}) catch return out[0..pos];
+        pos += msg.len;
+    }
+    return out[0..pos];
+}

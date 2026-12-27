@@ -13,7 +13,7 @@ _start:
     mov     r6, r2
     mrs     r7, cpsr
 
-    /* Park secondary cores (MPIDR[1:0] != 0) */
+    /* Park secondary cores if they ever enter _start directly */
     mrc     p15, 0, r0, c0, c0, 5
     and     r0, r0, #3
     cmp     r0, #0
@@ -24,7 +24,7 @@ _start:
     cmp     r0, #0x1A
     bne     in_svc
 
-    /* Configure CNTHCTL & CNTVOFF so timers work in SVC */
+    /* Configure CNTHCTL & CNTVOFF so ARM Generic Timers work in SVC */
     mrc     p15, 4, r0, c14, c1, 0  /* CNTHCTL */
     orr     r0, r0, #3
     mcr     p15, 4, r0, c14, c1, 0
@@ -73,7 +73,12 @@ in_svc:
     strlo   r2, [r0], #4
     blo     2b
 
-    /* Set up stack */
+    /* Set up Core 0 IRQ stack (4KB) */
+    cpsid   aif, #0x12              /* IRQ mode */
+    ldr     sp, =remox_irq_stacks_top
+    cpsid   aif, #0x13              /* Back to SVC mode */
+
+    /* Set up Core 0 SVC stack */
     ldr     sp, =__stack_top
 
     /* Jump into Zig kernelMain(r0, r1, r2, boot_cpsr) */
@@ -84,11 +89,208 @@ in_svc:
     bl      kernelMain
 
 park_core:
+    /* Mirror Raspberry Pi start.elf ROM stub: wait on BCM2836 Mailbox 3 Read/Clear
+     * (0x400000CC + core_id*0x10) so secondary cores wake cleanly in BOTH QEMU & real Pi 2B! */
+    mrc     p15, 0, r1, c0, c0, 5
+    and     r1, r1, #3
+    mov     r2, #0x40000000
+    add     r2, r2, #0xCC
+    add     r2, r2, r1, lsl #4
+park_wait_mbox:
     wfe
+    ldr     r0, [r2]
+    cmp     r0, #0
+    beq     park_wait_mbox
+    str     r0, [r2]                /* Clear Mailbox 3 */
+    bx      r0                      /* Jump to secondary_entry! */
+
+/* ============================================================================
+ * Secondary Core SMP Entry Point (Cores 1, 2, 3 woken via BCM2836 Mailbox 3)
+ * ============================================================================ */
+.global secondary_entry
+.type secondary_entry, %function
+.balign 4
+secondary_entry:
+    mrs     r7, cpsr
+    and     r0, r7, #0x1F
+    cmp     r0, #0x1A
+    bne     sec_in_svc
+
+    /* Drop HYP -> SVC on secondary core */
+    mrc     p15, 4, r0, c14, c1, 0
+    orr     r0, r0, #3
+    mcr     p15, 4, r0, c14, c1, 0
+    mov     r0, #0
+    mcrr    p15, 4, r0, r0, c14
+    mov     r0, #0
+    mcr     p15, 4, r0, c1, c1, 2
+    mcr     p15, 4, r0, c1, c1, 0
+    mov     r0, #0x1D3
+    msr     spsr_cxsf, r0
+    adr     r0, sec_in_svc
+    msr     ELR_hyp, r0
+    eret
+
+sec_in_svc:
+    cpsid   aif, #0x13
+
+    /* Enable VFP/NEON on secondary core */
+    mrc     p15, 0, r0, c1, c0, 2
+    orr     r0, r0, #(0xF << 20)
+    mcr     p15, 0, r0, c1, c0, 2
+    isb
+    mov     r0, #0x40000000
+    vmsr    fpexc, r0
+
+    /* Read core_id = MPIDR[1:0] (1..3) */
+    mrc     p15, 0, r4, c0, c0, 5
+    and     r4, r4, #3
+
+    /* Assign dedicated 4KB IRQ stack: top - core_id * 4096 */
+    cpsid   aif, #0x12
+    ldr     r1, =remox_irq_stacks_top
+    sub     sp, r1, r4, lsl #12
+    cpsid   aif, #0x13
+
+    /* Assign dedicated 16KB bootstrap SVC stack: top - (core_id - 1) * 16384 */
+    ldr     r1, =remox_sec_svc_stacks_top
+    sub     r2, r4, #1
+    sub     sp, r1, r2, lsl #14
+
+    mov     r0, r4
+    bl      secondaryCoreMain
     b       park_core
 
-/* Position-independent kernel hot-reload trampoline (copied to 0x01F00000).
- * r0 = src (0x02000000), r1 = dst (0x00008000), r2 = word_count */
+/* ============================================================================
+ * REMOX ARMv7 Exception Vector Table (loaded into VBAR, 32-byte aligned)
+ * ============================================================================ */
+.section .text
+.global remox_vectors
+.balign 32
+remox_vectors:
+    b       _start                  /* 0x00 Reset */
+    b       remox_undef_entry       /* 0x04 Undefined Instruction */
+    b       remox_svc_entry         /* 0x08 Supervisor Call (POSIX SVC #0) */
+    b       remox_pabt_entry        /* 0x0C Prefetch Abort */
+    b       remox_dabt_entry        /* 0x10 Data Abort */
+    nop                             /* 0x14 Reserved */
+    b       remox_irq_entry         /* 0x18 IRQ (Preemptive 100Hz Timer) */
+    b       remox_fiq_entry         /* 0x1C FIQ */
+
+remox_undef_entry:
+    mov     r0, #1
+    mov     r1, lr
+    bl      remoxFaultHandler
+    b       park_core
+
+remox_pabt_entry:
+    mov     r0, #3
+    mov     r1, lr
+    bl      remoxFaultHandler
+    b       park_core
+
+remox_dabt_entry:
+    mov     r0, #4
+    mov     r1, lr
+    bl      remoxFaultHandler
+    b       park_core
+
+remox_fiq_entry:
+    subs    pc, lr, #4
+
+/* POSIX EABI SVC #0 Handler:
+ * r7 = syscall_nr, r0..r3 = args -> returns result in r0! */
+remox_svc_entry:
+    push    {r1-r12, lr}
+    mrs     r4, spsr
+    push    {r4}
+    /* Align stack to 8 bytes for Zig call, pass (r7, r0, r1, r2) */
+    mov     r5, sp
+    bic     sp, sp, #7
+    mov     r3, r2
+    mov     r2, r1
+    mov     r1, r0
+    mov     r0, r7
+    bl      remoxSvcDispatch
+    mov     sp, r5
+    pop     {r4}
+    msr     spsr_cxsf, r4
+    pop     {r1-r12, lr}
+    movs    pc, lr
+
+/* Preemptive ARMv7 Timer IRQ Handler (Dinosaur Book Ch. 5 Context Switch!)
+ * Saves complete GPR + VFP/NEON + {pc, cpsr} frame on the interrupted SVC stack,
+ * invokes remoxIrqPreempt(core_id, cur_sp) -> next_sp, and restores next_sp via RFEIA! */
+remox_irq_entry:
+    sub     lr, lr, #4
+    srsdb   sp!, #0x13              /* Push {lr_irq (pc), spsr_irq (cpsr)} onto SVC stack */
+    cpsid   i, #0x13                /* Switch to SVC mode with IRQ masked */
+    push    {r0-r12, lr}            /* Save 14 GPRs (56 bytes) */
+    vmrs    r0, fpscr
+    mov     r1, #0
+    push    {r0, r1}                /* Save FPSCR + 4B pad (8 bytes) */
+    vpush   {d16-d31}               /* Save upper NEON d16-d31 (128 bytes) */
+    vpush   {d0-d15}                /* Save lower VFP/NEON d0-d15 (128 bytes) -> total 328 bytes */
+
+    mrc     p15, 0, r0, c0, c0, 5   /* r0 = core_id (0..3) */
+    and     r0, r0, #3
+    mov     r1, sp                  /* r1 = saved task SP */
+    mov     r4, sp
+    bic     sp, sp, #7              /* Ensure 8-byte AAPCS alignment for Zig call */
+    bl      remoxIrqPreempt         /* Returns next task SP in r0 */
+    mov     sp, r0
+
+    vpop    {d0-d15}
+    vpop    {d16-d31}
+    pop     {r0, r1}
+    vmsr    fpscr, r0
+    pop     {r0-r12, lr}
+    rfeia   sp!                     /* Atomically restore {pc, cpsr} into next process! */
+
+/* Jump directly into a freshly crafted initial PCB stack frame (r0 = task_sp) */
+.global remox_enter_task
+.type remox_enter_task, %function
+remox_enter_task:
+    mov     sp, r0
+    vpop    {d0-d15}
+    vpop    {d16-d31}
+    pop     {r0, r1}
+    vmsr    fpscr, r0
+    pop     {r0-r12, lr}
+    rfeia   sp!
+
+/* Cooperative yield (voluntary context switch via software-crafted frame identical to IRQ!) */
+.global remox_yield_now
+.type remox_yield_now, %function
+remox_yield_now:
+    mrs     r12, cpsr
+    cpsid   i                       /* Mask IRQ while saving frame */
+    str     r12, [sp, #-4]!         /* [sp+4] = saved cpsr */
+    str     lr, [sp, #-4]!          /* [sp+0] = return pc (matches RFEIA!) */
+    push    {r0-r12, lr}
+    vmrs    r0, fpscr
+    mov     r1, #0
+    push    {r0, r1}
+    vpush   {d16-d31}
+    vpush   {d0-d15}
+
+    mrc     p15, 0, r0, c0, c0, 5
+    and     r0, r0, #3
+    mov     r1, sp
+    bic     sp, sp, #7
+    bl      remoxYieldSwitch        /* Returns next task SP in r0 */
+    mov     sp, r0
+
+    vpop    {d0-d15}
+    vpop    {d16-d31}
+    pop     {r0, r1}
+    vmsr    fpscr, r0
+    pop     {r0-r12, lr}
+    rfeia   sp!
+
+/* ============================================================================
+ * Hot-Reload Trampoline (copied to 0x01F00000) & Secondary Core Park Stub (0x01F01000)
+ * ============================================================================ */
 .global hotload_trampoline_start
 .global hotload_trampoline_end
 .balign 4
@@ -106,3 +308,53 @@ hotload_trampoline_start:
     mov     r2, #0
     mov     pc, #0x8000
 hotload_trampoline_end:
+
+/* Position-independent secondary-core park loop (copied to 0x01F01000 before hot-reload).
+ * Mirrors Raspberry Pi start.elf ROM: waits on BCM2836 Mailbox 3 Read/Clear (0x400000CC + core*0x10).
+ * When the new hot-reloaded kernel writes secondary_entry into Mailbox 3, clears it and jumps! */
+.global smp_park_stub_start
+.global smp_park_stub_end
+.balign 4
+smp_park_stub_start:
+    cpsid   aif
+    /* Disable MMU + caches on this secondary core before Core 0 overwrites 0x8000 */
+    mrc     p15, 0, r0, c1, c0, 0
+    bic     r0, r0, #0x1000         /* I */
+    bic     r0, r0, #0x0800         /* Z */
+    bic     r0, r0, #0x0005         /* C | M */
+    mcr     p15, 0, r0, c1, c0, 0
+    dsb     sy
+    isb     sy
+    /* Compute this core's BCM2836 Mailbox 3 Read/Clear address: 0x400000CC + core_id*0x10 */
+    mrc     p15, 0, r1, c0, c0, 5
+    and     r1, r1, #3
+    mov     r2, #0x40000000
+    add     r2, r2, #0xCC
+    add     r2, r2, r1, lsl #4
+    /* Clear any stale value first */
+    ldr     r0, [r2]
+    str     r0, [r2]
+1:
+    wfe
+    ldr     r0, [r2]
+    cmp     r0, #0
+    beq     1b
+    str     r0, [r2]                /* Clear Mailbox 3 */
+    mov     r3, #0
+    mcr     p15, 0, r3, c7, c5, 0   /* Invalidate I-cache */
+    dsb     sy
+    isb     sy
+    bx      r0                      /* Jump into new kernel's secondary_entry! */
+smp_park_stub_end:
+
+/* Dedicated per-core IRQ stacks (4 x 4KB) and secondary bootstrap SVC stacks (3 x 16KB) */
+.section .bss
+.balign 16
+remox_irq_stacks:
+    .space  4 * 4096
+remox_irq_stacks_top:
+
+.balign 16
+remox_sec_svc_stacks:
+    .space  3 * 16384
+remox_sec_svc_stacks_top:

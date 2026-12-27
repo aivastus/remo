@@ -211,6 +211,52 @@ def push_kernel(ip: str, image_path: str) -> None:
     print(f"Verified & chainloading new OS live in {time.time() - t0:.2f}s (15s watchdog armed)! 🚀")
 
 
+def install_rapp(ip: str, rapp_path: str) -> None:
+    data = open(rapp_path, "rb").read()
+    total = len(data)
+    crc = zlib.crc32(data) & 0xFFFF_FFFF
+    print(f"Installing {rapp_path} ({total} B, CRC32=0x{crc:08X}) -> {ip} (ZERO reboot!)...")
+
+    t0 = time.time()
+    resp = send_cmd(ip, 0x24, struct.pack("<II", total, crc), seq=1, retries=6, timeout=0.3)
+    if resp[4] != 0xA4:
+        raise RuntimeError(f"RAPP_BEGIN rejected (reply=0x{resp[4]:02X})")
+
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.settimeout(0.25)
+    seq = 2
+    offset = 0
+    try:
+        while offset < total:
+            chunk = data[offset : offset + CHUNK_SIZE]
+            pkt = MAGIC + struct.pack("<BHBI", 0x25, seq & 0xFFFF, 0, offset) + chunk
+            acked = False
+            for _ in range(10):
+                sock.sendto(pkt, (ip, REMO_PORT))
+                try:
+                    r, _ = sock.recvfrom(256)
+                    if r.startswith(MAGIC) and len(r) >= 12 and r[4] == 0xA5:
+                        if struct.unpack_from("<I", r, 8)[0] == offset:
+                            acked = True
+                            break
+                except socket.timeout:
+                    continue
+            if not acked:
+                raise TimeoutError(f"RAPP chunk at {offset} failed")
+            offset += len(chunk)
+            seq += 1
+    finally:
+        sock.close()
+
+    resp = send_cmd(ip, 0x26, b"", seq=seq, retries=5, timeout=0.5)
+    if resp[4] != 0xA6:
+        raise RuntimeError(f"RAPP install failed (reply=0x{resp[4]:02X})")
+    slot = resp[8]
+    ver = resp[9]
+    name = resp[10:].decode("utf-8", errors="replace")
+    print(f"Installed '{name}' v{ver} into slot {slot} in {(time.time() - t0) * 1000:.0f} ms (no reboot)! ⚡")
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description="REMO-NET Mars Rover CLI")
     ap.add_argument("--ip", help="Target Pi IP (auto-discovers if omitted)")
@@ -221,6 +267,17 @@ def main() -> None:
     sub.add_parser("log", help="Fetch circular boot/runtime log from Pi")
     sub.add_parser("bench", help="Benchmark all 18 Nexus 7 stages live on hardware")
     sub.add_parser("reboot", help="Hardware watchdog reboot back to golden SD ROM")
+    sub.add_parser("ps", help="Show live REMOX 4-core SMP load & Dinosaur-Book process table")
+    sub.add_parser("apps", help="List independently installed .rapp apps in RAM registry")
+
+    p_inst = sub.add_parser("install", help="Hot-install/update a .rapp app live over Ethernet (~30ms, zero reboot!)")
+    p_inst.add_argument("rapp", help="Path to .rapp file (e.g. zig-out/bin/posix_hello.rapp)")
+
+    p_run = sub.add_parser("run", help="Spawn an installed .rapp app as a preemptively scheduled SMP process")
+    p_run.add_argument("name", help="App name or slot index (e.g. posix_hello, smp_stress)")
+
+    p_kill = sub.add_parser("kill", help="Terminate a running process by PID")
+    p_kill.add_argument("pid", type=int)
 
     p_scr = sub.add_parser("screen", help="Capture live framebuffer screenshot to PNG/PPM")
     p_scr.add_argument("out", nargs="?", default="remo_screen.png")
@@ -276,6 +333,27 @@ def main() -> None:
     elif args.cmd == "reboot":
         send_cmd(ip, 0x0F)
         print(f"[{ip}] Hardware watchdog reboot triggered!")
+    elif args.cmd == "ps":
+        r = send_cmd(ip, 0x20)
+        print(r[8:].decode("utf-8", errors="replace"), end="")
+    elif args.cmd == "apps":
+        r = send_cmd(ip, 0x21)
+        print(r[8:].decode("utf-8", errors="replace"), end="")
+    elif args.cmd == "install":
+        if not os.path.exists(args.rapp):
+            sys.exit(f"File not found: {args.rapp}")
+        install_rapp(ip, args.rapp)
+    elif args.cmd == "run":
+        r = send_cmd(ip, 0x22, args.name.encode("utf-8"))
+        pid = struct.unpack_from("<I", r, 8)[0] if len(r) >= 12 else 0
+        if pid:
+            print(f"[{ip}] Spawned '{args.name}' -> PID {pid} on SMP Cores 1..3")
+        else:
+            sys.exit(f"Failed to launch '{args.name}' (check `./tools/remo.py apps`)")
+    elif args.cmd == "kill":
+        r = send_cmd(ip, 0x23, struct.pack("<I", args.pid))
+        ok = (len(r) >= 9 and r[8] == 1)
+        print(f"[{ip}] kill PID {args.pid} -> {'OK' if ok else 'not found / protected'}")
     elif args.cmd == "testcard":
         on = 1 if args.state == "on" else 0
         send_cmd(ip, 0x06, bytes([on]))

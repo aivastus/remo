@@ -228,3 +228,85 @@ pub fn enable(vc_mem_base: usize, vc_mem_size: usize) MmuReport {
         .fb_mb_end = fb_mb_end,
     };
 }
+
+/// Enable MMU + L1/L2 caches on a secondary Cortex-A7 core (Cores 1..3) sharing Core 0's l1_table!
+/// CRITICAL: Only invalidates THIS core's L1 D-cache (CSSELR=0) — NEVER touches shared L2 while Core 0 is live!
+pub fn enableSecondaryV7() void {
+    if (!hw.IS_ARMV7) return;
+
+    // Set ACTLR.SMP (bit 6) so this core joins the inner-shareable coherency domain
+    var actlr = asm volatile ("mrc p15, 0, %[r], c1, c0, 1"
+        : [r] "=r" (-> u32),
+    );
+    actlr |= (1 << 6);
+    asm volatile ("mcr p15, 0, %[v], c1, c0, 1"
+        :
+        : [v] "r" (actlr),
+        : .{ .memory = true }
+    );
+    hw.isb();
+
+    // Invalidate ONLY this core's private L1 D-cache (level 0)
+    asm volatile ("mcr p15, 2, %[v], c0, c0, 0"
+        :
+        : [v] "r" (@as(u32, 0)),
+        : .{ .memory = true }
+    );
+    hw.isb();
+    const ccsidr = asm volatile ("mrc p15, 1, %[r], c0, c0, 0"
+        : [r] "=r" (-> u32),
+    );
+    const line_len_shift: u5 = @truncate((ccsidr & 0x7) + 4);
+    const max_way: u32 = (ccsidr >> 3) & 0x3FF;
+    const max_set: u32 = (ccsidr >> 13) & 0x7FFF;
+    const way_shift: u5 = if (max_way == 0) 0 else @intCast(@clz(max_way));
+    var way: u32 = 0;
+    while (way <= max_way) : (way += 1) {
+        var set: u32 = 0;
+        while (set <= max_set) : (set += 1) {
+            const val: u32 = (way << way_shift) | (set << line_len_shift);
+            asm volatile ("mcr p15, 0, %[v], c7, c6, 2"
+                :
+                : [v] "r" (val),
+                : .{ .memory = true }
+            );
+        }
+    }
+    // Invalidate I-cache + branch predictor + TLB
+    asm volatile (
+        \\mcr p15, 0, %[z], c7, c5, 0
+        \\mcr p15, 0, %[z], c7, c5, 6
+        \\mcr p15, 0, %[z], c8, c7, 0
+        :
+        : [z] "r" (@as(u32, 0)),
+        : .{ .memory = true }
+    );
+    hw.dsb();
+
+    // Load identical TTBR0 / TTBCR / DACR as Core 0
+    asm volatile ("mcr p15, 0, %[z], c2, c0, 2"
+        :
+        : [z] "r" (@as(u32, 0)),
+    );
+    const ttbr0_val: u32 = @as(u32, @intFromPtr(&l1_table)) | 0x4A;
+    asm volatile ("mcr p15, 0, %[t], c2, c0, 0"
+        :
+        : [t] "r" (ttbr0_val),
+    );
+    asm volatile ("mcr p15, 0, %[d], c3, c0, 0"
+        :
+        : [d] "r" (@as(u32, 0x5555_5555)),
+    );
+    hw.isb();
+
+    var sctlr = hw.readSctlr();
+    sctlr &= ~@as(u32, (1 << 1) | (1 << 28) | (1 << 29));
+    sctlr |= (1 << 0) | (1 << 2) | (1 << 11) | (1 << 12);
+    asm volatile ("mcr p15, 0, %[v], c1, c0, 0"
+        :
+        : [v] "r" (sctlr),
+        : .{ .memory = true }
+    );
+    hw.dsb();
+    hw.isb();
+}

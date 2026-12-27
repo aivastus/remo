@@ -21,10 +21,10 @@ const usb_eth = @import("usb_eth.zig");
 pub const CalibRect = struct {
     fb_w: u32 = 1920,
     fb_h: u32 = 1080,
-    left: i32 = 24,
-    right: i32 = 24,
-    top: i32 = 24,
-    bottom: i32 = 24,
+    left: i32 = 38,
+    right: i32 = 39,
+    top: i32 = 22,
+    bottom: i32 = 22,
 
     pub fn clamp(self: *CalibRect) void {
         const w: i32 = @intCast(self.fb_w);

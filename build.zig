@@ -39,6 +39,40 @@ pub fn build(b: *std.Build) void {
 
     b.getInstallStep().dependOn(&b.addInstallBinFile(rpi1_bin, "kernel.img").step);
     b.getInstallStep().dependOn(&b.addInstallBinFile(rpi2_bin, "kernel7.img").step);
+
+    // Standalone independently hot-updatable REMOX `.rapp` applications (ARMv7 PIC)
+    const hello_rapp = addRappApp(b, rpi2_target, optimize, "posix_hello", "apps/posix_hello.zig");
+    const stress_rapp = addRappApp(b, rpi2_target, optimize, "smp_stress", "apps/smp_stress.zig");
+    b.getInstallStep().dependOn(&b.addInstallBinFile(hello_rapp, "posix_hello.rapp").step);
+    b.getInstallStep().dependOn(&b.addInstallBinFile(stress_rapp, "smp_stress.rapp").step);
+}
+
+fn addRappApp(
+    b: *std.Build,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+    name: []const u8,
+    root_src: []const u8,
+) std.Build.LazyPath {
+    const mod = b.createModule(.{
+        .root_source_file = b.path(root_src),
+        .target = target,
+        .optimize = optimize,
+        .pic = true,
+        .single_threaded = false,
+        .stack_check = false,
+        .stack_protector = false,
+        .sanitize_c = .off,
+    });
+    const elf = b.addExecutable(.{
+        .name = b.fmt("{s}.rapp.elf", .{name}),
+        .root_module = mod,
+        .linkage = .static,
+    });
+    elf.setLinkerScript(b.path("apps/rapp.ld"));
+    elf.entry = .{ .symbol_name = "_rapp_entry" };
+    const objcopy = elf.addObjCopy(.{ .format = .binary });
+    return objcopy.getOutput();
 }
 
 const KernelSpec = struct {
@@ -66,7 +100,7 @@ fn addRpiKernel(b: *std.Build, spec: KernelSpec) std.Build.LazyPath {
             .{ .name = "build_config", .module = cfg_opts.createModule() },
             .{ .name = "engine", .module = engine_mod },
         },
-        .single_threaded = true,
+        .single_threaded = false,
         .stack_check = false,
         .stack_protector = false,
         .sanitize_c = .off,
@@ -97,7 +131,7 @@ fn createNexus7EngineModule(
         .root_source_file = b.path("../nexus7/src/engine/root.zig"),
         .target = target,
         .optimize = optimize,
-        .single_threaded = true,
+        .single_threaded = false,
         .stack_check = false,
         .stack_protector = false,
     });
