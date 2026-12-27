@@ -9,20 +9,18 @@ const net_mod = @import("net.zig");
 const hotload = @import("hotload.zig");
 const log_mod = @import("log.zig");
 const testcard = @import("testcard.zig");
+const desktop_mod = @import("desktop.zig");
 const usb_eth = @import("usb_eth.zig");
 
-extern const __kernel_start: u8;
-extern const __kernel_end: u8;
+const OsMode = enum { desktop, nexus7, testcard };
 
-// Square-pixel 16:9 640x360 framebuffer for 50Hz Nexus 7 (exact 3x3 -> 1080p, 6x6 -> 4K OLED!).
-// Core Nexus 7 renders at exact 4:3 480x360, with live-toggleable 16:9 ambient wings or OLED pillars,
-// automatically fitted inside the user's calibrated visible TV rectangle!
+// Static in-place Nexus 7 engine & 4:3 480x360 render buffer (zero heap!)
 var demo_engine: engine.DemoEngine = undefined;
 const FB_W: u32 = 640;
 const FB_H: u32 = 360;
 const RENDER_W: usize = 480;
 const RENDER_H: usize = 360;
-const WING_W: usize = (FB_W - RENDER_W) / 2; // 80px left & right wings
+const WING_W: usize = (FB_W - RENDER_W) / 2; // 80px pure OLED black pillars
 const HUD_H: usize = 12;
 
 var render_buf: [RENDER_W * RENDER_H]u32 align(32) = undefined;
@@ -30,6 +28,7 @@ var silent_audio_step_buf: [engine.AUDIO_SAMPLES_PER_VBL * 2]i16 = undefined;
 var audio_dev: hdmi_audio.HdmiAudio = .{};
 var net_stack: net_mod.NetStack = .{};
 var tc_state: testcard.TestCardState = .{};
+var desk: desktop_mod.Desktop = .{};
 
 pub fn panic(msg: []const u8, _: ?*std.builtin.StackTrace, _: ?usize) noreturn {
     hw.uartPuts("\n!!! REMO KERNEL PANIC: ");
@@ -44,6 +43,24 @@ fn mixEngineAudio(eng: *engine.DemoEngine, out: []i16) void {
     eng.mixAudio(out);
 }
 
+fn mixSilence(_: *engine.DemoEngine, out: []i16) void {
+    @memset(out, 0);
+}
+
+fn doHotload(sz: usize) noreturn {
+    hw.delayMs(25);
+    audio_dev.stop();
+    net_stack.eth.shutdown();
+    hotload.execStagedKernel(sz);
+}
+
+fn doReboot() noreturn {
+    hw.delayMs(25);
+    audio_dev.stop();
+    net_stack.eth.shutdown();
+    hotload.hardReboot();
+}
+
 /// Fast burst blit of exact 4:3 480x360 core centered inside 640x360 with pure OLED black pillars,
 /// clipped cleanly inside the calibrated visible TV margins (converted from 1080p -> 360p by /3).
 fn blitFrame(
@@ -51,7 +68,6 @@ fn blitFrame(
     dst_arm_addr: usize,
     pitch_u32: usize,
     hud_on: bool,
-    _: bool,
     cal: *const testcard.CalibRect,
 ) void {
     const dst: [*]u32 = @ptrFromInt(dst_arm_addr);
@@ -77,7 +93,6 @@ fn blitFrame(
         const srow = src[y * RENDER_W ..][0..RENDER_W];
         const drow = dst[y * pitch_u32 ..][0..FB_W];
 
-        // Pure OLED black pillars + crisp centered 480x360 4:3 core
         @memset(drow[0..WING_W], 0xFF00_0000);
         @memcpy(drow[WING_W .. WING_W + RENDER_W], srow);
         @memset(drow[WING_W + RENDER_W .. FB_W], 0xFF00_0000);
@@ -102,47 +117,43 @@ fn drawCompactHud(
     console_mod.fillRect(dst, pitch_u32, FB_W, FB_H, 0, mt + HUD_H - 1, FB_W, 1, 0xFF30_90E0);
 
     var line: [96]u8 = undefined;
-    const text = if (net_stack.hasIp())
-        std.fmt.bufPrint(
-            &line,
-            "{d}.{d}.{d}.{d} | {d}.{d}fps R:{d}.{d} B:{d}.{d} | ${X:0>2}:{X:0>2} {s} | {s}",
-            .{
-                net_stack.ip[0],
-                net_stack.ip[1],
-                net_stack.ip[2],
-                net_stack.ip[3],
-                stats.fps_x10 / 10,
-                stats.fps_x10 % 10,
-                stats.ren_us / 1000,
-                (stats.ren_us % 1000) / 100,
-                stats.blt_us / 1000,
-                (stats.blt_us % 1000) / 100,
-                stats.sync_word >> 8,
-                stats.sync_word & 0xFF,
-                if (stats.wide_on) "16:9" else "4:3 ",
-                stats.stage_label,
-            },
-        ) catch line[0..]
-    else
-        std.fmt.bufPrint(
-            &line,
-            "REMO {d}MHz | {d}.{d}fps R:{d}.{d} B:{d}.{d} | ${X:0>2}:{X:0>2} {s} | {s}",
-            .{
-                stats.arm_mhz,
-                stats.fps_x10 / 10,
-                stats.fps_x10 % 10,
-                stats.ren_us / 1000,
-                (stats.ren_us % 1000) / 100,
-                stats.blt_us / 1000,
-                (stats.blt_us % 1000) / 100,
-                stats.sync_word >> 8,
-                stats.sync_word & 0xFF,
-                if (stats.wide_on) "16:9" else "4:3 ",
-                stats.stage_label,
-            },
-        ) catch line[0..];
-
+    const text = std.fmt.bufPrint(
+        &line,
+        "{d}.{d}.{d}.{d} | {d}.{d}fps R:{d}.{d} B:{d}.{d} | ${X:0>2}:{X:0>2} | {s}",
+        .{
+            net_stack.ip[0],
+            net_stack.ip[1],
+            net_stack.ip[2],
+            net_stack.ip[3],
+            stats.fps_x10 / 10,
+            stats.fps_x10 % 10,
+            stats.ren_us / 1000,
+            (stats.ren_us % 1000) / 100,
+            stats.blt_us / 1000,
+            (stats.blt_us % 1000) / 100,
+            stats.sync_word >> 8,
+            stats.sync_word & 0xFF,
+            stats.stage_label,
+        },
+    ) catch line[0..];
     console_mod.drawStringXY(dst, pitch_u32, FB_W, FB_H, @max(ml + 4, 8), mt + 2, text, 0xFF80_F4FF, 0xFF08_1020, 1, 1);
+}
+
+fn drawExitPill(dst: [*]volatile u32, pitch_u32: usize, taps: u8, cal: *const testcard.CalibRect) void {
+    const mr: usize = @intCast(@max(@divTrunc(cal.right, 3), 0));
+    const mb: usize = @intCast(@max(@divTrunc(cal.bottom, 3), 0));
+    const pw: usize = 216;
+    const ph: usize = 18;
+    const px: usize = if (FB_W > mr + pw + 8) FB_W - mr - pw - 8 else 8;
+    const py: usize = if (FB_H > mb + ph + 8) FB_H - mb - ph - 8 else 8;
+
+    console_mod.fillRect(dst, pitch_u32, FB_W, FB_H, px, py, pw, ph, 0xFF28_1018);
+    console_mod.fillRect(dst, pitch_u32, FB_W, FB_H, px, py, pw, 1, 0xFFFF_6070);
+    console_mod.fillRect(dst, pitch_u32, FB_W, FB_H, px, py + ph - 1, pw, 1, 0xFFFF_6070);
+
+    var buf: [48]u8 = undefined;
+    const txt = std.fmt.bufPrint(&buf, "Exit to REMO OS: {d}/5 taps", .{taps}) catch buf[0..];
+    console_mod.drawStringXY(dst, pitch_u32, FB_W, FB_H, px + 8, py + 5, txt, 0xFFFF_E080, 0xFF28_1018, 1, 1);
 }
 
 fn drawUploadOverlay(fb: mailbox.Framebuffer, page: u32, up: *const net_mod.UploadState) void {
@@ -224,10 +235,107 @@ fn syncFbStats(stats: *net_mod.LiveStats, fb: mailbox.Framebuffer, page: u32) vo
     stats.fb_pitch = fb.pitch;
 }
 
-/// Interactive 1920x1080 Classic Broadcast TV Calibration Test Card loop.
-/// Keeps HDMI audio silent & REMO-NET alive (so screenshots, cal, and hot-reload all work!).
-fn runTestCardLoop(cal: *testcard.CalibRect, stats: *net_mod.LiveStats) void {
-    if (!tc_state.enter(cal.*)) return;
+/// Mode 1: Xerox-inspired REMO Desktop Windowing GUI (960x540, 2x2 integer scale -> 1080p)
+fn runDesktopLoop(
+    cal: *testcard.CalibRect,
+    stats: *net_mod.LiveStats,
+    board_name: []const u8,
+    cpu_name: []const u8,
+    core_mhz: u32,
+    ram_mb: u32,
+) OsMode {
+    if (!desk.enter(cal)) return .nexus7;
+    stats.testcard_on = false;
+    stats.stage_label = "REMO Desktop GUI (960x540)";
+    log_mod.logFmt("Entered REMO Desktop GUI (960x540)", .{});
+
+    var last_refresh_us: u64 = 0;
+    var last_upload_ui_us: u64 = 0;
+
+    while (true) {
+        audio_dev.pumpEngine(&demo_engine, mixSilence);
+
+        if (net_stack.upload.active) {
+            const act = net_stack.poll(stats);
+            if (act == .exec_hotload) {
+                drawUploadOverlay(desk.fb, desk.page, &net_stack.upload);
+                doHotload(act.exec_hotload);
+            }
+            const now = hw.nowUs();
+            if (now -% last_upload_ui_us >= 80_000) {
+                last_upload_ui_us = now;
+                drawUploadOverlay(desk.fb, desk.page, &net_stack.upload);
+            }
+            continue;
+        }
+
+        const hid = net_stack.eth.pollHid();
+        if (hid.key_pressed != 0 or hid.mouse_dx != 0 or hid.mouse_dy != 0 or
+            hid.mouse_click_left or hid.mouse_click_right or hid.mouse_click_mid or
+            hid.mouse_buttons != 0)
+        {
+            switch (desk.handleHid(hid, cal)) {
+                .none => {},
+                .launch_nexus7 => return .nexus7,
+                .launch_testcard => return .testcard,
+                .reboot_rover => doReboot(),
+            }
+        }
+
+        const act = net_stack.poll(stats);
+        switch (act) {
+            .none => {},
+            .set_app => |m| switch (m) {
+                1 => return .nexus7,
+                2 => return .testcard,
+                else => {},
+            },
+            .set_testcard => |on| if (on) return .testcard,
+            .jump_stage => |st| {
+                jumpStageByNumber(&demo_engine, st);
+                return .nexus7;
+            },
+            .set_calib => |c| {
+                cal.left = c.left;
+                cal.right = c.right;
+                cal.top = c.top;
+                cal.bottom = c.bottom;
+                cal.clamp();
+                syncCalStats(stats, cal);
+                desk.dirty = true;
+            },
+            .reboot => doReboot(),
+            .exec_hotload => |sz| doHotload(sz),
+            else => {},
+        }
+
+        const now = hw.nowUs();
+        // Refresh System Inspector counters once per second even when idle
+        if (desk.dirty or (now -% last_refresh_us >= 1_000_000)) {
+            last_refresh_us = now;
+            const dinfo: desktop_mod.DesktopInfo = .{
+                .board_name = board_name,
+                .cpu_name = cpu_name,
+                .arm_mhz = stats.arm_mhz,
+                .core_mhz = core_mhz,
+                .ram_mb = ram_mb,
+                .hdmi_status = stats.hdmi_status,
+                .ip = net_stack.ip,
+                .mac = net_stack.eth.mac,
+                .rx_pkts = net_stack.eth.rx_packets,
+                .tx_pkts = net_stack.eth.tx_packets,
+                .kbd_ok = net_stack.eth.kbd.present,
+                .mouse_ok = net_stack.eth.mouse.present,
+                .cal = cal.*,
+            };
+            desk.render(&dinfo, stats);
+        }
+    }
+}
+
+/// Mode 2: Interactive 1920x1080 Classic Broadcast TV Calibration Test Card
+fn runTestCardLoop(cal: *testcard.CalibRect, stats: *net_mod.LiveStats) OsMode {
+    if (!tc_state.enter(cal.*)) return .desktop;
     stats.testcard_on = true;
     stats.stage_label = "TV Calibration Test Card (1920x1080)";
     syncFbStats(stats, tc_state.fb, 0);
@@ -238,21 +346,13 @@ fn runTestCardLoop(cal: *testcard.CalibRect, stats: *net_mod.LiveStats) void {
     var last_upload_ui_us: u64 = 0;
 
     while (true) {
-        // Keep HDMI audio gently fed with silence so TV stays locked
-        audio_dev.pumpEngine(&demo_engine, struct {
-            fn silence(_: *engine.DemoEngine, out: []i16) void {
-                @memset(out, 0);
-            }
-        }.silence);
+        audio_dev.pumpEngine(&demo_engine, mixSilence);
 
         if (net_stack.upload.active) {
             const act = net_stack.poll(stats);
             if (act == .exec_hotload) {
                 drawUploadOverlay(tc_state.fb, 0, &net_stack.upload);
-                hw.delayMs(25);
-                audio_dev.stop();
-                net_stack.eth.shutdown();
-                hotload.execStagedKernel(act.exec_hotload);
+                doHotload(act.exec_hotload);
             }
             const now = hw.nowUs();
             if (now -% last_upload_ui_us >= 80_000) {
@@ -276,15 +376,28 @@ fn runTestCardLoop(cal: *testcard.CalibRect, stats: *net_mod.LiveStats) void {
             if (tc_state.handleHid(hid)) {
                 cal.* = tc_state.cal;
                 syncCalStats(stats, cal);
-                break;
+                stats.testcard_on = false;
+                log_mod.logFmt("Calibration saved: L={d} R={d} T={d} B={d} -> {d}x{d}", .{
+                    cal.left, cal.right, cal.top, cal.bottom, cal.activeW(), cal.activeH(),
+                });
+                return .desktop;
             }
         }
 
         const act = net_stack.poll(stats);
         switch (act) {
             .none => {},
-            .set_testcard => |on| {
-                if (!on) break;
+            .set_testcard => |on| if (!on) {
+                stats.testcard_on = false;
+                return .desktop;
+            },
+            .set_app => |m| {
+                stats.testcard_on = false;
+                return switch (m) {
+                    1 => .nexus7,
+                    2 => .testcard,
+                    else => .desktop,
+                };
             },
             .set_calib => |c| {
                 tc_state.cal.left = c.left;
@@ -294,294 +407,19 @@ fn runTestCardLoop(cal: *testcard.CalibRect, stats: *net_mod.LiveStats) void {
                 tc_state.cal.clamp();
                 tc_state.dirty = true;
             },
-            .reboot => {
-                hw.delayMs(25);
-                audio_dev.stop();
-                net_stack.eth.shutdown();
-                hotload.hardReboot();
-            },
-            .exec_hotload => |sz| {
-                hw.delayMs(25);
-                audio_dev.stop();
-                net_stack.eth.shutdown();
-                hotload.execStagedKernel(sz);
-            },
+            .reboot => doReboot(),
+            .exec_hotload => |sz| doHotload(sz),
             else => {},
         }
     }
-
-    cal.* = tc_state.cal;
-    syncCalStats(stats, cal);
-    stats.testcard_on = false;
-    log_mod.logFmt("Calibration applied: L={d} R={d} T={d} B={d} -> visible {d}x{d}", .{
-        cal.left, cal.right, cal.top, cal.bottom, cal.activeW(), cal.activeH(),
-    });
 }
 
-/// Returns true if user pressed 'C' / TAB / F1 to open TV Calibration Test Card.
-fn handleHidInput(
-    ev: usb_eth.HidEvent,
-    eng: *engine.DemoEngine,
-    stats: *net_mod.LiveStats,
-) bool {
-    if (ev.mouse_click_left) {
-        stats.paused = !stats.paused;
-        eng.paused = stats.paused;
-    }
-    if (ev.mouse_click_right) {
-        stats.wide_on = !stats.wide_on;
-    }
-    if (ev.mouse_click_mid) {
-        stats.hud_on = !stats.hud_on;
-    }
-
-    switch (ev.key_pressed) {
-        0 => {},
-        0x06, 0x2B, 0x3A => return true, // 'C', TAB, F1 -> TV Calibration Test Card!
-        0x2C => {
-            stats.paused = !stats.paused;
-            eng.paused = stats.paused;
-        },
-        0x04 => stats.wide_on = !stats.wide_on, // 'A': 16:9 <-> 4:3
-        0x0B => stats.hud_on = !stats.hud_on, // 'H': HUD on/off
-        0x50 => eng.seekSongPosDelta(-1),
-        0x4F => eng.seekSongPosDelta(1),
-        0x1E => jumpStageByNumber(eng, 1),
-        0x1F => jumpStageByNumber(eng, 2),
-        0x20 => jumpStageByNumber(eng, 3),
-        0x21 => jumpStageByNumber(eng, 4),
-        0x22 => jumpStageByNumber(eng, 5),
-        0x23 => jumpStageByNumber(eng, 6),
-        0x24 => jumpStageByNumber(eng, 7),
-        0x25 => jumpStageByNumber(eng, 8),
-        0x26 => jumpStageByNumber(eng, 9),
-        0x27 => jumpStageByNumber(eng, 10),
-        0x14 => jumpStageByNumber(eng, 11),
-        0x1A => jumpStageByNumber(eng, 12),
-        0x08 => jumpStageByNumber(eng, 13),
-        0x15 => jumpStageByNumber(eng, 14),
-        0x17 => jumpStageByNumber(eng, 15),
-        0x1C => jumpStageByNumber(eng, 16),
-        0x18 => jumpStageByNumber(eng, 17),
-        0x0C => jumpStageByNumber(eng, 18),
-        else => {},
-    }
-    return false;
-}
-
-export fn kernelMain(r0: u32, r1: u32, r2: u32, boot_cpsr: u32) callconv(.c) noreturn {
-    _ = r0;
-    _ = r1;
-    _ = r2;
-    hw.uartInit();
-    log_mod.logFmt("=== REMO v0.7 MARS ROVER GOLDEN ROM ===", .{});
-
-    // 1. Engage bare-metal Turbo Clock Governor (1000 MHz ARM / 500 MHz Core)
-    mailbox.boostTurboClocks();
-
-    const midr = hw.readMidr();
-    const board = mailbox.queryBoardInfo();
-    var fb = mailbox.initFramebuffer(FB_W, FB_H, true);
-    // Map entire VideoCore RAM aperture Non-Cacheable so runtime 640x360 <-> 1920x1080 switching works!
-    const vc_base: usize = if (board.vc_mem_size > 0) board.vc_mem_base else fb.arm_addr;
-    const vc_size: usize = if (board.vc_mem_size > 0) board.vc_mem_size else fb.size;
-    const mmu_rep = mmu.enable(vc_base, vc_size);
-
-    var con = console_mod.Console.init(fb);
-    con.margin_x = 20;
-    con.drawHeaderBar("REMO OS v0.7 - MARS ROVER + TEST CARD");
-
-    const board_name = mailbox.decodeBoardName(board.board_rev);
-    const soc_name = mailbox.decodeSocName(board.board_rev);
-    const cpu_name = hw.decodeCpuPart(midr);
-    const arm_mhz = board.clk_arm / 1_000_000;
-
-    con.printLine(0xFFFF_FFFF, 1, "Board  : {s} ({s}) Rev=0x{X:0>8}  {s}.img", .{
-        board_name, soc_name, board.board_rev, hw.KERNEL_NAME,
-    });
-    con.printLine(0xFFFF_FFFF, 1, "CPU    : {s}  MIDR=0x{X:0>8}  CPSR=0x{X:0>8}", .{
-        cpu_name, midr, boot_cpsr,
-    });
-    con.printLine(0xFF80_FF90, 1, "Turbo  : ARM={d}MHz Core={d}MHz  RAM={d}+{d}MB  MMU={d} C={d} I={d} Z={d}", .{
-        arm_mhz,
-        board.clk_core / 1_000_000,
-        board.arm_mem_size / (1024 * 1024),
-        board.vc_mem_size / (1024 * 1024),
-        (mmu_rep.sctlr_after >> 0) & 1,
-        (mmu_rep.sctlr_after >> 2) & 1,
-        (mmu_rep.sctlr_after >> 12) & 1,
-        (mmu_rep.sctlr_after >> 11) & 1,
-    });
-    con.printLine(0xFFFF_FFFF, 1, "Video  : Native={d}x{d}  FB={d}x{d}  VC=0x{X:0>8} ({d}MB)", .{
-        board.disp_w, board.disp_h, fb.width, fb.height, vc_base, vc_size / (1024 * 1024),
-    });
-
-    // 2. HDMI Direct MAI Audio init
-    const audio_ok = audio_dev.init(board.clk_pixel);
-    const ad = &audio_dev.diag;
-    con.printLine(
-        if (audio_ok) 0xFF80_FF90 else 0xFFFF_9060,
-        1,
-        "HDMI   : {s}  HSM={d}Hz Pix={d}Hz CTS={d} MAI=0x{X:0>4}",
-        .{ @tagName(ad.status), ad.hsm_hz, ad.pixel_hz, ad.cts_reg, ad.mai_ctl_after & 0xFFFF },
-    );
-
-    // 3. Bare-metal DWC2 USB 2.0 + LAN9514 Ethernet + HID Keyboard/Mouse + DHCP
-    con.printLine(0xFF40_C8FF, 1, "USB    : Probing DWC2 + LAN9514 Eth + HID Kbd/Mouse + DHCP...", .{});
-    _ = net_stack.init(3000);
-    // Disarm 15s Mars-Rover watchdog now that kernel booted & initialized USB/Net cleanly!
-    hotload.disarmWatchdog();
-
-    if (net_stack.isReady()) {
-        con.printLine(
-            if (net_stack.hasIp()) 0xFF80_FF90 else 0xFFFF_F080,
-            1,
-            "Eth    : UP  IP={d}.{d}.{d}.{d} ({s})  MAC={X:0>2}:{X:0>2}:{X:0>2}:{X:0>2}:{X:0>2}:{X:0>2}",
-            .{
-                net_stack.ip[0],            net_stack.ip[1],            net_stack.ip[2],            net_stack.ip[3],
-                @tagName(net_stack.dhcp_state),
-                net_stack.eth.mac[0],       net_stack.eth.mac[1],       net_stack.eth.mac[2],       net_stack.eth.mac[3],
-                net_stack.eth.mac[4],       net_stack.eth.mac[5],
-            },
-        );
-    } else {
-        con.printLine(0xFFFF_9060, 1, "Eth    : {s} DWC2={X:0>8} HPRT={X:0>8} Hub={X:0>8}", .{
-            @tagName(net_stack.eth.stage),
-            net_stack.eth.dwc2_id,
-            net_stack.eth.hprt0,
-            net_stack.eth.hub_vid_pid,
-        });
-    }
-
-    const kbd = &net_stack.eth.kbd;
-    const mse = &net_stack.eth.mouse;
-    con.printLine(
-        if (kbd.present or mse.present) 0xFF80_FF90 else 0xFFCC_DDFF,
-        1,
-        "HID    : Kbd={s} (P{d} {X:0>8} {s})  Mouse={s} (P{d} {X:0>8} {s})",
-        .{
-            if (kbd.present) "OK" else "no", kbd.hub_port, kbd.vid_pid, @tagName(kbd.speed),
-            if (mse.present) "OK" else "no", mse.hub_port, mse.vid_pid, @tagName(mse.speed),
-        },
-    );
-
-    // 4. Initialize Nexus 7 engine
-    const t_init0 = hw.nowUs();
-    demo_engine.initInPlace();
-    const t_init_ms = (hw.nowUs() -% t_init0) / 1000;
-    const t_p1_0 = hw.nowUs();
-    demo_engine.stepVbl();
-    demo_engine.render(&render_buf, RENDER_W, RENDER_H);
-    const t_p1_us = hw.nowUs() -% t_p1_0;
-    demo_engine.initInPlace();
-
-    con.printLine(0xFFFF_F080, 1, "Nexus7 : Init={d}ms 480x360={d}.{d}ms [C=TestCard SPACE=Pause A=16:9 H=HUD]", .{
-        t_init_ms, t_p1_us / 1000, (t_p1_us % 1000) / 100,
-    });
-
-    var cal: testcard.CalibRect = .{ .left = 16, .right = 16, .top = 10, .bottom = 10 };
-    var stats: net_mod.LiveStats = .{
-        .arm_mhz = arm_mhz,
-        .fps_x10 = 500,
-        .ren_us = @intCast(t_p1_us),
-        .hdmi_status = @tagName(ad.status),
-        .hud_on = true,
-        .wide_on = false,
-        .stage_label = "Boot Diag",
-    };
-    syncCalStats(&stats, &cal);
-    syncFbStats(&stats, fb, 0);
-
-    // 5-second boot hold: SPACE pauses, C/TAB/F1 opens 1920x1080 TV Calibration Test Card!
-    const hold_us: u64 = 5_000_000;
-    var elapsed_hold_us: u64 = 0;
-    var last_hold_us = hw.nowUs();
-    const footer_y: usize = @min(con.cursor_y + 10, fb.height - 34);
-    var last_ui_us: u64 = 0;
-    var boot_paused = false;
-    var open_testcard_now = false;
-
-    while (true) {
-        const now = hw.nowUs();
-        const dt = now -% last_hold_us;
-        last_hold_us = now;
-        if (!boot_paused and !net_stack.upload.active) elapsed_hold_us +%= dt;
-        if (elapsed_hold_us >= hold_us and !boot_paused and !net_stack.upload.active) break;
-
-        if (elapsed_hold_us < 350_000 and !boot_paused and !net_stack.upload.active) {
-            audio_dev.pumpTestBeep();
-        } else {
-            audio_dev.pumpEngine(&demo_engine, struct {
-                fn silence(_: *engine.DemoEngine, out: []i16) void {
-                    @memset(out, 0);
-                }
-            }.silence);
-        }
-
-        const hid = net_stack.eth.pollHid();
-        if (hid.key_pressed == 0x06 or hid.key_pressed == 0x2B or hid.key_pressed == 0x3A) {
-            open_testcard_now = true;
-            break;
-        } else if (hid.key_pressed == 0x2C or hid.mouse_click_left) {
-            if (boot_paused) break;
-            boot_paused = true;
-        } else if (hid.key_pressed == 0x28) {
-            break;
-        }
-
-        const act = net_stack.poll(&stats);
-        switch (act) {
-            .set_testcard => |on| if (on) {
-                open_testcard_now = true;
-                break;
-            },
-            .reboot => {
-                hw.delayMs(25);
-                audio_dev.stop();
-                net_stack.eth.shutdown();
-                hotload.hardReboot();
-            },
-            .exec_hotload => |sz| {
-                hw.delayMs(25);
-                audio_dev.stop();
-                net_stack.eth.shutdown();
-                hotload.execStagedKernel(sz);
-            },
-            else => {},
-        }
-
-        if (now -% last_ui_us >= 100_000) {
-            last_ui_us = now;
-            if (net_stack.upload.active) {
-                drawUploadOverlay(fb, 0, &net_stack.upload);
-            } else {
-                const secs_left: u32 = @intCast((hold_us - @min(elapsed_hold_us, hold_us) + 999_999) / 1_000_000);
-                const pct: u32 = @intCast((@min(elapsed_hold_us, hold_us) * 100) / hold_us);
-                var fbuf: [120]u8 = undefined;
-                const ftxt = if (boot_paused)
-                    std.fmt.bufPrint(&fbuf, "PAUSED (SPACE=Run C=TestCard) IP={d}.{d}.{d}.{d} RX={d} TX={d}", .{
-                        net_stack.ip[0], net_stack.ip[1], net_stack.ip[2], net_stack.ip[3],
-                        net_stack.eth.rx_packets, net_stack.eth.tx_packets,
-                    }) catch fbuf[0..]
-                else
-                    std.fmt.bufPrint(&fbuf, "Launch in {d}s (C=TestCard SPACE=Pause) IP={d}.{d}.{d}.{d} RX={d}", .{
-                        secs_left, net_stack.ip[0], net_stack.ip[1], net_stack.ip[2], net_stack.ip[3],
-                        net_stack.eth.rx_packets,
-                    }) catch fbuf[0..];
-                con.drawStatusFooter(footer_y, ftxt, pct);
-            }
-        }
-    }
-
-    if (open_testcard_now) {
-        runTestCardLoop(&cal, &stats);
-        fb = mailbox.initFramebuffer(FB_W, FB_H, true);
-    }
-
-    log_mod.logFmt("=== LAUNCHING NEXUS 7 LIVE DEMO (640x360) ===", .{});
-
-    var pitch_u32: usize = @as(usize, fb.pitch) / 4;
-    var double_buf = (fb.virt_height >= fb.height * 2);
+/// Mode 3: Full-screen 50 Hz PAL Andromeda Nexus 7 Demo.
+/// Safe accidental-exit guard: hit ESC 5 times OR click both mouse buttons (L+R) 5 times to return to REMO Desktop!
+fn runNexus7Loop(cal: *testcard.CalibRect, stats: *net_mod.LiveStats) OsMode {
+    const fb = mailbox.initFramebuffer(FB_W, FB_H, true);
+    const pitch_u32: usize = @as(usize, fb.pitch) / 4;
+    const double_buf = (fb.virt_height >= fb.height * 2);
     var cur_page: u32 = 0;
 
     if (fb.ok) {
@@ -591,32 +429,31 @@ export fn kernelMain(r0: u32, r1: u32, r2: u32, boot_cpsr: u32) callconv(.c) nor
         }
         hw.dsb();
     }
-    syncFbStats(&stats, fb, cur_page);
+    syncFbStats(stats, fb, cur_page);
+    demo_engine.initInPlace();
+    stats.paused = false;
+    stats.testcard_on = false;
+    log_mod.logFmt("Launched Nexus 7 (640x360 4:3 OLED; 5x ESC or 5x L+R mouse to exit)", .{});
 
-    // --- LIVE 50 Hz PAL DEMO LOOP + MARS ROVER TELEMETRY + TEST CARD ---
     const pal_vbl_us: u64 = 20_000;
     var last_tick_us: u64 = hw.nowUs();
     var vbl_accum_us: u64 = pal_vbl_us;
     var fps_window_us: u64 = last_tick_us;
     var fps_frames: u32 = 0;
-    var serial_tick: u32 = 0;
     var last_upload_ui_us: u64 = 0;
+
+    // 5-tap safe exit guard (ESC x5 OR both mouse buttons L+R x5 within 2.5s window)
+    var exit_taps: u8 = 0;
+    var last_tap_us: u64 = 0;
+    var both_btns_down = false;
 
     while (true) {
         if (net_stack.upload.active) {
-            audio_dev.pumpEngine(&demo_engine, struct {
-                fn silence(_: *engine.DemoEngine, out: []i16) void {
-                    @memset(out, 0);
-                }
-            }.silence);
-
-            const act = net_stack.poll(&stats);
+            audio_dev.pumpEngine(&demo_engine, mixSilence);
+            const act = net_stack.poll(stats);
             if (act == .exec_hotload) {
                 drawUploadOverlay(fb, cur_page, &net_stack.upload);
-                hw.delayMs(25);
-                audio_dev.stop();
-                net_stack.eth.shutdown();
-                hotload.execStagedKernel(act.exec_hotload);
+                doHotload(act.exec_hotload);
             }
             const now_u = hw.nowUs();
             if (now_u -% last_upload_ui_us >= 80_000) {
@@ -631,55 +468,91 @@ export fn kernelMain(r0: u32, r1: u32, r2: u32, boot_cpsr: u32) callconv(.c) nor
             audio_dev.pumpEngine(&demo_engine, mixEngineAudio);
         }
 
-        var enter_tc = false;
         while (true) {
+            const now_p = hw.nowUs();
+            if (exit_taps > 0 and (now_p -% last_tap_us) > 2_500_000) {
+                exit_taps = 0;
+            }
+
             const hid = net_stack.eth.pollHid();
-            if (hid.key_pressed != 0 or hid.mouse_click_left or hid.mouse_click_right or hid.mouse_click_mid) {
-                if (handleHidInput(hid, &demo_engine, &stats)) {
-                    enter_tc = true;
-                    break;
+            if (hid.key_pressed != 0 or hid.mouse_buttons != 0 or hid.mouse_click_left or hid.mouse_click_right or hid.mouse_click_mid) {
+                // Check 5-tap BOTH mouse buttons (L+R simultaneously)
+                const both_now = (hid.mouse_buttons & 3) == 3;
+                if (both_now and !both_btns_down) {
+                    if (now_p -% last_tap_us > 2_500_000) exit_taps = 0;
+                    exit_taps += 1;
+                    last_tap_us = now_p;
+                    if (exit_taps >= 5) return .desktop;
+                }
+                both_btns_down = both_now;
+
+                // Check 5-tap ESC key (0x29)
+                if (hid.key_pressed == 0x29) {
+                    if (now_p -% last_tap_us > 2_500_000) exit_taps = 0;
+                    exit_taps += 1;
+                    last_tap_us = now_p;
+                    if (exit_taps >= 5) return .desktop;
+                } else if (hid.key_pressed != 0) {
+                    switch (hid.key_pressed) {
+                        0x2C => {
+                            stats.paused = !stats.paused;
+                            demo_engine.paused = stats.paused;
+                        },
+                        0x0B => stats.hud_on = !stats.hud_on, // 'H': HUD on/off
+                        0x50 => demo_engine.seekSongPosDelta(-1),
+                        0x4F => demo_engine.seekSongPosDelta(1),
+                        0x1E => jumpStageByNumber(&demo_engine, 1),
+                        0x1F => jumpStageByNumber(&demo_engine, 2),
+                        0x20 => jumpStageByNumber(&demo_engine, 3),
+                        0x21 => jumpStageByNumber(&demo_engine, 4),
+                        0x22 => jumpStageByNumber(&demo_engine, 5),
+                        0x23 => jumpStageByNumber(&demo_engine, 6),
+                        0x24 => jumpStageByNumber(&demo_engine, 7),
+                        0x25 => jumpStageByNumber(&demo_engine, 8),
+                        0x26 => jumpStageByNumber(&demo_engine, 9),
+                        0x27 => jumpStageByNumber(&demo_engine, 10),
+                        0x14 => jumpStageByNumber(&demo_engine, 11),
+                        0x1A => jumpStageByNumber(&demo_engine, 12),
+                        0x08 => jumpStageByNumber(&demo_engine, 13),
+                        0x15 => jumpStageByNumber(&demo_engine, 14),
+                        0x17 => jumpStageByNumber(&demo_engine, 15),
+                        0x1C => jumpStageByNumber(&demo_engine, 16),
+                        0x18 => jumpStageByNumber(&demo_engine, 17),
+                        0x0C => jumpStageByNumber(&demo_engine, 18),
+                        else => {},
+                    }
                 }
             }
-            const act = net_stack.poll(&stats);
+
+            const act = net_stack.poll(stats);
             switch (act) {
                 .none => {},
                 .jump_stage => |st| jumpStageByNumber(&demo_engine, st),
                 .set_config => |c| {
                     if (c.hud != 0xFF) stats.hud_on = (c.hud != 0);
-                    if (c.wide != 0xFF) stats.wide_on = (c.wide != 0);
                     if (c.paused != 0xFF) {
                         stats.paused = (c.paused != 0);
                         demo_engine.paused = stats.paused;
                     }
                 },
-                .set_testcard => |on| {
-                    if (on) {
-                        enter_tc = true;
-                        break;
-                    }
+                .set_app => |m| switch (m) {
+                    0 => return .desktop,
+                    2 => return .testcard,
+                    else => {},
                 },
+                .set_testcard => |on| if (on) return .testcard,
                 .set_calib => |c| {
                     cal.left = c.left;
                     cal.right = c.right;
                     cal.top = c.top;
                     cal.bottom = c.bottom;
                     cal.clamp();
-                    syncCalStats(&stats, &cal);
+                    syncCalStats(stats, cal);
                 },
-                .reboot => {
-                    hw.delayMs(25);
-                    audio_dev.stop();
-                    net_stack.eth.shutdown();
-                    hotload.hardReboot();
-                },
-                .exec_hotload => |sz| {
-                    hw.delayMs(25);
-                    audio_dev.stop();
-                    net_stack.eth.shutdown();
-                    hotload.execStagedKernel(sz);
-                },
+                .reboot => doReboot(),
+                .exec_hotload => |sz| doHotload(sz),
             }
-            if (net_stack.upload.active or enter_tc) break;
+            if (net_stack.upload.active) break;
 
             const now = hw.nowUs();
             vbl_accum_us +%= now -% last_tick_us;
@@ -690,25 +563,6 @@ export fn kernelMain(r0: u32, r1: u32, r2: u32, boot_cpsr: u32) callconv(.c) nor
             }
         }
         if (net_stack.upload.active) continue;
-
-        if (enter_tc) {
-            runTestCardLoop(&cal, &stats);
-            fb = mailbox.initFramebuffer(FB_W, FB_H, true);
-            pitch_u32 = @as(usize, fb.pitch) / 4;
-            double_buf = (fb.virt_height >= fb.height * 2);
-            cur_page = 0;
-            if (fb.ok) {
-                console_mod.fillRect(fb.backBuffer(0), pitch_u32, fb.width, fb.height, 0, 0, fb.width, fb.height, 0xFF00_0000);
-                if (double_buf) {
-                    console_mod.fillRect(fb.backBuffer(1), pitch_u32, fb.width, fb.height, 0, 0, fb.width, fb.height, 0xFF00_0000);
-                }
-                hw.dsb();
-            }
-            syncFbStats(&stats, fb, cur_page);
-            last_tick_us = hw.nowUs();
-            vbl_accum_us = pal_vbl_us;
-            continue;
-        }
 
         var steps: u32 = 0;
         while (vbl_accum_us >= pal_vbl_us and steps < 4) : (steps += 1) {
@@ -741,9 +595,12 @@ export fn kernelMain(r0: u32, r1: u32, r2: u32, boot_cpsr: u32) callconv(.c) nor
             const page_arm_addr = fb.arm_addr + @as(usize, draw_page) * @as(usize, fb.height) * @as(usize, fb.pitch);
             const dst_vol: [*]volatile u32 = @ptrFromInt(page_arm_addr);
 
-            blitFrame(&render_buf, page_arm_addr, pitch_u32, stats.hud_on, stats.wide_on, &cal);
+            blitFrame(&render_buf, page_arm_addr, pitch_u32, stats.hud_on, cal);
             if (stats.hud_on) {
-                drawCompactHud(dst_vol, pitch_u32, &stats, &cal);
+                drawCompactHud(dst_vol, pitch_u32, stats, cal);
+            }
+            if (exit_taps > 0 and exit_taps < 5) {
+                drawExitPill(dst_vol, pitch_u32, exit_taps, cal);
             }
             hw.dsb();
 
@@ -751,7 +608,7 @@ export fn kernelMain(r0: u32, r1: u32, r2: u32, boot_cpsr: u32) callconv(.c) nor
                 cur_page = draw_page;
                 _ = mailbox.setVirtualOffset(0, cur_page * fb.height);
             }
-            syncFbStats(&stats, fb, cur_page);
+            syncFbStats(stats, fb, cur_page);
             stats.blt_us = @intCast(hw.nowUs() -% b0_us);
         }
 
@@ -762,21 +619,74 @@ export fn kernelMain(r0: u32, r1: u32, r2: u32, boot_cpsr: u32) callconv(.c) nor
             stats.fps_x10 = @intCast((@as(u64, fps_frames) * 10_000_000) / win_dt);
             fps_frames = 0;
             fps_window_us = now_fps;
-
-            serial_tick += 1;
-            if (serial_tick <= 3 or (serial_tick % 15 == 0)) {
-                log_mod.logFmt("LIVE: fps={d}.{d} ren={d}.{d}ms blt={d}.{d}ms vbl={d} sync=${X:0>4} {s}", .{
-                    stats.fps_x10 / 10,
-                    stats.fps_x10 % 10,
-                    stats.ren_us / 1000,
-                    (stats.ren_us % 1000) / 100,
-                    stats.blt_us / 1000,
-                    (stats.blt_us % 1000) / 100,
-                    stats.vbl,
-                    stats.sync_word,
-                    stats.stage_label,
-                });
-            }
         }
+    }
+}
+
+export fn kernelMain(r0: u32, r1: u32, r2: u32, boot_cpsr: u32) callconv(.c) noreturn {
+    _ = r0;
+    _ = r1;
+    _ = r2;
+    hw.uartInit();
+    log_mod.logFmt("=== REMO OS v0.8 - XEROX-INSPIRED DESKTOP + MARS ROVER ===", .{});
+
+    mailbox.boostTurboClocks();
+
+    const midr = hw.readMidr();
+    const board = mailbox.queryBoardInfo();
+    const boot_fb = mailbox.initFramebuffer(FB_W, FB_H, false);
+    const vc_base: usize = if (board.vc_mem_size > 0) board.vc_mem_base else boot_fb.arm_addr;
+    const vc_size: usize = if (board.vc_mem_size > 0) board.vc_mem_size else boot_fb.size;
+    _ = mmu.enable(vc_base, vc_size);
+
+    const board_name = mailbox.decodeBoardName(board.board_rev);
+    const cpu_name = hw.decodeCpuPart(midr);
+    const arm_mhz = board.clk_arm / 1_000_000;
+    const core_mhz = board.clk_core / 1_000_000;
+    const ram_mb = (board.arm_mem_size + board.vc_mem_size) / (1024 * 1024);
+
+    // Quick boot progress splash while USB + DHCP + Engine come up (~2 seconds!)
+    var con = console_mod.Console.init(boot_fb);
+    con.margin_x = 24;
+    con.drawHeaderBar("REMO OS v0.8 - BOOTING...");
+    con.printLine(0xFFFF_FFFF, 1, "Hardware : {s} | {s} @ {d}MHz (CPSR=0x{X:0>8})", .{ board_name, cpu_name, arm_mhz, boot_cpsr });
+
+    _ = audio_dev.init(board.clk_pixel);
+    con.printLine(0xFF80_FF90, 1, "HDMI     : {s} (HSM={d}Hz Pix={d}Hz CTS={d})", .{
+        @tagName(audio_dev.diag.status), audio_dev.diag.hsm_hz, audio_dev.diag.pixel_hz, audio_dev.diag.cts_reg,
+    });
+
+    con.printLine(0xFF40_C8FF, 1, "USB/Net  : Initializing DWC2 + LAN9514 + HID Keyboard/Mouse + DHCP...", .{});
+    _ = net_stack.init(3000);
+    hotload.disarmWatchdog();
+
+    con.printLine(0xFF80_FF90, 1, "Network  : {s}  IP={d}.{d}.{d}.{d}  Kbd={s}  Mouse={s}", .{
+        @tagName(net_stack.eth.stage),
+        net_stack.ip[0], net_stack.ip[1], net_stack.ip[2], net_stack.ip[3],
+        if (net_stack.eth.kbd.present) "OK" else "no",
+        if (net_stack.eth.mouse.present) "OK" else "no",
+    });
+
+    demo_engine.initInPlace();
+
+    var cal: testcard.CalibRect = .{ .left = 16, .right = 16, .top = 10, .bottom = 10 };
+    var stats: net_mod.LiveStats = .{
+        .arm_mhz = arm_mhz,
+        .fps_x10 = 500,
+        .hdmi_status = @tagName(audio_dev.diag.status),
+        .hud_on = false, // Clean zero-HUD Nexus 7 by default (toggle with 'H' or remo.py hud on)
+        .wide_on = false,
+        .stage_label = "REMO Desktop",
+    };
+    syncCalStats(&stats, &cal);
+
+    // Master OS mode loop: boot straight into the Xerox-inspired REMO Desktop GUI!
+    var mode: OsMode = .desktop;
+    while (true) {
+        mode = switch (mode) {
+            .desktop => runDesktopLoop(&cal, &stats, board_name, cpu_name, core_mhz, ram_mb),
+            .testcard => runTestCardLoop(&cal, &stats),
+            .nexus7 => runNexus7Loop(&cal, &stats),
+        };
     }
 }

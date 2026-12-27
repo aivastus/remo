@@ -19,6 +19,7 @@ pub const ControlAction = union(enum) {
     jump_stage: u8, // 1..18
     set_config: struct { hud: u8, wide: u8, paused: u8 }, // 0xFF = keep current
     set_testcard: bool,
+    set_app: u8, // 0=desktop, 1=nexus7, 2=testcard
     set_calib: struct { left: i16, right: i16, top: i16, bottom: i16 },
     reboot,
     exec_hotload: usize, // verified image_size ready at 0x02000000
@@ -440,6 +441,14 @@ pub const NetStack = struct {
                     .top = std.mem.readInt(i16, body[4..6], .little),
                     .bottom = std.mem.readInt(i16, body[6..8], .little),
                 } };
+            },
+            0x08 => {
+                // SET_APP <0=desktop, 1=nexus7, 2=testcard>
+                if (body.len < 1) return .none;
+                reply[4] = 0x88;
+                reply[8] = body[0];
+                self.sendUdp(src_mac, self.ip, src_ip, REMO_UDP_PORT, src_port, reply[0..9]);
+                return .{ .set_app = body[0] };
             },
             0x0F => {
                 // REBOOT via hardware watchdog back to golden SD ROM
