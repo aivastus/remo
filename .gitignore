@@ -1,0 +1,8 @@
+.zig-cache/
+zig-out/
+.DS_Store
+
+# Third-party Raspberry Pi GPU firmware blobs (downloaded from raspberrypi/firmware)
+firmware/*.bin
+firmware/*.elf
+firmware/*.dat

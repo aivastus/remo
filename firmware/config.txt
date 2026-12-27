@@ -1,0 +1,20 @@
+# REMO — Bare-Metal Zig OS for Andromeda's Nexus 7 (1994)
+# Universal SD card for Raspberry Pi 1 / Zero (kernel.img) & Pi 2 / Pi 3 (kernel7.img)
+
+# Force HDMI output in HDMI mode (audio enabled, not DVI)
+hdmi_force_hotplug=1
+hdmi_drive=2
+
+# Native 1080p @ 50Hz PAL — exact 1:1 Amiga 50Hz VBL refresh (supported by LG CX OLED)
+hdmi_group=1
+hdmi_mode=31
+
+# Crisp pixel-exact display without overscan borders
+disable_overscan=1
+disable_splash=1
+
+# 64MB GPU memory (plenty for double-buffered framebuffer + VideoCore hardware scaling)
+gpu_mem=64
+
+# Run 32-bit kernel7.img on Pi 2 & Pi 3 (Pi 1/Zero automatically boots kernel.img)
+arm_64bit=0

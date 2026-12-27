@@ -1,0 +1,193 @@
+const hw = @import("hw.zig");
+
+extern const __dma_start: u8;
+extern const __dma_end: u8;
+
+// 16KB-aligned L1 translation table: 4096 x 1MB flat sections covering 4GB
+var l1_table: [4096]u32 align(16384) linksection(".mmu_table") = undefined;
+
+// Section descriptor flags (ARMv6/ARMv7 short-descriptor format):
+// Bits [1:0] = 0b10 (Section)
+// AP[1:0] (bits 11:10) = 0b11 (Full RW access)
+// Domain (bits 8:5) = 0
+const DESC_SECTION: u32 = 0x2;
+const DESC_AP_RW: u32 = 0x3 << 10;
+const DESC_XN: u32 = 1 << 4;
+const DESC_S: u32 = 1 << 16;
+
+// Normal Memory, Outer & Inner Write-Back, Write-Allocate (TEX=001, C=1, B=1)
+const ATTR_NORMAL_WBWA: u32 = (1 << 12) | (1 << 3) | (1 << 2);
+// Normal Memory, Outer & Inner Non-Cacheable (TEX=001, C=0, B=0)
+const ATTR_NORMAL_NC: u32 = (1 << 12);
+// Device / Write-Combining (TEX=000, C=0, B=1)
+const ATTR_DEVICE: u32 = (1 << 2) | DESC_XN;
+// Strongly-ordered (TEX=000, C=0, B=0)
+const ATTR_STRONGLY_ORDERED: u32 = DESC_XN;
+
+pub const MmuReport = struct {
+    sctlr_before: u32,
+    sctlr_after: u32,
+    dma_mb_start: u32,
+    dma_mb_end: u32,
+    fb_mb_start: u32,
+    fb_mb_end: u32,
+};
+
+/// Invalidate entire L1 D-cache on ARMv7 by set/way before enabling D-cache.
+fn invalidateDcacheV7() void {
+    // Select L1 data cache (CSSELR = 0)
+    asm volatile ("mcr p15, 2, %[v], c0, c0, 0"
+        :
+        : [v] "r" (@as(u32, 0)),
+    );
+    hw.isb();
+
+    const ccsidr = asm volatile ("mrc p15, 1, %[r], c0, c0, 0"
+        : [r] "=r" (-> u32),
+    );
+    const line_len_shift: u5 = @truncate((ccsidr & 0x7) + 4);
+    const max_way: u32 = (ccsidr >> 3) & 0x3FF;
+    const max_set: u32 = (ccsidr >> 13) & 0x7FFF;
+    const way_shift: u5 = @intCast(@clz(max_way));
+
+    var way: u32 = 0;
+    while (way <= max_way) : (way += 1) {
+        var set: u32 = 0;
+        while (set <= max_set) : (set += 1) {
+            const val: u32 = (way << way_shift) | (set << line_len_shift);
+            asm volatile ("mcr p15, 0, %[v], c7, c6, 2"
+                :
+                : [v] "r" (val),
+                : .{ .memory = true }
+            );
+        }
+    }
+    hw.dsb();
+}
+
+/// Enable 1:1 flat MMU + L1/L2 caches + branch prediction.
+/// Keeps `.dma_uncached` Non-Cacheable, framebuffer Non-Cacheable (fast coherent writes),
+/// and MMIO peripherals Device memory.
+pub fn enable(fb_arm_addr: usize, fb_size: usize) MmuReport {
+    const sctlr_before = hw.readSctlr();
+
+    const dma_mb_start: u32 = @truncate(@intFromPtr(&__dma_start) >> 20);
+    const dma_mb_end: u32 = @truncate((@intFromPtr(&__dma_end) + 0xFFFFF) >> 20);
+    const fb_mb_start: u32 = @truncate(fb_arm_addr >> 20);
+    const fb_mb_end: u32 = if (fb_size > 0) @truncate((fb_arm_addr + fb_size + 0xFFFFF) >> 20) else fb_mb_start;
+    const periph_mb: u32 = hw.PERIPH_BASE >> 20;
+
+    const share_bit: u32 = if (hw.IS_ARMV7) DESC_S else 0;
+
+    for (0..4096) |mb_usize| {
+        const mb: u32 = @intCast(mb_usize);
+        const base_addr: u32 = mb << 20;
+
+        var attrs: u32 = undefined;
+        if (mb >= periph_mb and mb < periph_mb + 32) {
+            // SoC peripherals (+ ARM local peripherals at 0x40000000 on Pi 2/3)
+            attrs = ATTR_DEVICE;
+        } else if (mb >= dma_mb_start and mb < dma_mb_end) {
+            // Uncached DMA & Mailbox buffer region
+            attrs = ATTR_NORMAL_NC | share_bit;
+        } else if (fb_size > 0 and mb >= fb_mb_start and mb < fb_mb_end) {
+            // Framebuffer: Non-cacheable Normal so VideoCore HVS sees every pixel immediately
+            attrs = ATTR_NORMAL_NC | share_bit;
+        } else if (mb < periph_mb) {
+            // Normal RAM: Write-Back Write-Allocate Cacheable!
+            attrs = ATTR_NORMAL_WBWA | share_bit;
+        } else {
+            attrs = ATTR_STRONGLY_ORDERED;
+        }
+
+        l1_table[mb_usize] = base_addr | DESC_SECTION | DESC_AP_RW | attrs;
+    }
+
+    hw.dsb();
+
+    // On Cortex-A7 (0xC07), ensure ACTLR.SMP (bit 6) is set so caches work properly
+    const cpu_part = (hw.readMidr() >> 4) & 0xFFF;
+    if (hw.IS_ARMV7 and cpu_part == 0xC07) {
+        var actlr = asm volatile ("mrc p15, 0, %[r], c1, c0, 1"
+            : [r] "=r" (-> u32),
+        );
+        actlr |= (1 << 6);
+        asm volatile ("mcr p15, 0, %[v], c1, c0, 1"
+            :
+            : [v] "r" (actlr),
+            : .{ .memory = true }
+        );
+        hw.isb();
+    }
+
+    // Invalidate caches, branch predictor, and TLBs
+    if (hw.IS_ARMV7) {
+        invalidateDcacheV7();
+        // Invalidate I-cache + branch predictor + TLB
+        asm volatile (
+            \\mcr p15, 0, %[z], c7, c5, 0
+            \\mcr p15, 0, %[z], c7, c5, 6
+            \\mcr p15, 0, %[z], c8, c7, 0
+            :
+            : [z] "r" (@as(u32, 0)),
+            : .{ .memory = true }
+        );
+    } else {
+        // ARMv6: invalidate I+D caches, branch target cache, TLB
+        asm volatile (
+            \\mcr p15, 0, %[z], c7, c7, 0
+            \\mcr p15, 0, %[z], c7, c5, 6
+            \\mcr p15, 0, %[z], c8, c7, 0
+            :
+            : [z] "r" (@as(u32, 0)),
+            : .{ .memory = true }
+        );
+    }
+    hw.dsb();
+
+    // Set TTBCR = 0 (use TTBR0 for all 4GB)
+    asm volatile ("mcr p15, 0, %[z], c2, c0, 2"
+        :
+        : [z] "r" (@as(u32, 0)),
+    );
+
+    // Set TTBR0 = l1_table physical address (with inner/outer WBWA walk attributes on ARMv7)
+    const ttbr0_val: u32 = @as(u32, @intFromPtr(&l1_table)) | (if (hw.IS_ARMV7) @as(u32, 0x4A) else @as(u32, 0x00));
+    asm volatile ("mcr p15, 0, %[t], c2, c0, 0"
+        :
+        : [t] "r" (ttbr0_val),
+    );
+
+    // Domain 0 = Client (0b01)
+    asm volatile ("mcr p15, 0, %[d], c3, c0, 0"
+        :
+        : [d] "r" (@as(u32, 0x5555_5555)),
+    );
+    hw.isb();
+
+    // Enable MMU (M=0), D-cache (C=2), Branch prediction (Z=11), I-cache (I=12)
+    // Clear strict alignment fault (A=1) and set unaligned support (U=22 on ARMv6)
+    var sctlr = hw.readSctlr();
+    sctlr &= ~@as(u32, (1 << 1) | (1 << 28) | (1 << 29)); // Clear A, TRE, AFE
+    sctlr |= (1 << 0) | (1 << 2) | (1 << 11) | (1 << 12); // M | C | Z | I
+    if (!hw.IS_ARMV7) {
+        sctlr |= (1 << 22) | (1 << 23); // U (unaligned) | XP (ARMv6 extended page tables)
+    }
+
+    asm volatile ("mcr p15, 0, %[v], c1, c0, 0"
+        :
+        : [v] "r" (sctlr),
+        : .{ .memory = true }
+    );
+    hw.dsb();
+    hw.isb();
+
+    return .{
+        .sctlr_before = sctlr_before,
+        .sctlr_after = hw.readSctlr(),
+        .dma_mb_start = dma_mb_start,
+        .dma_mb_end = dma_mb_end,
+        .fb_mb_start = fb_mb_start,
+        .fb_mb_end = fb_mb_end,
+    };
+}
