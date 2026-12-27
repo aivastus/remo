@@ -14,6 +14,7 @@ const usb_eth = @import("usb_eth.zig");
 const smp = @import("smp.zig");
 const sched = @import("sched.zig");
 const app_loader = @import("app_loader.zig");
+const js_runtime = @import("js_runtime.zig");
 
 const OsMode = enum { desktop, nexus7, testcard };
 
@@ -691,6 +692,12 @@ export fn kernelMain(r0: u32, r1: u32, r2: u32, boot_cpsr: u32) callconv(.c) nor
 
     demo_engine.initInPlace();
     _ = app_loader.installedCount();
+    if (js_runtime.init()) {
+        var js_out: [160]u8 = undefined;
+        const js_res = js_runtime.eval("`ES2023 OK: 2**10=${2**10} sin(pi/2)=${Math.sin(Math.PI/2).toFixed(3)} year=${new Uint16Array([1994])[0]}`", &js_out);
+        const trimmed = std.mem.trimEnd(u8, js_res, "\r\n ");
+        con.printLine(0xFFFF_D060, 1, "QuickJS  : {s}", .{trimmed});
+    }
 
     var stats: net_mod.LiveStats = .{
         .arm_mhz = arm_mhz,

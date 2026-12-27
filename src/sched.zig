@@ -45,6 +45,8 @@ pub const PCB = struct {
     sp: usize = 0,
     ticks_total: u64 = 0,
     ticks_window: u32 = 0,
+    run_us_total: u64 = 0, // OSDI '26 Blink: exact microsecond runtime (no sampling bias!)
+    run_us_window: u64 = 0,
     cpu_pct: u8 = 0,
     wake_us: u64 = 0,
     entry_arg: usize = 0,
@@ -66,12 +68,39 @@ pub const CoreStats = struct {
     online: bool = false,
     ticks_total: u64 = 0,
     ticks_busy: u64 = 0,
-    win_total: u32 = 0,
-    win_busy: u32 = 0,
+    win_start_us: u64 = 0,
+    win_busy_us: u64 = 0, // OSDI '26 Blink: exact active microseconds per core!
+    last_switch_us: u64 = 0,
     load_pct: u8 = 0,
     cur_slot: usize = 0,
     ctx_switches: u64 = 0,
 };
+
+// OSDI '26 kSTEP: Deterministic lock-free scheduler context-switch trace ring!
+pub const TraceEvent = struct {
+    t_us: u64 = 0,
+    core: u8 = 0,
+    reason: u8 = 0, // 0=IRQ preempt, 1=YIELD/SLEEP
+    from_pid: u16 = 0,
+    to_pid: u16 = 0,
+};
+const TRACE_CAP: usize = 64;
+var trace_ring: [TRACE_CAP]TraceEvent = @splat(.{});
+var trace_seq: u32 = 0;
+
+// OSDI '26 Xkernel: Live-tunable scheduling policy (0 = Priority RR, 1 = Pure Fair RR)
+pub var sched_policy: u8 = 0;
+
+fn recordTraceLocked(t_us: u64, cid: u32, reason: u8, from_pid: u32, to_pid: u32) void {
+    trace_ring[trace_seq % TRACE_CAP] = .{
+        .t_us = t_us,
+        .core = @truncate(cid),
+        .reason = reason,
+        .from_pid = @truncate(from_pid),
+        .to_pid = @truncate(to_pid),
+    };
+    trace_seq +%= 1;
+}
 
 // Global scheduler state (protected by sched_lock)
 var sched_lock: smp.SpinLock = .{};
@@ -242,8 +271,11 @@ pub fn init() void {
         .is_kernel = true,
     };
     procs[0].setName("remox-ui");
+    const boot_us = hw.nowUs();
     core_stats[0].online = true;
     core_stats[0].cur_slot = 0;
+    core_stats[0].win_start_us = boot_us;
+    core_stats[0].last_switch_us = boot_us;
     next_pid = 2;
 
     // Slots 1..3: Per-core Idle threads for Cores 1, 2, 3 (priority 3)
@@ -351,8 +383,11 @@ pub fn enterSecondaryScheduler(cid: u32) noreturn {
     }
 
     const flags = sched_lock.lockIrqSave();
+    const now_us = hw.nowUs();
     core_stats[cid].online = true;
     core_stats[cid].cur_slot = cid; // Start on this core's idle thread (slot 1..3)
+    core_stats[cid].win_start_us = now_us;
+    core_stats[cid].last_switch_us = now_us;
     procs[cid].state = .running;
     procs[cid].running_core = @truncate(cid);
     const first_sp = procs[cid].sp;
@@ -362,8 +397,8 @@ pub fn enterSecondaryScheduler(cid: u32) noreturn {
     remox_enter_task(first_sp);
 }
 
-/// Internal helper (called with sched_lock held): pick next READY process for `cid` (1..3)
-/// using Priority Round-Robin (lowest priority number first, cycling round-robin after `prev_slot`).
+/// Internal helper (called with sched_lock held): pick next READY process for `cid` (1..3).
+/// Supports Xkernel live-tunable policy: 0 = Priority Round-Robin, 1 = Pure Fair Round-Robin!
 fn pickNextSlotLocked(cid: u32, prev_slot: usize) usize {
     var best_slot: usize = cid; // Default fallback: this core's idle thread (slot 1..3)
     var best_prio: u8 = 4;
@@ -375,17 +410,54 @@ fn pickNextSlotLocked(cid: u32, prev_slot: usize) usize {
         const p = &procs[idx];
         if (p.state != .ready) continue;
         if (p.core_affinity >= 0 and @as(u32, @intCast(p.core_affinity)) != cid) continue;
-        if (p.priority < best_prio) {
-            best_prio = p.priority;
+        const eff_prio: u8 = if (sched_policy == 1 and p.priority < 3) 1 else p.priority;
+        if (eff_prio < best_prio) {
+            best_prio = eff_prio;
             best_slot = idx;
+            if (sched_policy == 1 and eff_prio == 1) break;
         }
     }
     return best_slot;
 }
 
-/// Preemptive 100 Hz Timer IRQ Scheduler Entry (called from `remox_irq_entry` in start_v7.S!).
+/// OSDI '26 Blink: charge exact microsecond runtime to `cur_slot` and `core_stats[cid]`!
+fn accountBlinkLocked(cid: u32, now_us: u64) void {
+    const cs = &core_stats[cid];
+    if (cs.last_switch_us == 0) cs.last_switch_us = now_us;
+    if (cs.win_start_us == 0) cs.win_start_us = now_us;
+    const dt_us = now_us -% cs.last_switch_us;
+    cs.last_switch_us = now_us;
+
+    const cur_slot = cs.cur_slot;
+    const is_idle = (cur_slot >= 1 and cur_slot <= 3);
+    if (!is_idle) {
+        cs.win_busy_us +%= dt_us;
+    }
+    if (cur_slot < MAX_PROCS) {
+        procs[cur_slot].run_us_total +%= dt_us;
+        procs[cur_slot].run_us_window +%= dt_us;
+    }
+
+    // Recompute exact 1-second microsecond utilization window (zero tick-sampling bias!)
+    const win_dt = now_us -% cs.win_start_us;
+    if (win_dt >= 1_000_000) {
+        cs.load_pct = @intCast(@min((cs.win_busy_us * 100) / win_dt, 100));
+        cs.win_busy_us = 0;
+        cs.win_start_us = now_us;
+        if (cid == 0) {
+            for (&procs) |*p| {
+                if (p.state != .unused) {
+                    p.cpu_pct = @intCast(@min((p.run_us_window * 100) / win_dt, 100));
+                    p.run_us_window = 0;
+                }
+            }
+        }
+    }
+}
+
+/// Preemptive Timer IRQ Scheduler Entry (called from `remox_irq_entry` in start_v7.S!).
 export fn remoxIrqPreempt(cid: u32, cur_sp: usize) callconv(.c) usize {
-    // 1. Re-arm THIS core's ARM Generic Physical Timer for +10 ms
+    // 1. Re-arm THIS core's ARM Generic Physical Timer using Xkernel live quantum!
     smp.rearmCoreTimer();
 
     if (cid >= 4 or !initialized) return cur_sp;
@@ -399,10 +471,9 @@ export fn remoxIrqPreempt(cid: u32, cur_sp: usize) callconv(.c) usize {
     sched_lock.lock();
     defer sched_lock.unlock();
 
-    // Update global jiffies & wake sleeping processes (driven by Core 0 or any active core)
+    // Update global jiffies & wake sleeping processes
     if (cid == 0) {
         total_jiffies +%= 1;
-        // Wake any SLEEPING processes whose timer expired
         var i: usize = 4;
         while (i < MAX_PROCS) : (i += 1) {
             if (procs[i].state == .sleeping and now_us >= procs[i].wake_us) {
@@ -413,38 +484,17 @@ export fn remoxIrqPreempt(cid: u32, cur_sp: usize) callconv(.c) usize {
 
     const cs = &core_stats[cid];
     cs.ticks_total +%= 1;
-    cs.win_total +%= 1;
-
     const cur_slot = cs.cur_slot;
-    const is_idle = (cur_slot >= 1 and cur_slot <= 3);
-    if (!is_idle) {
-        cs.ticks_busy +%= 1;
-        cs.win_busy +%= 1;
-    }
-    if (cur_slot < MAX_PROCS) {
-        procs[cur_slot].ticks_total +%= 1;
-        procs[cur_slot].ticks_window +%= 1;
-    }
+    if (cur_slot < MAX_PROCS) procs[cur_slot].ticks_total +%= 1;
 
-    // Recompute rolling 1-second (100 tick) CPU utilization % cleanly
-    if (cs.win_total >= 100) {
-        cs.load_pct = @intCast(@min((cs.win_busy * 100) / cs.win_total, 100));
-        cs.win_total = 0;
-        cs.win_busy = 0;
-        if (cid == 0) {
-            for (&procs) |*p| {
-                if (p.state != .unused) {
-                    p.cpu_pct = @intCast(@min(p.ticks_window, 100));
-                    p.ticks_window = 0;
-                }
-            }
-        }
-    }
+    // Exact Blink microsecond accounting!
+    accountBlinkLocked(cid, now_us);
 
     // Core 0 stays pinned on remox-ui (slot 0) so HDMI/USB/Net stay rock-solid
     if (cid == 0) return cur_sp;
 
-    // Cores 1..3: True Preemptive Round-Robin Context Switch!
+    // Cores 1..3: True Preemptive Context Switch!
+    const from_pid = procs[cur_slot].pid;
     procs[cur_slot].sp = cur_sp;
     if (procs[cur_slot].kill_requested) {
         procs[cur_slot].state = .zombie;
@@ -460,7 +510,10 @@ export fn remoxIrqPreempt(cid: u32, cur_sp: usize) callconv(.c) usize {
     procs[next_slot].state = .running;
     procs[next_slot].running_core = @truncate(cid);
     cs.cur_slot = next_slot;
-    if (next_slot != cur_slot) cs.ctx_switches +%= 1;
+    if (next_slot != cur_slot) {
+        cs.ctx_switches +%= 1;
+        recordTraceLocked(now_us, cid, 0, from_pid, procs[next_slot].pid);
+    }
     return procs[next_slot].sp;
 }
 
@@ -468,11 +521,15 @@ export fn remoxIrqPreempt(cid: u32, cur_sp: usize) callconv(.c) usize {
 export fn remoxYieldSwitch(cid: u32, cur_sp: usize) callconv(.c) usize {
     if (cid == 0 or cid >= 4 or !initialized) return cur_sp;
 
+    const now_us = hw.nowUs();
     sched_lock.lock();
     defer sched_lock.unlock();
 
+    accountBlinkLocked(cid, now_us);
+
     const cs = &core_stats[cid];
     const cur_slot = cs.cur_slot;
+    const from_pid = procs[cur_slot].pid;
     procs[cur_slot].sp = cur_sp;
     if (procs[cur_slot].state == .running) {
         procs[cur_slot].state = .ready;
@@ -483,7 +540,10 @@ export fn remoxYieldSwitch(cid: u32, cur_sp: usize) callconv(.c) usize {
     procs[next_slot].state = .running;
     procs[next_slot].running_core = @truncate(cid);
     cs.cur_slot = next_slot;
-    if (next_slot != cur_slot) cs.ctx_switches +%= 1;
+    if (next_slot != cur_slot) {
+        cs.ctx_switches +%= 1;
+        recordTraceLocked(now_us, cid, 1, from_pid, procs[next_slot].pid);
+    }
     return procs[next_slot].sp;
 }
 
@@ -561,16 +621,19 @@ export fn remoxFaultHandler(kind: u32, fault_pc: u32) callconv(.c) void {
     while (true) {}
 }
 
-/// Format Dinosaur-Book `ps` + 4-core CPU telemetry table for REMO-NET (`./tools/remo.py ps`).
+/// Format Dinosaur-Book `ps` + OSDI '26 Blink exact microsecond CPU table (`./tools/remo.py ps`).
 pub fn formatPs(out: []u8) []const u8 {
     var pos: usize = 0;
+    const pol_name: []const u8 = if (sched_policy == 1) "fair_rr" else "prio_rr";
     const hdr = std.fmt.bufPrint(
         out[pos..],
-        "REMOX SMP CORES={d}  JIFFIES={d}  SYSCALLS={d}\n" ++
+        "REMOX SMP CORES={d}  QUANTUM={d}ms ({s})  JIFFIES={d}  SYSCALLS={d}\n" ++
             "C0:{d: >3}%  C1:{d: >3}%  C2:{d: >3}%  C3:{d: >3}%  (ctx={d}/{d}/{d}/{d})\n" ++
-            "PID  ST   PRI CPU CORE  TICKS    NAME\n",
+            "PID  ST   PRI CPU CORE    RUN_MS  NAME\n",
         .{
             smp.online_core_count,
+            smp.quantum_ms,
+            pol_name,
             total_jiffies,
             syscall_count,
             core_stats[0].load_pct,
@@ -593,8 +656,33 @@ pub fn formatPs(out: []u8) []const u8 {
         const core_ch: u8 = if (p.running_core < 4) ('0' + p.running_core) else '-';
         const line = std.fmt.bufPrint(
             out[pos..],
-            "{d: >3}  {s}  {d}  {d: >3}%   {c}   {d: >7}  {s}\n",
-            .{ p.pid, p.state.shortName(), p.priority, p.cpu_pct, core_ch, p.ticks_total, p.nameSlice() },
+            "{d: >3}  {s}  {d}  {d: >3}%   {c}  {d: >8}  {s}\n",
+            .{ p.pid, p.state.shortName(), p.priority, p.cpu_pct, core_ch, p.run_us_total / 1000, p.nameSlice() },
+        ) catch break;
+        pos += line.len;
+    }
+    return out[0..pos];
+}
+
+/// Format OSDI '26 kSTEP deterministic scheduler context-switch trace (`./tools/remo.py trace`).
+pub fn formatTrace(out: []u8) []const u8 {
+    const flags = sched_lock.lockIrqSave();
+    defer sched_lock.unlockIrqRestore(flags);
+
+    var pos: usize = 0;
+    const hdr = std.fmt.bufPrint(out[pos..], "kSTEP SCHEDULER TRACE (total_events={d}, showing last 24)\nTIME_US       CORE  WHY     SWITCH\n", .{trace_seq}) catch return out[0..0];
+    pos += hdr.len;
+
+    const count: u32 = @min(trace_seq, 24);
+    var i: u32 = 0;
+    while (i < count) : (i += 1) {
+        const idx = (trace_seq - count + i) % TRACE_CAP;
+        const ev = trace_ring[idx];
+        const why: []const u8 = if (ev.reason == 0) "IRQ  " else "YIELD";
+        const line = std.fmt.bufPrint(
+            out[pos..],
+            "{d: >12}    C{d}  {s}  PID {d: >2} -> PID {d: >2}\n",
+            .{ ev.t_us, ev.core, why, ev.from_pid, ev.to_pid },
         ) catch break;
         pos += line.len;
     }

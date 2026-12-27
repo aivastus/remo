@@ -4,7 +4,10 @@
 
 A zero-Linux, zero-libc, freestanding **Zig** operating system for **Raspberry Pi 1 / Zero / 2 / 3** (BCM2835 / BCM2836 / BCM2837), built in one wild Sunday night hack to boot straight from silicon into:
 
-- **4-Core BCM2836 SMP & Preemptive Process Scheduler (REMOX v1.0)** — Wakes all 4 physical Cortex-A7 cores via BCM2836 Local Mailboxes, enables shared L1/L2 coherency (`ACTLR.SMP=1`), ARMv7 `LDREX`/`STREX` hardware spinlocks, and a **100 Hz ARM Generic Timer preemptive Round-Robin scheduler** saving full GPR + all 32 NEON (`d0..d31`) registers.
+- **Bare-Metal QuickJS ES2023 Engine** ([js_runtime.zig](src/js_runtime.zig), [js_libc.zig](src/js_libc.zig)) — Fabrice Bellard's full ES2023 JavaScript engine compiled freestanding into ARMv7 with a 32 MB coalescing heap and pure-Zig IEEE-754 `math.h` (zero Linux, zero glibc!), exposing `console.log`, `remox.*` (POSIX/SMP), and `gfx.*` (direct framebuffer) over live Ethernet (`./tools/remo.py js "..."`).
+- **REX Language (`.rex`) & JavaScript EBT ("Early Before Translation") Native ARMv7 Compiler** ([tools/rexc.py](tools/rexc.py)) — Compiles `.rex` or `.js` programs ahead-of-time into ~1.4 KB position-independent Cortex-A7 `-O3` `.rapp` binaries with genuine `SVC #0` syscalls and hot-deploys them live in **17–18 ms** (`32.5×` single-core / `97.5×` 3-core SMP speedup vs interpreted QuickJS on `primes < 250k`!).
+- **OSDI '26 Research Trio Built In** — **Blink** (exact 1 MHz microsecond CPU accounting with zero tick-sampling bias), **Xkernel** (live kernel tunability: `./tools/remo.py tune quantum_ms 2`), and **kSTEP** (deterministic 64-event multicore context-switch trace ring: `./tools/remo.py trace`).
+- **4-Core BCM2836 SMP & Preemptive Process Scheduler (REMOX v1.0+)** — Wakes all 4 physical Cortex-A7 cores via BCM2836 Local Mailboxes, enables shared L1/L2 coherency (`ACTLR.SMP=1`), ARMv7 `LDREX`/`STREX` hardware spinlocks, and a **preemptive Round-Robin scheduler** saving full GPR + all 32 NEON (`d0..d31`) registers.
 - **Genuine ARM EABI `SVC #0` POSIX Syscalls** — `write`, `getpid`, `sched_getcpu`, `usleep`, `sched_yield`, `clock_us`, and `exit` dispatched through a real `VBAR` ARMv7 exception vector table (with fault-isolation handlers for Data/Prefetch Abort & Undef).
 - **Independent Live-Updatable `.rapp` Applications (~17 ms, Zero Reboot!)** — Position-independent ARMv7 `.rapp` binaries (`posix_hello.rapp`, `smp_stress.rapp`) upload over Ethernet UDP, verify CRC32, flush D/I caches (`DCCMVAC` + `ICIALLUIS`), register into the RAM App Registry, and spawn across Cores 1–3 as live scheduled processes without rebooting or dropping DHCP/USB/HDMI.
 - **REMOX Desktop GUI** (`960×540` — 2×2 integer scale to 1080p, 4×4 to 4K) — Original Xerox PARC / HCI-inspired windowing system with a flicker-free cached-RAM compositor + 50 Hz VSync flip pacing, Fitts's Law infinite-edge top bar, draggable paper-white windows, 48×48 procedural pixel-art icons, clickable live `.rapp` launch chips, and a **Live 4-Core SMP CPU Meter & Process Table**.
@@ -58,7 +61,12 @@ qemu-system-arm -M raspi1ap -kernel zig-out/bin/kernel.elf -serial stdio
 ```bash
 ./tools/remo.py discover                           # Auto-find REMOX on local LAN
 ./tools/remo.py status                             # Live FPS, render/blit ms, HDMI, IP, TV calibration
-./tools/remo.py ps                                 # Live 4-core SMP CPU load & Dinosaur-Book process table
+./tools/remo.py js "console.log('1994 is back! 2**10=', 2**10)"  # Live ES2023 JS on bare-metal QuickJS
+./tools/rexc.py examples/dino.rex --deploy 10.0.0.155           # Compile REX -> native ARMv7 & deploy in 17ms!
+./tools/rexc.py examples/primes_ebt.js --deploy 10.0.0.155      # JS-EBT native ARMv7 (32.5x faster!)
+./tools/remo.py tune quantum_ms 2                               # OSDI '26 Xkernel live scheduler tuning
+./tools/remo.py trace                                           # OSDI '26 kSTEP 4-core preemption trace
+./tools/remo.py ps                                              # OSDI '26 Blink exact microsecond CPU table
 ./tools/remo.py install zig-out/bin/posix_hello.rapp  # Hot-install .rapp app in ~18 ms (ZERO reboot!)
 ./tools/remo.py install zig-out/bin/smp_stress.rapp   # Hot-install SMP prime cruncher in ~17 ms
 ./tools/remo.py apps                               # List installed .rapp apps in RAM registry

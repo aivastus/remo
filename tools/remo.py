@@ -279,6 +279,15 @@ def main() -> None:
     p_kill = sub.add_parser("kill", help="Terminate a running process by PID")
     p_kill.add_argument("pid", type=int)
 
+    p_js = sub.add_parser("js", help="Evaluate live ES2023 JavaScript on bare-metal QuickJS!")
+    p_js.add_argument("code", nargs="?", help="Inline JS code (or pass --file)")
+    p_js.add_argument("-f", "--file", help="Read JS code from a file")
+
+    sub.add_parser("trace", help="OSDI '26 kSTEP: Dump deterministic 4-core scheduler trace ring")
+    p_tune = sub.add_parser("tune", help="OSDI '26 Xkernel: Live-tune kernel knobs without rebooting")
+    p_tune.add_argument("knob", choices=["quantum_ms", "policy"])
+    p_tune.add_argument("value", help="quantum_ms: 1..50 | policy: prio_rr or fair_rr")
+
     p_scr = sub.add_parser("screen", help="Capture live framebuffer screenshot to PNG/PPM")
     p_scr.add_argument("out", nargs="?", default="remo_screen.png")
     p_scr.add_argument("--step", type=int, default=0, help="Downsample stride (0=auto, 1=full)")
@@ -354,6 +363,25 @@ def main() -> None:
         r = send_cmd(ip, 0x23, struct.pack("<I", args.pid))
         ok = (len(r) >= 9 and r[8] == 1)
         print(f"[{ip}] kill PID {args.pid} -> {'OK' if ok else 'not found / protected'}")
+    elif args.cmd == "js":
+        src = open(args.file, "r", encoding="utf-8").read() if args.file else (args.code or "")
+        if not src:
+            sys.exit("Pass inline JS code or --file <script.js>")
+        raw = src.encode("utf-8")
+        if len(raw) > 1380:
+            sys.exit(f"Inline UDP JS snippet too large ({len(raw)} > 1380 bytes)")
+        r = send_cmd(ip, 0x28, raw, retries=4, timeout=2.0)
+        print(r[8:].decode("utf-8", errors="replace"), end="")
+    elif args.cmd == "trace":
+        r = send_cmd(ip, 0x2A)
+        print(r[8:].decode("utf-8", errors="replace"), end="")
+    elif args.cmd == "tune":
+        if args.knob == "quantum_ms":
+            payload = bytes([1, max(1, min(50, int(args.value)))])
+        else:
+            payload = bytes([2, 1 if args.value == "fair_rr" else 0])
+        r = send_cmd(ip, 0x29, payload)
+        print(r[8:].decode("utf-8", errors="replace"), end="")
     elif args.cmd == "testcard":
         on = 1 if args.state == "on" else 0
         send_cmd(ip, 0x06, bytes([on]))

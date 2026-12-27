@@ -6,7 +6,9 @@ const usb_eth = @import("usb_eth.zig");
 const hotload = @import("hotload.zig");
 const log_mod = @import("log.zig");
 const sched = @import("sched.zig");
+const smp = @import("smp.zig");
 const app_loader = @import("app_loader.zig");
+const js_runtime = @import("js_runtime.zig");
 
 pub const REMO_UDP_PORT: u16 = 7777;
 pub const REMO_BEACON_PORT: u16 = 7778;
@@ -622,6 +624,36 @@ pub const NetStack = struct {
                     reply[4] = 0xAE; // Invalid RAPP header
                     self.sendUdp(src_mac, self.ip, src_ip, REMO_UDP_PORT, src_port, reply[0..8]);
                 }
+                return .none;
+            },
+            0x28 => {
+                // REMOX_JS_EVAL <js_utf8_source>: Evaluate live ES2023 JavaScript via QuickJS!
+                js_runtime.bindFramebuffer(stats.fb_arm_addr, stats.fb_width, stats.fb_height, stats.fb_pitch);
+                reply[4] = 0xA8;
+                const txt = js_runtime.eval(body, reply[8..]);
+                self.sendUdp(src_mac, self.ip, src_ip, REMO_UDP_PORT, src_port, reply[0 .. 8 + txt.len]);
+                return .none;
+            },
+            0x29 => {
+                // OSDI '26 Xkernel: Live kernel tuning (`quantum_ms <1..50>`, `policy <0|1>`)
+                reply[4] = 0xA9;
+                if (body.len >= 2) {
+                    const knob = body[0];
+                    const val = body[1];
+                    if (knob == 1) smp.setQuantumMs(val);
+                    if (knob == 2) sched.sched_policy = if (val != 0) 1 else 0;
+                }
+                const txt = std.fmt.bufPrint(reply[8..], "Xkernel tuned: quantum={d}ms policy={s}\n", .{
+                    smp.quantum_ms, if (sched.sched_policy == 1) "fair_rr" else "prio_rr",
+                }) catch reply[8..8];
+                self.sendUdp(src_mac, self.ip, src_ip, REMO_UDP_PORT, src_port, reply[0 .. 8 + txt.len]);
+                return .none;
+            },
+            0x2A => {
+                // OSDI '26 kSTEP: Deterministic scheduler trace ring!
+                reply[4] = 0xAA;
+                const txt = sched.formatTrace(reply[8..]);
+                self.sendUdp(src_mac, self.ip, src_ip, REMO_UDP_PORT, src_port, reply[0 .. 8 + txt.len]);
                 return .none;
             },
             else => return .none,

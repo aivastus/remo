@@ -107,6 +107,36 @@ fn addRpiKernel(b: *std.Build, spec: KernelSpec) std.Build.LazyPath {
     });
     kernel_mod.addAssemblyFile(b.path(spec.start_asm));
 
+    // Embed Fabrice Bellard's QuickJS ES2023 engine into ARMv7 REMOX (zero Linux, zero glibc!)
+    if (spec.is_armv7) {
+        kernel_mod.addIncludePath(b.path("src/js_libc"));
+        kernel_mod.addIncludePath(b.path("third_party/quickjs"));
+        kernel_mod.addCSourceFiles(.{
+            .files = &.{
+                "third_party/quickjs/quickjs.c",
+                "third_party/quickjs/cutils.c",
+                "third_party/quickjs/dtoa.c",
+                "third_party/quickjs/libregexp.c",
+                "third_party/quickjs/libunicode.c",
+                "src/js_bridge.c",
+            },
+            .flags = &.{
+                "-std=gnu11",
+                "-O2",
+                "-DCONFIG_VERSION=\"2025-REMOX\"",
+                "-D_GNU_SOURCE",
+                "-DCONFIG_BIGNUM=0",
+                "-DNDEBUG",
+                "-fno-stack-protector",
+                "-Wno-unused-parameter",
+                "-Wno-sign-compare",
+                "-Wno-implicit-fallthrough",
+                "-Wno-array-bounds",
+                "-Wno-format-truncation",
+            },
+        });
+    }
+
     const elf = b.addExecutable(.{
         .name = b.fmt("{s}.elf", .{spec.name}),
         .root_module = kernel_mod,

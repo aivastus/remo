@@ -25,7 +25,15 @@ var core_parked_flags: [4]u32 align(32) linksection(".dma_uncached") = .{ 0, 0, 
 
 pub var online_core_count: u32 = 1;
 pub var timer_freq_hz: u32 = 19_200_000;
+pub var quantum_ms: u32 = 10; // Xkernel live-tunable quantum (1..50 ms!)
 pub var quantum_ticks: u32 = 192_000; // 10ms (100 Hz)
+
+/// Xkernel live kernel knob: dynamically retune preemption quantum (1..50 ms) across all 4 cores!
+pub fn setQuantumMs(ms: u32) void {
+    const clamped = @min(@max(ms, 1), 50);
+    quantum_ms = clamped;
+    quantum_ticks = (timer_freq_hz / 1000) * clamped;
+}
 
 /// Return current physical CPU core ID (0..3 on Pi 2B/3, always 0 on Pi 1).
 pub inline fn coreId() u32 {
