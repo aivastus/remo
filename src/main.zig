@@ -623,7 +623,7 @@ export fn kernelMain(r0: u32, r1: u32, r2: u32, boot_cpsr: u32) callconv(.c) nor
     _ = r1;
     _ = r2;
     hw.uartInit();
-    hw.uartPuts("\n=== REMO OS v0.8 ===\n");
+    hw.uartPuts("\n=== REMO OS v0.12 ===\n");
 
     // CRITICAL: Keep all pre-MMU code strictly 32-bit aligned (no std.fmt / memcpy before MMU is on!)
     mailbox.boostTurboClocks();
@@ -636,7 +636,7 @@ export fn kernelMain(r0: u32, r1: u32, r2: u32, boot_cpsr: u32) callconv(.c) nor
     _ = mmu.enable(vc_base, vc_size);
 
     // MMU + L1/L2 caches are now active — full Normal memory semantics (unaligned/NEON safe!)
-    log_mod.logFmt("=== REMO OS v0.8 - XEROX-INSPIRED DESKTOP + MARS ROVER ===", .{});
+    log_mod.logFmt("=== REMO OS v0.12 - XEROX-INSPIRED DESKTOP + MARS ROVER ===", .{});
 
     const board_name = mailbox.decodeBoardName(board.board_rev);
     const cpu_name = hw.decodeCpuPart(midr);
@@ -647,7 +647,7 @@ export fn kernelMain(r0: u32, r1: u32, r2: u32, boot_cpsr: u32) callconv(.c) nor
     // Quick boot progress splash while USB + DHCP + Engine come up (~2 seconds!)
     var con = console_mod.Console.init(boot_fb);
     con.margin_x = 24;
-    con.drawHeaderBar("REMO OS v0.8 - BOOTING...");
+    con.drawHeaderBar("REMO OS v0.12 - BOOTING...");
     con.printLine(0xFFFF_FFFF, 1, "Hardware : {s} | {s} @ {d}MHz (CPSR=0x{X:0>8})", .{ board_name, cpu_name, arm_mhz, boot_cpsr });
 
     _ = audio_dev.init(board.clk_pixel);

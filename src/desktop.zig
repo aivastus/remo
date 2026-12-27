@@ -467,7 +467,7 @@ pub const Desktop = struct {
         fillBox(buf, pitch, vis_x0, vis_y0 + bar_h - 1, vis_x1 - vis_x0, 1, 0xFF10_1828);
 
         var b: [140]u8 = undefined;
-        const left_bar = "REMO OS v0.9  |  [Apps]  [SysInfo]  [Calib]  [Nexus 7]";
+        const left_bar = "REMO OS v0.12  |  [Apps]  [SysInfo]  [Calib]  [Nexus 7]";
         console_mod.drawStringXY(buf_vol, pitch, DESK_W, DESK_H, @intCast(@max(vis_x0 + 10, 0)), @intCast(@max(vis_y0 + 7, 0)), left_bar, 0xFF10_1828, null, 1, 1);
 
         const right_bar = std.fmt.bufPrint(&b, "IP {d}.{d}.{d}.{d}  |  {d}MHz  |  {d}x{d}", .{

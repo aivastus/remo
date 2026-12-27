@@ -857,20 +857,21 @@ pub const TestCardState = struct {
     }
 
     fn resizePicture(self: *TestCardState, dw: i32, dh: i32) void {
+        // Symmetric resize around center so BOTH left & right (or top & bottom) visibly respond!
+        // dw > 0 -> Wider (shrink margins); dw < 0 -> Narrower (grow margins)
         if (dw > 0) {
-            const dr = @min(dw, self.cal.right);
-            self.cal.right -= dr;
-            const rem = dw - dr;
-            if (rem > 0) self.cal.left -= @min(rem, self.cal.left);
+            self.cal.left -= dw;
+            self.cal.right -= dw;
         } else if (dw < 0) {
+            self.cal.left += -dw;
             self.cal.right += -dw;
         }
+        // dh > 0 -> Taller (shrink margins); dh < 0 -> Shorter (grow margins)
         if (dh > 0) {
-            const db = @min(dh, self.cal.bottom);
-            self.cal.bottom -= db;
-            const rem = dh - db;
-            if (rem > 0) self.cal.top -= @min(rem, self.cal.top);
+            self.cal.top -= dh;
+            self.cal.bottom -= dh;
         } else if (dh < 0) {
+            self.cal.top += -dh;
             self.cal.bottom += -dh;
         }
     }
@@ -896,7 +897,7 @@ pub const TestCardState = struct {
 
         const shift = (ev.modifiers & 0x22) != 0;
         const ctrl = (ev.modifiers & 0x11) != 0;
-        const step: i32 = if (ctrl) 10 else 1;
+        const step: i32 = if (ctrl) 12 else if (ev.key_repeat) 2 else 1;
 
         switch (ev.key_pressed) {
             0 => {},
@@ -914,29 +915,25 @@ pub const TestCardState = struct {
             },
             0x2E, 0x57 => self.zoomUniform(step), // '=' / '+' / Numpad '+' -> grow all 4 sides
             0x2D, 0x56 => self.zoomUniform(-step), // '-' / Numpad '-' -> shrink all 4 sides
-            0x50 => switch (self.key_focus) { // Left Arrow
-                .all => if (shift) self.resizePicture(-step, 0) else self.movePicture(-step, 0),
+            0x50 => if (shift) self.resizePicture(-step, 0) else switch (self.key_focus) { // Left Arrow
                 .left => self.cal.left -= step,
                 .right => self.cal.right += step,
-                else => {},
+                else => self.movePicture(-step, 0),
             },
-            0x4F => switch (self.key_focus) { // Right Arrow
-                .all => if (shift) self.resizePicture(step, 0) else self.movePicture(step, 0),
+            0x4F => if (shift) self.resizePicture(step, 0) else switch (self.key_focus) { // Right Arrow
                 .left => self.cal.left += step,
                 .right => self.cal.right -= step,
-                else => {},
+                else => self.movePicture(step, 0),
             },
-            0x52 => switch (self.key_focus) { // Up Arrow
-                .all => if (shift) self.resizePicture(0, -step) else self.movePicture(0, -step),
+            0x52 => if (shift) self.resizePicture(0, -step) else switch (self.key_focus) { // Up Arrow
                 .top => self.cal.top -= step,
                 .bottom => self.cal.bottom += step,
-                else => {},
+                else => self.movePicture(0, -step),
             },
-            0x51 => switch (self.key_focus) { // Down Arrow
-                .all => if (shift) self.resizePicture(0, step) else self.movePicture(0, step),
+            0x51 => if (shift) self.resizePicture(0, step) else switch (self.key_focus) { // Down Arrow
                 .top => self.cal.top += step,
                 .bottom => self.cal.bottom -= step,
-                else => {},
+                else => self.movePicture(0, step),
             },
             else => {},
         }
