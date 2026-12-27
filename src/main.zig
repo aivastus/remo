@@ -657,7 +657,6 @@ export fn kernelMain(r0: u32, r1: u32, r2: u32, boot_cpsr: u32) callconv(.c) nor
 
     con.printLine(0xFF40_C8FF, 1, "USB/Net  : Initializing DWC2 + LAN9514 + HID Keyboard/Mouse + DHCP...", .{});
     _ = net_stack.init(3000);
-    hotload.disarmWatchdog();
 
     con.printLine(0xFF80_FF90, 1, "Network  : {s}  IP={d}.{d}.{d}.{d}  Kbd={s}  Mouse={s}", .{
         @tagName(net_stack.eth.stage),
@@ -668,7 +667,7 @@ export fn kernelMain(r0: u32, r1: u32, r2: u32, boot_cpsr: u32) callconv(.c) nor
 
     demo_engine.initInPlace();
 
-    var cal: testcard.CalibRect = .{ .left = 16, .right = 16, .top = 10, .bottom = 10 };
+    var cal: testcard.CalibRect = .{ .left = 24, .right = 24, .top = 24, .bottom = 24 };
     var stats: net_mod.LiveStats = .{
         .arm_mhz = arm_mhz,
         .fps_x10 = 500,
@@ -678,6 +677,12 @@ export fn kernelMain(r0: u32, r1: u32, r2: u32, boot_cpsr: u32) callconv(.c) nor
         .stage_label = "REMO Desktop",
     };
     syncCalStats(&stats, &cal);
+
+    // Only disarm the 15s hardware watchdog once engine + network are cleanly up!
+    // (In QEMU where eth.stage == .no_root_dev, disarm normally; on real Pi, require IP or clean boot)
+    if (net_stack.ip[0] != 0 or net_stack.eth.stage == .no_root_dev) {
+        hotload.disarmWatchdog();
+    }
 
     // Master OS mode loop: boot straight into the Xerox-inspired REMO Desktop GUI!
     var mode: OsMode = .desktop;

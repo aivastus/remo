@@ -1,6 +1,7 @@
 //! Live bare-metal OS hot-reload (L1+L2 DCCMVAC coherent!) + BCM Hardware Watchdog auto-recovery.
 
 const hw = @import("hw.zig");
+const mmu = @import("mmu.zig");
 
 pub const STAGE_ADDR: usize = 0x0200_0000; // 32 MB mark (safe above ~10 MB kernel)
 pub const MAX_IMAGE_SIZE: usize = 12 * 1024 * 1024;
@@ -97,6 +98,11 @@ pub fn execStagedKernel(image_size: usize) noreturn {
     // 2. Clean BOTH staged kernel and trampoline through L1 + L2 all the way to physical SDRAM!
     cleanRangeToPoC(TRAMPOLINE_ADDR, t_len + 64);
     cleanRangeToPoC(STAGE_ADDR, image_size + 64);
+
+    // On ARMv7 (Pi 2B), clean & invalidate ALL of L1 + L2 by set/way so zero stale cache lines survive!
+    if (hw.IS_ARMV7) {
+        mmu.maintainAllCachesV7(true);
+    }
 
     // Invalidate entire I-cache
     asm volatile ("mcr p15, 0, %[z], c7, c5, 0"

@@ -659,12 +659,180 @@ pub const TestCardState = struct {
         drawVLine(buf, pitch_u32, w, h, x0, y0, y1, GREEN);
         drawVLine(buf, pitch_u32, w, h, x1, y0, y1, GREEN);
 
+        // 9. LIVE 8x CORNER / EDGE ZOOM LOUPE (blows up 25x25 real pixels -> 200x200 so you can see 1px GREEN vs RED from across the room!)
+        self.drawZoomLoupe(buf, buf_vol, pitch_u32, w, h, x0, y0, x1, y1);
+
         self.drawCursorOn(target_page);
         if (self.double_buf) {
             _ = mailbox.setVirtualOffset(0, target_page * self.fb.height);
             self.page = target_page;
         }
         self.dirty = false;
+    }
+
+    fn drawZoomLoupe(
+        self: *const TestCardState,
+        buf: [*]u32,
+        buf_vol: [*]volatile u32,
+        pitch_u32: usize,
+        w: i32,
+        h: i32,
+        x0: i32,
+        y0: i32,
+        x1: i32,
+        y1: i32,
+    ) void {
+        const z = self.activeZone();
+        const cx_mid = x0 + @divTrunc(x1 - x0, 2);
+        const cy_mid = y0 + @divTrunc(y1 - y0, 2);
+
+        // Determine sample center & loupe placement (stay well inside the visible screen!)
+        var sx: i32 = 0;
+        var sy: i32 = 0;
+        var lx: i32 = 0;
+        var ly: i32 = 0;
+        var title_buf: [40]u8 = undefined;
+        var title: []const u8 = "";
+
+        const LOUPE_N: i32 = 25; // 25x25 source pixels
+        const ZOOM: i32 = 8; // 8x magnification -> 200x200 px loupe!
+        const LOUPE_W: i32 = LOUPE_N * ZOOM; // 200
+        const LOUPE_H: i32 = LOUPE_N * ZOOM; // 200
+        const HDR_H: i32 = 24;
+
+        switch (z) {
+            .corner_tl => {
+                sx = x0;
+                sy = y0;
+                lx = x0 + 96;
+                ly = y0 + 96;
+                title = std.fmt.bufPrint(&title_buf, "8x TL  L={d} T={d}", .{ self.cal.left, self.cal.top }) catch "8x TL";
+            },
+            .corner_tr => {
+                sx = x1;
+                sy = y0;
+                lx = x1 - 96 - LOUPE_W;
+                ly = y0 + 96;
+                title = std.fmt.bufPrint(&title_buf, "8x TR  R={d} T={d}", .{ self.cal.right, self.cal.top }) catch "8x TR";
+            },
+            .corner_bl => {
+                sx = x0;
+                sy = y1;
+                lx = x0 + 96;
+                ly = y1 - 96 - LOUPE_H - HDR_H;
+                title = std.fmt.bufPrint(&title_buf, "8x BL  L={d} B={d}", .{ self.cal.left, self.cal.bottom }) catch "8x BL";
+            },
+            .corner_br => {
+                sx = x1;
+                sy = y1;
+                lx = x1 - 96 - LOUPE_W;
+                ly = y1 - 96 - LOUPE_H - HDR_H;
+                title = std.fmt.bufPrint(&title_buf, "8x BR  R={d} B={d}", .{ self.cal.right, self.cal.bottom }) catch "8x BR";
+            },
+            .left_edge => {
+                sx = x0;
+                sy = self.cursor_y;
+                lx = x0 + 166;
+                ly = std.math.clamp(self.cursor_y - @divTrunc(LOUPE_H, 2), y0 + 70, y1 - LOUPE_H - HDR_H - 70);
+                title = std.fmt.bufPrint(&title_buf, "8x LEFT  L={d}", .{self.cal.left}) catch "8x LEFT";
+            },
+            .right_edge => {
+                sx = x1;
+                sy = self.cursor_y;
+                lx = x1 - 166 - LOUPE_W;
+                ly = std.math.clamp(self.cursor_y - @divTrunc(LOUPE_H, 2), y0 + 70, y1 - LOUPE_H - HDR_H - 70);
+                title = std.fmt.bufPrint(&title_buf, "8x RIGHT R={d}", .{self.cal.right}) catch "8x RIGHT";
+            },
+            .top_edge => {
+                sx = self.cursor_x;
+                sy = y0;
+                lx = std.math.clamp(self.cursor_x - @divTrunc(LOUPE_W, 2), x0 + 70, x1 - LOUPE_W - 70);
+                ly = y0 + 76;
+                title = std.fmt.bufPrint(&title_buf, "8x TOP   T={d}", .{self.cal.top}) catch "8x TOP";
+            },
+            .bottom_edge => {
+                sx = self.cursor_x;
+                sy = y1;
+                lx = std.math.clamp(self.cursor_x - @divTrunc(LOUPE_W, 2), x0 + 70, x1 - LOUPE_W - 70);
+                ly = y1 - 76 - LOUPE_H - HDR_H;
+                title = std.fmt.bufPrint(&title_buf, "8x BOT   B={d}", .{self.cal.bottom}) catch "8x BOT";
+            },
+            else => {
+                // Also show 8x loupe when TAB single-edge keyboard focus is active!
+                switch (self.key_focus) {
+                    .top => {
+                        sx = cx_mid;
+                        sy = y0;
+                        lx = cx_mid - @divTrunc(LOUPE_W, 2);
+                        ly = y0 + 76;
+                        title = std.fmt.bufPrint(&title_buf, "8x TOP   T={d}", .{self.cal.top}) catch "8x TOP";
+                    },
+                    .bottom => {
+                        sx = cx_mid;
+                        sy = y1;
+                        lx = cx_mid - @divTrunc(LOUPE_W, 2);
+                        ly = y1 - 76 - LOUPE_H - HDR_H;
+                        title = std.fmt.bufPrint(&title_buf, "8x BOT   B={d}", .{self.cal.bottom}) catch "8x BOT";
+                    },
+                    .left => {
+                        sx = x0;
+                        sy = cy_mid;
+                        lx = x0 + 166;
+                        ly = cy_mid - @divTrunc(LOUPE_H, 2);
+                        title = std.fmt.bufPrint(&title_buf, "8x LEFT  L={d}", .{self.cal.left}) catch "8x LEFT";
+                    },
+                    .right => {
+                        sx = x1;
+                        sy = cy_mid;
+                        lx = x1 - 166 - LOUPE_W;
+                        ly = cy_mid - @divTrunc(LOUPE_H, 2);
+                        title = std.fmt.bufPrint(&title_buf, "8x RIGHT R={d}", .{self.cal.right}) catch "8x RIGHT";
+                    },
+                    .all => return,
+                }
+            },
+        }
+
+        // Clamp loupe window safely inside active picture
+        lx = std.math.clamp(lx, x0 + 16, @max(x0 + 16, x1 - LOUPE_W - 16));
+        ly = std.math.clamp(ly, y0 + 16, @max(y0 + 16, y1 - LOUPE_H - HDR_H - 16));
+
+        // 1. Snapshot 25x25 real framebuffer pixels around (sx, sy)
+        var patch: [25 * 25]u32 = undefined;
+        const half: i32 = @divTrunc(LOUPE_N, 2);
+        var py: i32 = 0;
+        while (py < LOUPE_N) : (py += 1) {
+            const ry = sy - half + py;
+            var px: i32 = 0;
+            while (px < LOUPE_N) : (px += 1) {
+                const rx = sx - half + px;
+                const col: u32 = if (rx >= 0 and rx < w and ry >= 0 and ry < h)
+                    buf[@as(usize, @intCast(ry)) * pitch_u32 + @as(usize, @intCast(rx))]
+                else
+                    0xFF00_0000; // Beyond physical 1920x1080 edge -> pure black!
+                patch[@as(usize, @intCast(py)) * 25 + @as(usize, @intCast(px))] = col;
+            }
+        }
+
+        // 2. Draw crisp frame + header bar
+        fillBox(buf, pitch_u32, w, h, lx - 3, ly - 3, LOUPE_W + 6, LOUPE_H + HDR_H + 6, 0xFF0A_1020);
+        drawOutlineBox(buf, pitch_u32, w, h, lx - 3, ly - 3, LOUPE_W + 6, LOUPE_H + HDR_H + 6, 0xFFFF_F000);
+        console_mod.drawStringXY(buf_vol, pitch_u32, @intCast(w), @intCast(h), @intCast(lx + 6), @intCast(ly + 6), title, 0xFFFF_F000, 0xFF0A_1020, 1, 1);
+
+        // 3. Draw 8x magnified pixels with subtle pixel grid + white box around exact target center pixel!
+        const img_y = ly + HDR_H;
+        py = 0;
+        while (py < LOUPE_N) : (py += 1) {
+            var px: i32 = 0;
+            while (px < LOUPE_N) : (px += 1) {
+                const col = patch[@as(usize, @intCast(py)) * 25 + @as(usize, @intCast(px))];
+                const dx = lx + px * ZOOM;
+                const dy = img_y + py * ZOOM;
+                fillBox(buf, pitch_u32, w, h, dx, dy, ZOOM - 1, ZOOM - 1, col);
+            }
+        }
+        // Highlight exact center pixel (half, half) with a crisp white outline
+        drawOutlineBox(buf, pitch_u32, w, h, lx + half * ZOOM - 1, img_y + half * ZOOM - 1, ZOOM + 1, ZOOM + 1, 0xFFFF_FFFF);
     }
 
     fn movePicture(self: *TestCardState, dx: i32, dy: i32) void {

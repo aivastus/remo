@@ -33,36 +33,73 @@ pub const MmuReport = struct {
     fb_mb_end: u32,
 };
 
-/// Invalidate entire L1 D-cache on ARMv7 by set/way before enabling D-cache.
-fn invalidateDcacheV7() void {
-    // Select L1 data cache (CSSELR = 0)
+/// Iterate all ARMv7 data/unified cache levels (L1 + L2 via CLIDR) and either
+/// invalidate (clean=false -> DCISW) or clean+invalidate (clean=true -> DCCISW) by set/way.
+/// Essential on Cortex-A7 (Pi 2B 512KB L2) so hot-reloaded kernels never hit stale L2 lines!
+pub fn maintainAllCachesV7(comptime clean: bool) void {
+    const clidr = asm volatile ("mrc p15, 1, %[r], c0, c0, 1"
+        : [r] "=r" (-> u32),
+    );
+    const loc: u32 = (clidr >> 24) & 0x7;
+    if (loc == 0) return;
+
+    var level: u32 = 0;
+    while (level < loc) : (level += 1) {
+        const shift: u5 = @intCast(level * 3);
+        const ctype: u32 = (clidr >> shift) & 0x7;
+        // 2 = Data only, 3 = Separate I+D, 4 = Unified (L2!)
+        if (ctype < 2 or ctype > 4) continue;
+
+        const csselr: u32 = level << 1;
+        asm volatile ("mcr p15, 2, %[v], c0, c0, 0"
+            :
+            : [v] "r" (csselr),
+            : .{ .memory = true }
+        );
+        hw.isb();
+
+        const ccsidr = asm volatile ("mrc p15, 1, %[r], c0, c0, 0"
+            : [r] "=r" (-> u32),
+        );
+        const line_len_shift: u5 = @truncate((ccsidr & 0x7) + 4);
+        const max_way: u32 = (ccsidr >> 3) & 0x3FF;
+        const max_set: u32 = (ccsidr >> 13) & 0x7FFF;
+        const way_shift: u5 = if (max_way == 0) 0 else @intCast(@clz(max_way));
+
+        var way: u32 = 0;
+        while (way <= max_way) : (way += 1) {
+            var set: u32 = 0;
+            while (set <= max_set) : (set += 1) {
+                const val: u32 = (way << way_shift) | (set << line_len_shift) | csselr;
+                if (clean) {
+                    asm volatile ("mcr p15, 0, %[v], c7, c14, 2" // DCCISW
+                        :
+                        : [v] "r" (val),
+                        : .{ .memory = true }
+                    );
+                } else {
+                    asm volatile ("mcr p15, 0, %[v], c7, c6, 2" // DCISW
+                        :
+                        : [v] "r" (val),
+                        : .{ .memory = true }
+                    );
+                }
+            }
+        }
+        hw.dsb();
+    }
+    // Restore CSSELR = 0 (L1 D-cache)
     asm volatile ("mcr p15, 2, %[v], c0, c0, 0"
         :
         : [v] "r" (@as(u32, 0)),
+        : .{ .memory = true }
     );
-    hw.isb();
-
-    const ccsidr = asm volatile ("mrc p15, 1, %[r], c0, c0, 0"
-        : [r] "=r" (-> u32),
-    );
-    const line_len_shift: u5 = @truncate((ccsidr & 0x7) + 4);
-    const max_way: u32 = (ccsidr >> 3) & 0x3FF;
-    const max_set: u32 = (ccsidr >> 13) & 0x7FFF;
-    const way_shift: u5 = @intCast(@clz(max_way));
-
-    var way: u32 = 0;
-    while (way <= max_way) : (way += 1) {
-        var set: u32 = 0;
-        while (set <= max_set) : (set += 1) {
-            const val: u32 = (way << way_shift) | (set << line_len_shift);
-            asm volatile ("mcr p15, 0, %[v], c7, c6, 2"
-                :
-                : [v] "r" (val),
-                : .{ .memory = true }
-            );
-        }
-    }
     hw.dsb();
+    hw.isb();
+}
+
+fn invalidateDcacheV7() void {
+    maintainAllCachesV7(false);
 }
 
 /// Enable 1:1 flat MMU + L1/L2 caches + branch prediction.
