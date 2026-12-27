@@ -1,5 +1,5 @@
-# REMO v0.2 — Bare-Metal Zig OS for Andromeda's Nexus 7 (1994)
-# Tuned for Raspberry Pi 1 Model B+ (BCM2835) + LG CX OLED (universal Pi 1/2/3 card)
+# REMO v0.3 — Bare-Metal Zig OS for Andromeda's Nexus 7 (1994)
+# Tuned for Raspberry Pi 1 Model B+ (BCM2835) + LG CX OLED + Ethernet Hot-Reload
 
 # Force HDMI output in HDMI mode (audio enabled, not DVI)
 hdmi_force_hotplug=1
@@ -9,12 +9,12 @@ hdmi_drive=2
 hdmi_group=1
 hdmi_mode=31
 
-# Compensate for TV overscan (scales framebuffer cleanly inside visible area)
+# Gentle overscan safety margin for TV mode (100% of 640x360 visible edge-to-edge)
 overscan_scale=1
-overscan_left=32
-overscan_right=32
-overscan_top=20
-overscan_bottom=20
+overscan_left=20
+overscan_right=20
+overscan_top=12
+overscan_bottom=12
 disable_splash=1
 
 # Official Raspberry Pi 1 B+ Turbo Overclock (safe, no warranty bit)
@@ -24,7 +24,7 @@ sdram_freq=500
 over_voltage=2
 initial_turbo=60
 
-# 64MB GPU memory (plenty for double-buffered HIRES framebuffer + VideoCore HVS scaling)
+# 64MB GPU memory (double-buffered 640x360x32 FB + VideoCore HVS 3x3 hardware scaling)
 gpu_mem=64
 
 # Run 32-bit kernel7.img on Pi 2 & Pi 3 (Pi 1/Zero automatically boots kernel.img)

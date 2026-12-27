@@ -1,0 +1,512 @@
+//! Bare-metal Ethernet / ARP / IPv4 / UDP / DHCP + REMO Live Control & Hot-Reload stack.
+
+const std = @import("std");
+const hw = @import("hw.zig");
+const usb_eth = @import("usb_eth.zig");
+const hotload = @import("hotload.zig");
+
+pub const REMO_UDP_PORT: u16 = 7777;
+pub const REMO_BEACON_PORT: u16 = 7778;
+const DHCP_CLIENT_PORT: u16 = 68;
+const DHCP_SERVER_PORT: u16 = 67;
+
+const BROADCAST_MAC: [6]u8 = .{ 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF };
+const BROADCAST_IP: [4]u8 = .{ 255, 255, 255, 255 };
+
+pub const ControlAction = union(enum) {
+    none,
+    jump_stage: u8, // 1..18
+    set_config: struct { hud: u8, wide: u8, paused: u8 }, // 0xFF = keep current
+    exec_hotload: usize, // verified image_size ready at 0x02000000
+};
+
+pub const LiveStats = struct {
+    arm_mhz: u32 = 0,
+    fps_x10: u32 = 0,
+    ren_us: u32 = 0,
+    blt_us: u32 = 0,
+    vbl: u64 = 0,
+    sync_word: u16 = 0,
+    hdmi_status: []const u8 = "none",
+    hdmi_chunks: u32 = 0,
+    hud_on: bool = true,
+    wide_on: bool = true,
+    paused: bool = false,
+    stage_label: []const u8 = "",
+};
+
+pub const UploadState = struct {
+    active: bool = false,
+    total_size: u32 = 0,
+    expected_crc: u32 = 0,
+    bytes_written: u32 = 0,
+    chunks_rx: u32 = 0,
+    last_rx_us: u64 = 0,
+};
+
+pub const DhcpState = enum {
+    idle,
+    discover_sent,
+    request_sent,
+    bound,
+};
+
+pub const NetStack = struct {
+    eth: usb_eth.UsbEth = .{},
+    ip: [4]u8 = .{ 0, 0, 0, 0 },
+    subnet: [4]u8 = .{ 255, 255, 255, 0 },
+    gateway: [4]u8 = .{ 0, 0, 0, 0 },
+    dhcp_server: [4]u8 = .{ 0, 0, 0, 0 },
+    dhcp_offered_ip: [4]u8 = .{ 0, 0, 0, 0 },
+    dhcp_state: DhcpState = .idle,
+    dhcp_xid: u32 = 0x5245_4D01,
+    last_dhcp_us: u64 = 0,
+    last_beacon_us: u64 = 0,
+    ip_id: u16 = 1,
+    udp_rx_count: u32 = 0,
+    upload: UploadState = .{},
+
+    rx_frame_buf: [1536]u8 = undefined,
+    tx_frame_buf: [1536]u8 = undefined,
+
+    pub fn init(self: *NetStack, max_dhcp_wait_ms: u32) bool {
+        self.* = .{};
+        if (!self.eth.init()) return false;
+
+        // Derive unique DHCP XID from MAC
+        self.dhcp_xid = 0x5245_0000 | (@as(u32, self.eth.mac[4]) << 8) | self.eth.mac[5];
+
+        // Start DHCP handshake and wait briefly during boot so IP prints on screen
+        self.sendDhcp(1); // DHCPDISCOVER
+        self.dhcp_state = .discover_sent;
+        self.last_dhcp_us = hw.nowUs();
+
+        const start_us = hw.nowUs();
+        const limit_us: u64 = @as(u64, max_dhcp_wait_ms) * 1000;
+        var dummy_stats: LiveStats = .{};
+
+        while (self.dhcp_state != .bound and (hw.nowUs() -% start_us) < limit_us) {
+            _ = self.poll(&dummy_stats);
+            hw.delayUs(200);
+        }
+        return true;
+    }
+
+    pub fn isReady(self: *const NetStack) bool {
+        return self.eth.stage == .ready;
+    }
+
+    pub fn hasIp(self: *const NetStack) bool {
+        return self.dhcp_state == .bound and self.ip[0] != 0;
+    }
+
+    fn ipv4Checksum(hdr: []const u8) u16 {
+        var sum: u32 = 0;
+        var i: usize = 0;
+        while (i + 1 < hdr.len) : (i += 2) {
+            sum += (@as(u32, hdr[i]) << 8) | hdr[i + 1];
+        }
+        while ((sum >> 16) != 0) {
+            sum = (sum & 0xFFFF) + (sum >> 16);
+        }
+        return @truncate(~sum);
+    }
+
+    fn sendUdp(
+        self: *NetStack,
+        dst_mac: [6]u8,
+        src_ip: [4]u8,
+        dst_ip: [4]u8,
+        src_port: u16,
+        dst_port: u16,
+        payload: []const u8,
+    ) void {
+        if (payload.len > 1472) return;
+        const udp_len: u16 = @intCast(8 + payload.len);
+        const ip_len: u16 = 20 + udp_len;
+        const total_len: usize = 14 + ip_len;
+
+        // Ethernet header
+        @memcpy(self.tx_frame_buf[0..6], &dst_mac);
+        @memcpy(self.tx_frame_buf[6..12], &self.eth.mac);
+        self.tx_frame_buf[12] = 0x08;
+        self.tx_frame_buf[13] = 0x00;
+
+        // IPv4 header (20 bytes)
+        const ip = self.tx_frame_buf[14..34];
+        ip[0] = 0x45;
+        ip[1] = 0x00;
+        std.mem.writeInt(u16, ip[2..4], ip_len, .big);
+        std.mem.writeInt(u16, ip[4..6], self.ip_id, .big);
+        self.ip_id +%= 1;
+        ip[6] = 0x40; // Don't fragment
+        ip[7] = 0x00;
+        ip[8] = 64; // TTL
+        ip[9] = 17; // UDP
+        ip[10] = 0;
+        ip[11] = 0;
+        @memcpy(ip[12..16], &src_ip);
+        @memcpy(ip[16..20], &dst_ip);
+        const csum = ipv4Checksum(ip);
+        std.mem.writeInt(u16, ip[10..12], csum, .big);
+
+        // UDP header (8 bytes, checksum 0 = optional in IPv4)
+        const udp = self.tx_frame_buf[34..42];
+        std.mem.writeInt(u16, udp[0..2], src_port, .big);
+        std.mem.writeInt(u16, udp[2..4], dst_port, .big);
+        std.mem.writeInt(u16, udp[4..6], udp_len, .big);
+        udp[6] = 0;
+        udp[7] = 0;
+
+        @memcpy(self.tx_frame_buf[42 .. 42 + payload.len], payload);
+
+        // Pad to minimum Ethernet frame size (60 bytes without FCS)
+        var send_len = total_len;
+        if (send_len < 60) {
+            @memset(self.tx_frame_buf[send_len..60], 0);
+            send_len = 60;
+        }
+        _ = self.eth.sendFrame(self.tx_frame_buf[0..send_len]);
+    }
+
+    fn sendArpReply(self: *NetStack, target_mac: [6]u8, target_ip: [4]u8) void {
+        if (!self.hasIp()) return;
+        @memcpy(self.tx_frame_buf[0..6], &target_mac);
+        @memcpy(self.tx_frame_buf[6..12], &self.eth.mac);
+        self.tx_frame_buf[12] = 0x08;
+        self.tx_frame_buf[13] = 0x06; // ARP
+
+        const arp = self.tx_frame_buf[14..42];
+        std.mem.writeInt(u16, arp[0..2], 1, .big); // Ethernet
+        std.mem.writeInt(u16, arp[2..4], 0x0800, .big); // IPv4
+        arp[4] = 6;
+        arp[5] = 4;
+        std.mem.writeInt(u16, arp[6..8], 2, .big); // Reply
+        @memcpy(arp[8..14], &self.eth.mac);
+        @memcpy(arp[14..18], &self.ip);
+        @memcpy(arp[18..24], &target_mac);
+        @memcpy(arp[24..28], &target_ip);
+
+        @memset(self.tx_frame_buf[42..60], 0);
+        _ = self.eth.sendFrame(self.tx_frame_buf[0..60]);
+    }
+
+    fn sendDhcp(self: *NetStack, msg_type: u8) void {
+        var pkt: [300]u8 = undefined;
+        @memset(&pkt, 0);
+        pkt[0] = 1; // BOOTREQUEST
+        pkt[1] = 1; // Ethernet
+        pkt[2] = 6; // MAC len
+        std.mem.writeInt(u32, pkt[4..8], self.dhcp_xid, .big);
+        std.mem.writeInt(u16, pkt[10..12], 0x8000, .big); // Broadcast flag
+        @memcpy(pkt[28..34], &self.eth.mac);
+
+        // Magic cookie 99.130.83.99
+        pkt[236] = 99;
+        pkt[237] = 130;
+        pkt[238] = 83;
+        pkt[239] = 99;
+
+        var o: usize = 240;
+        // Option 53: DHCP Message Type (1=DISCOVER, 3=REQUEST)
+        pkt[o] = 53;
+        pkt[o + 1] = 1;
+        pkt[o + 2] = msg_type;
+        o += 3;
+
+        // Option 12: Hostname "remo"
+        pkt[o] = 12;
+        pkt[o + 1] = 4;
+        @memcpy(pkt[o + 2 .. o + 6], "remo");
+        o += 6;
+
+        if (msg_type == 3) {
+            // Option 50: Requested IP
+            pkt[o] = 50;
+            pkt[o + 1] = 4;
+            @memcpy(pkt[o + 2 .. o + 6], &self.dhcp_offered_ip);
+            o += 6;
+            // Option 54: Server Identifier
+            pkt[o] = 54;
+            pkt[o + 1] = 4;
+            @memcpy(pkt[o + 2 .. o + 6], &self.dhcp_server);
+            o += 6;
+        }
+
+        // Option 55: Parameter Request List (Subnet, Router)
+        pkt[o] = 55;
+        pkt[o + 1] = 2;
+        pkt[o + 2] = 1;
+        pkt[o + 3] = 3;
+        o += 4;
+
+        pkt[o] = 255; // End
+        o += 1;
+
+        self.sendUdp(BROADCAST_MAC, .{ 0, 0, 0, 0 }, BROADCAST_IP, DHCP_CLIENT_PORT, DHCP_SERVER_PORT, pkt[0..300]);
+    }
+
+    fn handleDhcpReply(self: *NetStack, payload: []const u8) void {
+        if (payload.len < 244) return;
+        if (payload[0] != 2) return; // BOOTREPLY
+        const xid = std.mem.readInt(u32, payload[4..8], .big);
+        if (xid != self.dhcp_xid) return;
+        if (payload[236] != 99 or payload[237] != 130 or payload[238] != 83 or payload[239] != 99) return;
+
+        var msg_type: u8 = 0;
+        var srv_id: [4]u8 = .{ 0, 0, 0, 0 };
+        var mask: [4]u8 = .{ 255, 255, 255, 0 };
+        var gw: [4]u8 = .{ 0, 0, 0, 0 };
+
+        var i: usize = 240;
+        while (i < payload.len) {
+            const opt = payload[i];
+            if (opt == 255) break;
+            if (opt == 0) {
+                i += 1;
+                continue;
+            }
+            if (i + 1 >= payload.len) break;
+            const len = payload[i + 1];
+            if (i + 2 + len > payload.len) break;
+            const val = payload[i + 2 .. i + 2 + len];
+            switch (opt) {
+                53 => if (len >= 1) {
+                    msg_type = val[0];
+                },
+                54 => if (len >= 4) @memcpy(&srv_id, val[0..4]),
+                1 => if (len >= 4) @memcpy(&mask, val[0..4]),
+                3 => if (len >= 4) @memcpy(&gw, val[0..4]),
+                else => {},
+            }
+            i += 2 + len;
+        }
+
+        if (msg_type == 2 and self.dhcp_state == .discover_sent) {
+            // DHCPOFFER -> send DHCPREQUEST
+            @memcpy(&self.dhcp_offered_ip, payload[16..20]);
+            self.dhcp_server = srv_id;
+            self.sendDhcp(3);
+            self.dhcp_state = .request_sent;
+            self.last_dhcp_us = hw.nowUs();
+        } else if (msg_type == 5 and (self.dhcp_state == .request_sent or self.dhcp_state == .discover_sent)) {
+            // DHCPACK -> bound!
+            @memcpy(&self.ip, payload[16..20]);
+            self.subnet = mask;
+            self.gateway = gw;
+            self.dhcp_state = .bound;
+        }
+    }
+
+    fn formatStatusPayload(self: *const NetStack, stats: *const LiveStats, buf: []u8) []const u8 {
+        return std.fmt.bufPrint(
+            buf,
+            "ip={d}.{d}.{d}.{d} mac={X:0>2}:{X:0>2}:{X:0>2}:{X:0>2}:{X:0>2}:{X:0>2} arm={d} fps={d}.{d} ren_us={d} blt_us={d} vbl={d} sync={X:0>4} hdmi={s} ch={d} wide={d} hud={d} pause={d} stage={s}",
+            .{
+                self.ip[0],                self.ip[1],                self.ip[2],                self.ip[3],
+                self.eth.mac[0],           self.eth.mac[1],           self.eth.mac[2],           self.eth.mac[3],
+                self.eth.mac[4],           self.eth.mac[5],           stats.arm_mhz,             stats.fps_x10 / 10,
+                stats.fps_x10 % 10,        stats.ren_us,              stats.blt_us,              stats.vbl,
+                stats.sync_word,           stats.hdmi_status,         stats.hdmi_chunks,         @as(u8, @intFromBool(stats.wide_on)),
+                @as(u8, @intFromBool(stats.hud_on)), @as(u8, @intFromBool(stats.paused)), stats.stage_label,
+            },
+        ) catch buf[0..0];
+    }
+
+    fn handleRemoUdp(
+        self: *NetStack,
+        src_mac: [6]u8,
+        src_ip: [4]u8,
+        src_port: u16,
+        payload: []const u8,
+        stats: *const LiveStats,
+    ) ControlAction {
+        if (payload.len < 8) return .none;
+        if (!std.mem.eql(u8, payload[0..4], "REMO")) return .none;
+
+        self.udp_rx_count +%= 1;
+        const cmd = payload[4];
+        const seq_lo = payload[5];
+        const seq_hi = payload[6];
+        const body = payload[8..];
+
+        var reply: [320]u8 = undefined;
+        @memcpy(reply[0..4], "REMO");
+        reply[5] = seq_lo;
+        reply[6] = seq_hi;
+        reply[7] = 0;
+
+        switch (cmd) {
+            0x01 => {
+                // PING / STATUS
+                reply[4] = 0x81;
+                const txt = self.formatStatusPayload(stats, reply[8..]);
+                self.sendUdp(src_mac, self.ip, src_ip, REMO_UDP_PORT, src_port, reply[0 .. 8 + txt.len]);
+                return .none;
+            },
+            0x02 => {
+                // SET_STAGE <1..18>
+                if (body.len < 1) return .none;
+                reply[4] = 0x82;
+                reply[8] = body[0];
+                self.sendUdp(src_mac, self.ip, src_ip, REMO_UDP_PORT, src_port, reply[0..9]);
+                return .{ .jump_stage = body[0] };
+            },
+            0x03 => {
+                // SET_CONFIG <hud> <wide> <paused> (0xFF = unchanged)
+                if (body.len < 3) return .none;
+                reply[4] = 0x83;
+                self.sendUdp(src_mac, self.ip, src_ip, REMO_UDP_PORT, src_port, reply[0..8]);
+                return .{ .set_config = .{ .hud = body[0], .wide = body[1], .paused = body[2] } };
+            },
+            0x10 => {
+                // UPLOAD_BEGIN <total_size:u32> <crc32:u32>
+                if (body.len < 8) return .none;
+                const total_size = std.mem.readInt(u32, body[0..4], .little);
+                const exp_crc = std.mem.readInt(u32, body[4..8], .little);
+                if (total_size == 0 or total_size > hotload.MAX_IMAGE_SIZE) {
+                    reply[4] = 0x9F;
+                    self.sendUdp(src_mac, self.ip, src_ip, REMO_UDP_PORT, src_port, reply[0..8]);
+                    return .none;
+                }
+                self.upload = .{
+                    .active = true,
+                    .total_size = total_size,
+                    .expected_crc = exp_crc,
+                    .bytes_written = 0,
+                    .chunks_rx = 0,
+                    .last_rx_us = hw.nowUs(),
+                };
+                reply[4] = 0x90;
+                std.mem.writeInt(u32, reply[8..12], total_size, .little);
+                self.sendUdp(src_mac, self.ip, src_ip, REMO_UDP_PORT, src_port, reply[0..12]);
+                return .none;
+            },
+            0x11 => {
+                // UPLOAD_CHUNK <offset:u32> <bytes...>
+                if (!self.upload.active or body.len < 4) return .none;
+                const off = std.mem.readInt(u32, body[0..4], .little);
+                const chunk = body[4..];
+                if (@as(u64, off) + chunk.len <= self.upload.total_size) {
+                    const dst = hotload.stageSlice(self.upload.total_size);
+                    @memcpy(dst[off .. off + chunk.len], chunk);
+                    const end_off: u32 = off + @as(u32, @intCast(chunk.len));
+                    if (end_off > self.upload.bytes_written) self.upload.bytes_written = end_off;
+                    self.upload.chunks_rx +%= 1;
+                    self.upload.last_rx_us = hw.nowUs();
+                }
+                reply[4] = 0x91;
+                std.mem.writeInt(u32, reply[8..12], off, .little);
+                self.sendUdp(src_mac, self.ip, src_ip, REMO_UDP_PORT, src_port, reply[0..12]);
+                return .none;
+            },
+            0x12 => {
+                // UPLOAD_EXEC — verify CRC32, ACK, and chainload!
+                if (!self.upload.active) return .none;
+                const staged = hotload.stageSlice(self.upload.total_size);
+                const actual_crc = hotload.crc32(staged);
+                if (actual_crc != self.upload.expected_crc) {
+                    reply[4] = 0x9F;
+                    std.mem.writeInt(u32, reply[8..12], actual_crc, .little);
+                    self.sendUdp(src_mac, self.ip, src_ip, REMO_UDP_PORT, src_port, reply[0..12]);
+                    self.upload.active = false;
+                    return .none;
+                }
+                reply[4] = 0x92;
+                std.mem.writeInt(u32, reply[8..12], actual_crc, .little);
+                self.sendUdp(src_mac, self.ip, src_ip, REMO_UDP_PORT, src_port, reply[0..12]);
+                const sz: usize = self.upload.total_size;
+                self.upload.active = false;
+                return .{ .exec_hotload = sz };
+            },
+            0x13 => {
+                // UPLOAD_ABORT
+                self.upload.active = false;
+                reply[4] = 0x93;
+                self.sendUdp(src_mac, self.ip, src_ip, REMO_UDP_PORT, src_port, reply[0..8]);
+                return .none;
+            },
+            else => return .none,
+        }
+    }
+
+    fn sendBeacon(self: *NetStack, stats: *const LiveStats) void {
+        if (!self.hasIp()) return;
+        var pkt: [320]u8 = undefined;
+        @memcpy(pkt[0..4], "REMO");
+        pkt[4] = 0xB0; // Beacon
+        pkt[5] = 0;
+        pkt[6] = 0;
+        pkt[7] = 0;
+        const txt = self.formatStatusPayload(stats, pkt[8..]);
+        self.sendUdp(BROADCAST_MAC, self.ip, BROADCAST_IP, REMO_UDP_PORT, REMO_BEACON_PORT, pkt[0 .. 8 + txt.len]);
+    }
+
+    /// Non-blocking poll: drains pending RX packets, handles ARP/DHCP/REMO UDP, and sends beacons.
+    pub fn poll(self: *NetStack, stats: *const LiveStats) ControlAction {
+        if (!self.isReady()) return .none;
+
+        const now = hw.nowUs();
+        // Retry DHCP every 1.2s until bound
+        if (self.dhcp_state != .bound and (now -% self.last_dhcp_us) >= 1_200_000) {
+            self.sendDhcp(1);
+            self.dhcp_state = .discover_sent;
+            self.last_dhcp_us = now;
+        }
+        // Broadcast discovery beacon every 2.5s once IP is bound (skip during upload)
+        if (self.hasIp() and !self.upload.active and (now -% self.last_beacon_us) >= 2_500_000) {
+            self.last_beacon_us = now;
+            self.sendBeacon(stats);
+        }
+        // Abort stalled upload after 6 seconds of silence
+        if (self.upload.active and (now -% self.upload.last_rx_us) >= 6_000_000) {
+            self.upload.active = false;
+        }
+
+        // Process up to 16 queued Ethernet frames per poll
+        var n: u32 = 0;
+        while (n < 16) : (n += 1) {
+            const frame = self.eth.pollRx(&self.rx_frame_buf) orelse break;
+            if (frame.len < 14) continue;
+            const ethertype = std.mem.readInt(u16, frame[12..14], .big);
+
+            if (ethertype == 0x0806 and frame.len >= 42) {
+                // ARP
+                const arp = frame[14..42];
+                const op = std.mem.readInt(u16, arp[6..8], .big);
+                if (op == 1 and self.hasIp() and std.mem.eql(u8, arp[24..28], &self.ip)) {
+                    var req_mac: [6]u8 = undefined;
+                    var req_ip: [4]u8 = undefined;
+                    @memcpy(&req_mac, arp[8..14]);
+                    @memcpy(&req_ip, arp[14..18]);
+                    self.sendArpReply(req_mac, req_ip);
+                }
+            } else if (ethertype == 0x0800 and frame.len >= 34) {
+                // IPv4
+                const ihl: usize = @as(usize, frame[14] & 0x0F) * 4;
+                if (ihl < 20 or frame.len < 14 + ihl + 8) continue;
+                const proto = frame[14 + 9];
+                if (proto != 17) continue; // UDP only
+
+                const udp_off = 14 + ihl;
+                const src_port = std.mem.readInt(u16, frame[udp_off..][0..2], .big);
+                const dst_port = std.mem.readInt(u16, frame[udp_off + 2 ..][0..2], .big);
+                const udp_len = std.mem.readInt(u16, frame[udp_off + 4 ..][0..2], .big);
+                if (udp_len < 8 or udp_off + udp_len > frame.len) continue;
+                const payload = frame[udp_off + 8 .. udp_off + udp_len];
+
+                if (dst_port == DHCP_CLIENT_PORT) {
+                    self.handleDhcpReply(payload);
+                } else if (dst_port == REMO_UDP_PORT) {
+                    var src_mac: [6]u8 = undefined;
+                    var src_ip: [4]u8 = undefined;
+                    @memcpy(&src_mac, frame[6..12]);
+                    @memcpy(&src_ip, frame[14 + 12 .. 14 + 16]);
+                    const act = self.handleRemoUdp(src_mac, src_ip, src_port, payload, stats);
+                    if (act != .none) return act;
+                }
+            }
+        }
+        return .none;
+    }
+};

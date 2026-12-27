@@ -119,6 +119,45 @@ pub fn boostTurboClocks() void {
     }
 }
 
+/// Set power state for a VideoCore device (device 3 = USB HCD).
+/// state bit 0 = ON, bit 1 = wait for stable.
+pub fn setPowerState(device_id: u32, state: u32) bool {
+    mbox_buf[2] = 0x0002_8001;
+    mbox_buf[3] = 8;
+    mbox_buf[4] = 8;
+    mbox_buf[5] = device_id;
+    mbox_buf[6] = state;
+    mbox_buf[7] = 0;
+    if (!callProp(8)) return false;
+    return (mbox_buf[6] & 1) != 0;
+}
+
+/// Query Raspberry Pi's factory Ethernet MAC address (6 bytes).
+pub fn getBoardMac() [6]u8 {
+    mbox_buf[2] = 0x0001_0003;
+    mbox_buf[3] = 8;
+    mbox_buf[4] = 0;
+    mbox_buf[5] = 0;
+    mbox_buf[6] = 0;
+    mbox_buf[7] = 0;
+    if (!callProp(8)) return .{ 0xB8, 0x27, 0xEB, 0x52, 0x45, 0x4D };
+    const w0 = mbox_buf[5];
+    const w1 = mbox_buf[6];
+    const mac = [6]u8{
+        @truncate(w0 & 0xFF),
+        @truncate((w0 >> 8) & 0xFF),
+        @truncate((w0 >> 16) & 0xFF),
+        @truncate((w0 >> 24) & 0xFF),
+        @truncate(w1 & 0xFF),
+        @truncate((w1 >> 8) & 0xFF),
+    };
+    // Fallback if QEMU returns all zeros
+    if (mac[0] == 0 and mac[1] == 0 and mac[2] == 0 and mac[3] == 0) {
+        return .{ 0xB8, 0x27, 0xEB, 0x52, 0x45, 0x4D };
+    }
+    return mac;
+}
+
 pub const BoardInfo = struct {
     firmware_rev: u32,
     board_model: u32,

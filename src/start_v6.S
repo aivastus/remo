@@ -53,3 +53,23 @@ _start:
 halt:
     mcr     p15, 0, r0, c7, c0, 4   /* ARMv6 WFI */
     b       halt
+
+/* Position-independent kernel hot-reload trampoline (copied to 0x01F00000).
+ * r0 = src (0x02000000), r1 = dst (0x00008000), r2 = word_count */
+.global hotload_trampoline_start
+.global hotload_trampoline_end
+.balign 4
+hotload_trampoline_start:
+    ldr     r3, [r0], #4
+    str     r3, [r1], #4
+    subs    r2, r2, #1
+    bne     hotload_trampoline_start
+    mov     r0, #0
+    mcr     p15, 0, r0, c7, c5, 0   /* Invalidate entire I-cache */
+    mcr     p15, 0, r0, c7, c10, 4  /* ARMv6 DSB */
+    mcr     p15, 0, r0, c7, c5, 4   /* ARMv6 Flush Prefetch (ISB) */
+    mov     r1, #0x0C00
+    orr     r1, r1, #0x42           /* r1 = 0xC42 (RPi machine ID) */
+    mov     r2, #0
+    mov     pc, #0x8000
+hotload_trampoline_end:

@@ -13,6 +13,7 @@ pub const GPIO_BASE: u32 = PERIPH_BASE + 0x0020_0000;
 pub const UART0_BASE: u32 = PERIPH_BASE + 0x0020_1000;
 pub const HD_BASE: u32 = PERIPH_BASE + 0x0080_8000;
 pub const HDMI_BASE: u32 = PERIPH_BASE + 0x0090_2000;
+pub const USB_BASE: u32 = PERIPH_BASE + 0x0098_0000;
 
 // VideoCore bus peripheral base (used by DMA destination addresses)
 pub const BUS_PERIPH_BASE: u32 = 0x7E00_0000;

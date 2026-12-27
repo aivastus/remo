@@ -427,4 +427,13 @@ pub const HdmiAudio = struct {
             self.next_fill_chunk = (self.next_fill_chunk + 1) % NUM_CHUNKS;
         }
     }
+
+    pub fn stop(self: *HdmiAudio) void {
+        if (!self.active) return;
+        self.active = false;
+        // Stop DMA Channel 5 and reset MAI cleanly before kernel hot-reload
+        hw.write32(DMA_CS, 1 << 31);
+        hw.write32(HD_MAI_CTL, MAI_CTL_RESET | MAI_CTL_FLUSH | MAI_CTL_DLATE | MAI_CTL_ERRORE | MAI_CTL_ERRORF);
+        hw.dsb();
+    }
 };
