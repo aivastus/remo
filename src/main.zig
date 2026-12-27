@@ -147,7 +147,7 @@ fn drawCompactHud(
             },
         ) catch line[0..];
 
-    console_mod.drawStringXY(dst, pitch_u32, FB_W, FB_H, 6, 2, text, 0xFF80_F4FF, 0xFF08_1020, 1, 1);
+    console_mod.drawStringXY(dst, pitch_u32, FB_W, FB_H, 20, 2, text, 0xFF80_F4FF, 0xFF08_1020, 1, 1);
 }
 
 fn drawUploadOverlay(fb: mailbox.Framebuffer, page: u32, up: *const net_mod.UploadState) void {
