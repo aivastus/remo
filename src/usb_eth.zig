@@ -1,6 +1,8 @@
-//! Bare-metal BCM2835/2836/2837 DWC2 USB 2.0 Host + LAN9514 Hub + SMSC9514 Ethernet driver.
-//! Uses Host Channel 0 for synchronous Control & Bulk-OUT (TX), and Host Channel 1
-//! permanently armed for non-blocking Bulk-IN (RX) so 50 Hz rendering never stalls!
+//! Bare-metal BCM2835/2836/2837 DWC2 USB 2.0 Host driver:
+//!   - High-Speed LAN9514 5-port USB 2.0 Hub (addr 1)
+//!   - High-Speed SMSC9514 Ethernet on Hub Port 1 (addr 2, async Channel 1 RX)
+//!   - Low/Full-Speed USB HID Boot-Protocol Keyboard & Mouse on Hub Ports 2..5
+//!     using DWC2 Split Transactions (SSPLIT / CSPLIT)!
 
 const std = @import("std");
 const hw = @import("hw.zig");
@@ -18,6 +20,7 @@ const GSNPSID: u32 = USB + 0x040;
 const GHWCFG2: u32 = USB + 0x048;
 const HPTXFSIZ: u32 = USB + 0x100;
 const HCFG: u32 = USB + 0x400;
+const HFNUM: u32 = USB + 0x408;
 const HPRT0: u32 = USB + 0x440;
 const PCGCCTL: u32 = USB + 0xE00;
 
@@ -46,7 +49,12 @@ const HPRT0_W1C_MASK: u32 = (1 << 5) | (1 << 3) | HPRT0_ENA | HPRT0_CONNDET;
 
 const HCCHAR_CHENA: u32 = 1 << 31;
 const HCCHAR_CHDIS: u32 = 1 << 30;
+const HCCHAR_ODDFRM: u32 = 1 << 29;
+const HCCHAR_LSPDDEV: u32 = 1 << 17;
 const HCCHAR_EPDIR_IN: u32 = 1 << 15;
+
+const HCSPLT_SPLTENA: u32 = 1 << 31;
+const HCSPLT_COMPSPLT: u32 = 1 << 16;
 
 const HCINT_XFERCOMPL: u32 = 1 << 0;
 const HCINT_CHHLTD: u32 = 1 << 1;
@@ -54,10 +62,7 @@ const HCINT_STALL: u32 = 1 << 3;
 const HCINT_NAK: u32 = 1 << 4;
 const HCINT_ACK: u32 = 1 << 5;
 const HCINT_NYET: u32 = 1 << 6;
-const HCINT_XACTERR: u32 = 1 << 7;
-const HCINT_BBLERR: u32 = 1 << 8;
 const HCINT_FRMOVRUN: u32 = 1 << 9;
-const HCINT_DATATGLERR: u32 = 1 << 10;
 
 const PID_DATA0: u32 = 0;
 const PID_DATA1: u32 = 2;
@@ -65,6 +70,7 @@ const PID_SETUP: u32 = 3;
 
 const EPTYPE_CONTROL: u32 = 0;
 const EPTYPE_BULK: u32 = 2;
+const EPTYPE_INTR: u32 = 3;
 
 // --- SMSC9514 Ethernet CSR registers ---
 const SMSC_ID_REV: u16 = 0x00;
@@ -75,7 +81,6 @@ const SMSC_PM_CTRL: u16 = 0x20;
 const SMSC_LED_GPIO_CFG: u16 = 0x24;
 const SMSC_AFC_CFG: u16 = 0x2C;
 const SMSC_BURST_CAP: u16 = 0x38;
-const SMSC_INT_EP_CTL: u16 = 0x68;
 const SMSC_BULK_IN_DLY: u16 = 0x6C;
 const SMSC_MAC_CR: u16 = 0x100;
 const SMSC_ADDRH: u16 = 0x104;
@@ -91,8 +96,33 @@ var usb_setup_buf: [64]u8 align(32) linksection(".dma_uncached") = undefined;
 var usb_ctrl_buf: [256]u8 align(32) linksection(".dma_uncached") = undefined;
 var usb_tx_buf: [2048]u8 align(32) linksection(".dma_uncached") = undefined;
 var usb_rx_buf: [2048]u8 align(32) linksection(".dma_uncached") = undefined;
+var usb_hid_buf: [64]u8 align(32) linksection(".dma_uncached") = undefined;
 
-const RX_URB_LEN: u32 = 2048; // 4 x 512-byte High-Speed packets (holds 1 full 1518B frame + 4B hdr)
+const RX_URB_LEN: u32 = 2048;
+
+pub const UsbSpeed = enum(u8) { high, full, low };
+
+pub const HidEndpoint = struct {
+    present: bool = false,
+    dev_addr: u8 = 0,
+    hub_port: u8 = 0,
+    speed: UsbSpeed = .low,
+    ep_in: u8 = 1,
+    mps: u16 = 8,
+    pid: u32 = PID_DATA0,
+    vid_pid: u32 = 0,
+};
+
+pub const HidEvent = struct {
+    key_pressed: u8 = 0, // USB HID usage code on fresh key-down (0x2C = Space)
+    modifiers: u8 = 0,
+    mouse_dx: i8 = 0,
+    mouse_dy: i8 = 0,
+    mouse_click_left: bool = false,
+    mouse_click_right: bool = false,
+    mouse_click_mid: bool = false,
+    mouse_buttons: u8 = 0,
+};
 
 pub const EthStage = enum {
     not_started,
@@ -126,8 +156,16 @@ pub const UsbEth = struct {
     rx_errors: u32 = 0,
     last_hcint: u32 = 0,
 
+    // Discovered USB HID Keyboard & Mouse on Hub Ports 2..5
+    kbd: HidEndpoint = .{},
+    mouse: HidEndpoint = .{},
+    prev_keys: [6]u8 = .{ 0, 0, 0, 0, 0, 0 },
+    prev_mouse_btns: u8 = 0,
+    last_hid_poll_us: u64 = 0,
+    hid_kbd_events: u32 = 0,
+    hid_mouse_events: u32 = 0,
+
     pub fn shutdown(_: *UsbEth) void {
-        // Halt active channels and soft-reset DWC2 before hot-reload
         hw.write32(hcReg(0, HC_CHAR), HCCHAR_CHENA | HCCHAR_CHDIS);
         hw.write32(hcReg(1, HC_CHAR), HCCHAR_CHENA | HCCHAR_CHDIS);
         hw.delayMs(2);
@@ -146,11 +184,9 @@ pub const UsbEth = struct {
     }
 
     fn flushFifos() void {
-        // Flush all TX FIFOs
         hw.write32(GRSTCTL, (0x10 << 6) | GRSTCTL_TXFFLSH);
         var t: u32 = 0;
         while ((hw.read32(GRSTCTL) & GRSTCTL_TXFFLSH) != 0 and t < 100_000) : (t += 1) {}
-        // Flush RX FIFO
         hw.write32(GRSTCTL, GRSTCTL_RXFFLSH);
         t = 0;
         while ((hw.read32(GRSTCTL) & GRSTCTL_RXFFLSH) != 0 and t < 100_000) : (t += 1) {}
@@ -159,13 +195,11 @@ pub const UsbEth = struct {
 
     fn initDwc2Host(self: *UsbEth) bool {
         self.dwc2_id = hw.read32(GSNPSID);
-        // Valid Synopsys DWC2 core ID starts with 0x4F54xxxx ("OT..")
         if ((self.dwc2_id & 0xFFFF_0000) != 0x4F54_0000) {
             self.stage = .no_dwc2;
             return false;
         }
 
-        // Disable external ULPI VBUS & TS D-line pulse, then soft reset
         var usbcfg = hw.read32(GUSBCFG);
         usbcfg &= ~@as(u32, (1 << 20) | (1 << 22));
         hw.write32(GUSBCFG, usbcfg);
@@ -178,16 +212,14 @@ pub const UsbEth = struct {
         hw.write32(GUSBCFG, usbcfg);
         if (!coreReset()) return false;
 
-        // Wait for host mode to settle
         hw.delayMs(50);
 
         // Internal DMA mode with INCR4 bursts (global IRQ off - pure polling)
         hw.write32(GAHBCFG, (1 << 5) | (3 << 1));
-
-        // Restart PHY clock
         hw.write32(PCGCCTL, 0);
+        // Set Host PHY clock to 30/60 MHz for HS/FS operation
+        hw.write32(HCFG, hw.read32(HCFG) & ~@as(u32, 0x3));
 
-        // Configure dynamic FIFOs (RX=1024, NPTX=1024, PTX=1024 words)
         const ghwcfg2 = hw.read32(GHWCFG2);
         if ((ghwcfg2 & (1 << 19)) != 0) {
             hw.write32(GRXFSIZ, 1024);
@@ -195,11 +227,9 @@ pub const UsbEth = struct {
             hw.write32(HPTXFSIZ, (1024 << 16) | 2048);
         }
 
-        // Clear Host Set HNP Enable
         hw.write32(GOTGCTL, hw.read32(GOTGCTL) & ~@as(u32, 1 << 10));
         flushFifos();
 
-        // Halt all host channels cleanly
         var ch: u32 = 0;
         while (ch < 8) : (ch += 1) {
             var hcchar = hw.read32(hcReg(ch, HC_CHAR));
@@ -210,14 +240,12 @@ pub const UsbEth = struct {
             hw.write32(hcReg(ch, HC_INTMSK), 0);
         }
 
-        // Power on root port (carefully preserving W1C bits!)
         var hprt = hw.read32(HPRT0) & ~HPRT0_W1C_MASK;
         if ((hprt & HPRT0_PWR) == 0) {
             hw.write32(HPRT0, hprt | HPRT0_PWR);
             hw.delayMs(100);
         }
 
-        // Wait up to 350ms for LAN9514 root hub connection
         var ms: u32 = 0;
         while (ms < 350) : (ms += 1) {
             if ((hw.read32(HPRT0) & HPRT0_CONNSTS) != 0) break;
@@ -229,7 +257,6 @@ pub const UsbEth = struct {
             return false;
         }
 
-        // Reset root port for 60ms so LAN9514 enumerates at High-Speed (480 Mbps)
         hprt = hw.read32(HPRT0) & ~HPRT0_W1C_MASK;
         hw.write32(HPRT0, hprt | HPRT0_RST);
         hw.delayMs(60);
@@ -247,33 +274,56 @@ pub const UsbEth = struct {
 
     const XferResult = enum { ok, nak, stall, err, timeout };
 
-    /// Run one synchronous USB transaction chunk on Host Channel 0 (retries NAKs).
-    fn ch0Transfer(
+    /// Execute one low-level DWC2 chunk on Channel 0 (supports both High-Speed direct
+    /// and Full/Low-Speed behind LAN9514 Hub via SSPLIT + CSPLIT!).
+    fn ch0Chunk(
         self: *UsbEth,
         dev_addr: u8,
         ep: u8,
         ep_type: u32,
         is_in: bool,
         mps: u16,
+        speed: UsbSpeed,
+        hub_port: u8, // 0 = direct HS, 1..5 = behind Hub addr 1
         pid_in_out: *u32,
         dma_ptr: usize,
         len: u32,
+        retry_nak: bool,
         timeout_ms: u32,
     ) struct { res: XferResult, actual: u32 } {
+        const do_split = (speed != .high and hub_port != 0);
         const start_us = hw.nowUs();
         const limit_us: u64 = @as(u64, timeout_ms) * 1000;
 
+        var comp_split = false;
+        var ssplit_frame: u32 = 0;
+
         while (true) {
             const pkts: u32 = if (len == 0) 1 else (len + mps - 1) / mps;
-            const hcchar: u32 =
+            var hcchar: u32 =
                 (@as(u32, dev_addr) << 22) |
                 (1 << 20) | // MULTICNT = 1
                 (ep_type << 18) |
+                (if (speed == .low) HCCHAR_LSPDDEV else 0) |
                 (if (is_in) HCCHAR_EPDIR_IN else 0) |
                 (@as(u32, ep) << 11) |
                 @as(u32, mps);
 
-            hw.write32(hcReg(0, HC_SPLT), 0);
+            if (ep_type == EPTYPE_INTR) {
+                if ((hw.read32(HFNUM) & 1) == 0) {
+                    hcchar |= HCCHAR_ODDFRM;
+                }
+            }
+
+            const hcsplt: u32 = if (do_split)
+                HCSPLT_SPLTENA |
+                    (if (comp_split) HCSPLT_COMPSPLT else 0) |
+                    (@as(u32, 1) << 7) | // Hub addr = 1 (LAN9514)
+                    @as(u32, hub_port)
+            else
+                0;
+
+            hw.write32(hcReg(0, HC_SPLT), hcsplt);
             hw.write32(hcReg(0, HC_INT), 0x3FFF);
             hw.write32(hcReg(0, HC_INTMSK), 0x3FFF);
             hw.write32(hcReg(0, HC_TSIZ), (pid_in_out.* << 29) | (pkts << 19) | len);
@@ -281,7 +331,6 @@ pub const UsbEth = struct {
             hw.dsb();
             hw.write32(hcReg(0, HC_CHAR), hcchar | HCCHAR_CHENA);
 
-            // Poll until channel halts
             var hcint: u32 = 0;
             while (true) {
                 hcint = hw.read32(hcReg(0, HC_INT));
@@ -294,40 +343,87 @@ pub const UsbEth = struct {
             }
 
             const hctsiz = hw.read32(hcReg(0, HC_TSIZ));
-            pid_in_out.* = (hctsiz >> 29) & 3;
             const rem = hctsiz & 0x7FFFF;
             self.last_hcint = hcint;
 
-            if ((hcint & HCINT_XFERCOMPL) != 0) {
-                hw.dsb();
-                const actual = if (is_in and len >= rem) (len - rem) else len;
-                return .{ .res = .ok, .actual = actual };
-            }
-            if ((hcint & HCINT_STALL) != 0) {
-                return .{ .res = .stall, .actual = 0 };
-            }
-            if ((hcint & (HCINT_NAK | HCINT_NYET | HCINT_FRMOVRUN)) != 0) {
-                if (hw.nowUs() -% start_us > limit_us) {
-                    return .{ .res = .timeout, .actual = 0 };
+            if (do_split) {
+                if (!comp_split) {
+                    if ((hcint & HCINT_ACK) != 0) {
+                        ssplit_frame = hw.read32(HFNUM) & 0x3FFF;
+                        comp_split = true;
+                        continue;
+                    }
+                    if ((hcint & (HCINT_NAK | HCINT_NYET | HCINT_FRMOVRUN)) != 0) {
+                        if (!retry_nak or hw.nowUs() -% start_us > limit_us) {
+                            return .{ .res = .nak, .actual = 0 };
+                        }
+                        hw.delayUs(50);
+                        continue;
+                    }
+                    return .{ .res = .err, .actual = 0 };
+                } else {
+                    // Complete-split phase
+                    if ((hcint & HCINT_XFERCOMPL) != 0) {
+                        pid_in_out.* = (hctsiz >> 29) & 3;
+                        hw.dsb();
+                        const actual = if (is_in and len >= rem) (len - rem) else len;
+                        return .{ .res = .ok, .actual = actual };
+                    }
+                    if ((hcint & HCINT_NYET) != 0) {
+                        const cur_frame = hw.read32(HFNUM) & 0x3FFF;
+                        if (((cur_frame -% ssplit_frame) & 0x3FFF) > 8) {
+                            comp_split = false; // Restart SSPLIT
+                            if (!retry_nak) return .{ .res = .nak, .actual = 0 };
+                        }
+                        if (hw.nowUs() -% start_us > limit_us) {
+                            return .{ .res = .timeout, .actual = 0 };
+                        }
+                        hw.delayUs(30);
+                        continue;
+                    }
+                    if ((hcint & HCINT_STALL) != 0) return .{ .res = .stall, .actual = 0 };
+                    if ((hcint & (HCINT_NAK | HCINT_FRMOVRUN)) != 0) {
+                        comp_split = false;
+                        if (!retry_nak) return .{ .res = .nak, .actual = 0 };
+                        if (hw.nowUs() -% start_us > limit_us) return .{ .res = .timeout, .actual = 0 };
+                        hw.delayUs(80);
+                        continue;
+                    }
+                    return .{ .res = .err, .actual = 0 };
                 }
-                hw.delayUs(20);
-                continue;
+            } else {
+                // Direct High-Speed path
+                pid_in_out.* = (hctsiz >> 29) & 3;
+                if ((hcint & HCINT_XFERCOMPL) != 0) {
+                    hw.dsb();
+                    const actual = if (is_in and len >= rem) (len - rem) else len;
+                    return .{ .res = .ok, .actual = actual };
+                }
+                if ((hcint & HCINT_STALL) != 0) return .{ .res = .stall, .actual = 0 };
+                if ((hcint & (HCINT_NAK | HCINT_NYET | HCINT_FRMOVRUN)) != 0) {
+                    if (!retry_nak) return .{ .res = .nak, .actual = 0 };
+                    if (hw.nowUs() -% start_us > limit_us) return .{ .res = .timeout, .actual = 0 };
+                    hw.delayUs(20);
+                    continue;
+                }
+                return .{ .res = .err, .actual = 0 };
             }
-            return .{ .res = .err, .actual = 0 };
         }
     }
 
-    /// Standard 3-stage USB Control transfer (SETUP -> optional DATA -> STATUS).
-    fn controlTransfer(
+    /// Standard 3-stage USB Control transfer supporting both HS direct and LS/FS split devices!
+    fn controlTransferEx(
         self: *UsbEth,
         dev_addr: u8,
         mps: u16,
+        speed: UsbSpeed,
+        hub_port: u8,
         bm_req_type: u8,
         b_request: u8,
         w_value: u16,
         w_index: u16,
         data: ?[]u8,
-    ) bool {
+    ) ?usize {
         const is_in = (bm_req_type & 0x80) != 0;
         const w_len: u16 = if (data) |d| @intCast(d.len) else 0;
 
@@ -343,10 +439,11 @@ pub const UsbEth = struct {
 
         // 1. SETUP stage
         var pid: u32 = PID_SETUP;
-        const s_res = self.ch0Transfer(dev_addr, 0, EPTYPE_CONTROL, false, mps, &pid, @intFromPtr(&usb_setup_buf), 8, 500);
-        if (s_res.res != .ok) return false;
+        const s_res = self.ch0Chunk(dev_addr, 0, EPTYPE_CONTROL, false, mps, speed, hub_port, &pid, @intFromPtr(&usb_setup_buf), 8, true, 400);
+        if (s_res.res != .ok) return null;
 
-        // 2. Optional DATA stage
+        // 2. DATA stage (packetized by mps for LS/FS split transfers!)
+        var total_done: usize = 0;
         if (data) |buf| {
             if (buf.len > 0) {
                 if (!is_in) {
@@ -354,19 +451,52 @@ pub const UsbEth = struct {
                     hw.dsb();
                 }
                 pid = PID_DATA1;
-                const d_res = self.ch0Transfer(dev_addr, 0, EPTYPE_CONTROL, is_in, mps, &pid, @intFromPtr(&usb_ctrl_buf), @intCast(buf.len), 500);
-                if (d_res.res != .ok) return false;
+                const max_chunk: usize = if (speed == .high) buf.len else @as(usize, mps);
+                while (total_done < buf.len) {
+                    const chunk_len = @min(buf.len - total_done, max_chunk);
+                    const d_res = self.ch0Chunk(
+                        dev_addr,
+                        0,
+                        EPTYPE_CONTROL,
+                        is_in,
+                        mps,
+                        speed,
+                        hub_port,
+                        &pid,
+                        @intFromPtr(&usb_ctrl_buf[total_done]),
+                        @intCast(chunk_len),
+                        true,
+                        400,
+                    );
+                    if (d_res.res != .ok) return null;
+                    total_done += d_res.actual;
+                    if (d_res.actual < chunk_len) break; // Short packet ends DATA stage
+                }
                 if (is_in) {
-                    @memcpy(buf[0..buf.len], usb_ctrl_buf[0..buf.len]);
+                    @memcpy(buf[0..total_done], usb_ctrl_buf[0..total_done]);
                 }
             }
         }
 
-        // 3. STATUS stage (opposite direction of DATA, or IN if no DATA)
+        // 3. STATUS stage
         const status_in = if (w_len == 0) true else !is_in;
         pid = PID_DATA1;
-        const st_res = self.ch0Transfer(dev_addr, 0, EPTYPE_CONTROL, status_in, mps, &pid, @intFromPtr(&usb_ctrl_buf), 0, 500);
-        return st_res.res == .ok;
+        const st_res = self.ch0Chunk(dev_addr, 0, EPTYPE_CONTROL, status_in, mps, speed, hub_port, &pid, @intFromPtr(&usb_ctrl_buf), 0, true, 400);
+        if (st_res.res != .ok) return null;
+        return total_done;
+    }
+
+    fn controlTransfer(
+        self: *UsbEth,
+        dev_addr: u8,
+        mps: u16,
+        bm_req_type: u8,
+        b_request: u8,
+        w_value: u16,
+        w_index: u16,
+        data: ?[]u8,
+    ) bool {
+        return self.controlTransferEx(dev_addr, mps, .high, 0, bm_req_type, b_request, w_value, w_index, data) != null;
     }
 
     // --- SMSC9514 Register & MII helpers ---
@@ -388,7 +518,7 @@ pub const UsbEth = struct {
             if (((self.smscReadReg(SMSC_MII_ADDR) orelse return 0) & 1) == 0) break;
             hw.delayUs(100);
         }
-        const addr: u32 = (@as(u32, phy_id) << 11) | (@as(u32, idx) << 6) | 1; // READ + BUSY
+        const addr: u32 = (@as(u32, phy_id) << 11) | (@as(u32, idx) << 6) | 1;
         _ = self.smscWriteReg(SMSC_MII_ADDR, addr);
         t = 0;
         while (t < 100) : (t += 1) {
@@ -405,7 +535,7 @@ pub const UsbEth = struct {
             hw.delayUs(100);
         }
         _ = self.smscWriteReg(SMSC_MII_DATA, val);
-        const addr: u32 = (@as(u32, phy_id) << 11) | (@as(u32, idx) << 6) | 2 | 1; // WRITE + BUSY
+        const addr: u32 = (@as(u32, phy_id) << 11) | (@as(u32, idx) << 6) | 2 | 1;
         _ = self.smscWriteReg(SMSC_MII_ADDR, addr);
         t = 0;
         while (t < 100) : (t += 1) {
@@ -414,8 +544,213 @@ pub const UsbEth = struct {
         }
     }
 
+    /// Probe LAN9514 Hub Ports 2..5 for USB HID Boot Keyboard & Mouse.
+    fn scanHidPorts(self: *UsbEth) void {
+        var next_addr: u8 = 3;
+        var port: u8 = 2;
+        while (port <= 5) : (port += 1) {
+            var st_buf: [4]u8 = .{ 0, 0, 0, 0 };
+            if (!self.controlTransfer(1, 64, 0xA3, 0, 0, port, &st_buf)) continue;
+            const port_st = std.mem.readInt(u16, st_buf[0..2], .little);
+            if ((port_st & 0x0001) == 0) continue; // Nothing connected on this port
+
+            // Reset port
+            if (!self.controlTransfer(1, 64, 0x23, 3, 4, port, null)) continue;
+            hw.delayMs(60);
+            _ = self.controlTransfer(1, 64, 0x23, 1, 20, port, null);
+            _ = self.controlTransfer(1, 64, 0x23, 1, 16, port, null);
+            hw.delayMs(20);
+
+            if (!self.controlTransfer(1, 64, 0xA3, 0, 0, port, &st_buf)) continue;
+            const st2 = std.mem.readInt(u16, st_buf[0..2], .little);
+            if ((st2 & 0x0002) == 0) continue; // Port not enabled
+
+            const speed: UsbSpeed = if ((st2 & 0x0200) != 0)
+                .low
+            else if ((st2 & 0x0400) != 0)
+                .high
+            else
+                .full;
+
+            // Read first 8 bytes of device descriptor to discover bMaxPacketSize0
+            var desc8: [8]u8 = @splat(0);
+            if (self.controlTransferEx(0, 8, speed, port, 0x80, 6, 0x0100, 0, &desc8) == null) continue;
+            const mps: u16 = if (desc8[7] >= 8 and desc8[7] <= 64) desc8[7] else 8;
+
+            const addr = next_addr;
+            next_addr += 1;
+            if (self.controlTransferEx(0, mps, speed, port, 0x00, 5, addr, 0, null) == null) continue;
+            hw.delayMs(10);
+
+            var dev_desc: [18]u8 = @splat(0);
+            if (self.controlTransferEx(addr, mps, speed, port, 0x80, 6, 0x0100, 0, &dev_desc) == null) continue;
+            const vid = std.mem.readInt(u16, dev_desc[8..10], .little);
+            const pid = std.mem.readInt(u16, dev_desc[10..12], .little);
+            const vid_pid = (@as(u32, vid) << 16) | pid;
+
+            // Read configuration descriptor header + full tree (up to 192 bytes)
+            var cfg_hdr: [9]u8 = @splat(0);
+            if (self.controlTransferEx(addr, mps, speed, port, 0x80, 6, 0x0200, 0, &cfg_hdr) == null) continue;
+            const cfg_val = cfg_hdr[5];
+            const total_len = @min(@as(usize, std.mem.readInt(u16, cfg_hdr[2..4], .little)), 192);
+
+            var cfg_buf: [192]u8 = @splat(0);
+            const got = self.controlTransferEx(addr, mps, speed, port, 0x80, 6, 0x0200, 0, cfg_buf[0..total_len]) orelse continue;
+
+            var found_hid = false;
+            var cur_iface_class: u8 = 0;
+            var cur_iface_proto: u8 = 0;
+            var cur_iface_num: u8 = 0;
+            var kbd_iface: ?u8 = null;
+            var mouse_iface: ?u8 = null;
+
+            var off: usize = 0;
+            while (off + 2 <= got) {
+                const dlen = cfg_buf[off];
+                const dtype = cfg_buf[off + 1];
+                if (dlen < 2 or off + dlen > got) break;
+
+                if (dtype == 4 and dlen >= 9) {
+                    // Interface descriptor
+                    cur_iface_num = cfg_buf[off + 2];
+                    cur_iface_class = cfg_buf[off + 5];
+                    cur_iface_proto = cfg_buf[off + 7];
+                } else if (dtype == 5 and dlen >= 7) {
+                    // Endpoint descriptor
+                    const ep_addr = cfg_buf[off + 2];
+                    const ep_attr = cfg_buf[off + 3] & 3;
+                    const ep_mps = std.mem.readInt(u16, cfg_buf[off + 4 ..][0..2], .little) & 0x7FF;
+                    if (cur_iface_class == 3 and ep_attr == 3 and (ep_addr & 0x80) != 0) {
+                        if (cur_iface_proto == 1 and !self.kbd.present) {
+                            self.kbd = .{
+                                .present = true,
+                                .dev_addr = addr,
+                                .hub_port = port,
+                                .speed = speed,
+                                .ep_in = ep_addr & 0x0F,
+                                .mps = @max(@as(u16, 8), @min(ep_mps, 64)),
+                                .pid = PID_DATA0,
+                                .vid_pid = vid_pid,
+                            };
+                            kbd_iface = cur_iface_num;
+                            found_hid = true;
+                        } else if (cur_iface_proto == 2 and !self.mouse.present) {
+                            self.mouse = .{
+                                .present = true,
+                                .dev_addr = addr,
+                                .hub_port = port,
+                                .speed = speed,
+                                .ep_in = ep_addr & 0x0F,
+                                .mps = @max(@as(u16, 4), @min(ep_mps, 64)),
+                                .pid = PID_DATA0,
+                                .vid_pid = vid_pid,
+                            };
+                            mouse_iface = cur_iface_num;
+                            found_hid = true;
+                        }
+                    }
+                }
+                off += dlen;
+            }
+
+            if (found_hid) {
+                _ = self.controlTransferEx(addr, mps, speed, port, 0x00, 9, cfg_val, 0, null); // SET_CONFIGURATION
+                hw.delayMs(10);
+                if (kbd_iface) |iface| {
+                    _ = self.controlTransferEx(addr, mps, speed, port, 0x21, 0x0B, 0, iface, null); // SET_PROTOCOL(Boot)
+                    _ = self.controlTransferEx(addr, mps, speed, port, 0x21, 0x0A, 0, iface, null); // SET_IDLE(0)
+                }
+                if (mouse_iface) |iface| {
+                    _ = self.controlTransferEx(addr, mps, speed, port, 0x21, 0x0B, 0, iface, null); // SET_PROTOCOL(Boot)
+                    _ = self.controlTransferEx(addr, mps, speed, port, 0x21, 0x0A, 0, iface, null); // SET_IDLE(0)
+                }
+            }
+        }
+    }
+
+    /// Non-blocking poll of USB HID Keyboard & Mouse (throttled to ~60 Hz).
+    pub fn pollHid(self: *UsbEth) HidEvent {
+        var ev: HidEvent = .{};
+        if (!self.kbd.present and !self.mouse.present) return ev;
+
+        const now = hw.nowUs();
+        if (now -% self.last_hid_poll_us < 16_000) return ev;
+        self.last_hid_poll_us = now;
+
+        // 1. Poll Keyboard (8-byte boot report: [mods, rsv, k0..k5])
+        if (self.kbd.present) {
+            const len: u32 = @min(self.kbd.mps, 8);
+            const r = self.ch0Chunk(
+                self.kbd.dev_addr,
+                self.kbd.ep_in,
+                EPTYPE_INTR,
+                true,
+                self.kbd.mps,
+                self.kbd.speed,
+                self.kbd.hub_port,
+                &self.kbd.pid,
+                @intFromPtr(&usb_hid_buf),
+                len,
+                false, // Non-blocking: return immediately on NAK!
+                3,
+            );
+            if (r.res == .ok and r.actual >= 8) {
+                self.hid_kbd_events +%= 1;
+                ev.modifiers = usb_hid_buf[0];
+                const keys = usb_hid_buf[2..8];
+                // Detect fresh key-down edge
+                for (keys) |k| {
+                    if (k == 0 or k == 1) continue;
+                    var was_down = false;
+                    for (self.prev_keys) |pk| {
+                        if (pk == k) {
+                            was_down = true;
+                            break;
+                        }
+                    }
+                    if (!was_down and ev.key_pressed == 0) {
+                        ev.key_pressed = k;
+                    }
+                }
+                @memcpy(&self.prev_keys, keys);
+            }
+        }
+
+        // 2. Poll Mouse (3..4 byte boot report: [buttons, dx, dy, ...])
+        if (self.mouse.present) {
+            const len: u32 = @min(self.mouse.mps, 8);
+            const r = self.ch0Chunk(
+                self.mouse.dev_addr,
+                self.mouse.ep_in,
+                EPTYPE_INTR,
+                true,
+                self.mouse.mps,
+                self.mouse.speed,
+                self.mouse.hub_port,
+                &self.mouse.pid,
+                @intFromPtr(&usb_hid_buf),
+                len,
+                false,
+                3,
+            );
+            if (r.res == .ok and r.actual >= 3) {
+                self.hid_mouse_events +%= 1;
+                const btns = usb_hid_buf[0];
+                const rising = btns & ~self.prev_mouse_btns;
+                ev.mouse_buttons = btns;
+                ev.mouse_click_left = (rising & 1) != 0;
+                ev.mouse_click_right = (rising & 2) != 0;
+                ev.mouse_click_mid = (rising & 4) != 0;
+                ev.mouse_dx = @bitCast(usb_hid_buf[1]);
+                ev.mouse_dy = @bitCast(usb_hid_buf[2]);
+                self.prev_mouse_btns = btns;
+            }
+        }
+
+        return ev;
+    }
+
     fn enumerateAndInitSmsc(self: *UsbEth) bool {
-        // 1. Read Root Hub (LAN9514 Hub) Device Descriptor at addr 0
         var dev_desc: [18]u8 = undefined;
         if (!self.controlTransfer(0, 64, 0x80, 6, 0x0100, 0, &dev_desc)) {
             self.stage = .hub_enum_fail;
@@ -425,64 +760,64 @@ pub const UsbEth = struct {
         const hub_pid = std.mem.readInt(u16, dev_desc[10..12], .little);
         self.hub_vid_pid = (@as(u32, hub_vid) << 16) | hub_pid;
 
-        // SET_ADDRESS(1) for LAN9514 Hub
         if (!self.controlTransfer(0, 64, 0x00, 5, 1, 0, null)) {
             self.stage = .hub_enum_fail;
             return false;
         }
         hw.delayMs(10);
 
-        // SET_CONFIGURATION(1) for LAN9514 Hub
         if (!self.controlTransfer(1, 64, 0x00, 9, 1, 0, null)) {
             self.stage = .hub_enum_fail;
             return false;
         }
         hw.delayMs(10);
 
-        // 2. Power on Hub Port 1 (internal SMSC9514 Ethernet port!)
-        // Class request: SET_FEATURE(PORT_POWER=8) on port 1 (bmRequestType=0x23, bRequest=3)
-        if (!self.controlTransfer(1, 64, 0x23, 3, 8, 1, null)) {
-            self.stage = .eth_port_fail;
-            return false;
+        // Power on all 5 LAN9514 Hub ports (Port 1 = Ethernet, Ports 2..5 = USB-A!)
+        var p: u16 = 1;
+        while (p <= 5) : (p += 1) {
+            _ = self.controlTransfer(1, 64, 0x23, 3, 8, p, null);
         }
-        hw.delayMs(100);
+        hw.delayMs(120);
 
-        // Reset Hub Port 1: SET_FEATURE(PORT_RESET=4) on port 1
+        // Reset Hub Port 1 (SMSC9514 Ethernet)
         if (!self.controlTransfer(1, 64, 0x23, 3, 4, 1, null)) {
             self.stage = .eth_port_fail;
             return false;
         }
         hw.delayMs(60);
-
-        // Clear C_PORT_RESET (20) & C_PORT_CONNECTION (16) on port 1
         _ = self.controlTransfer(1, 64, 0x23, 1, 20, 1, null);
         _ = self.controlTransfer(1, 64, 0x23, 1, 16, 1, null);
         hw.delayMs(20);
 
-        // 3. Enumerate SMSC9514 Ethernet controller at addr 0 -> addr 2
+        // Enumerate SMSC9514 Ethernet at addr 2
         if (!self.controlTransfer(0, 64, 0x80, 6, 0x0100, 0, &dev_desc)) {
             self.stage = .eth_enum_fail;
+            // Still scan USB keyboard/mouse ports even if Ethernet failed!
+            self.scanHidPorts();
             return false;
         }
         const eth_vid = std.mem.readInt(u16, dev_desc[8..10], .little);
         const eth_pid = std.mem.readInt(u16, dev_desc[10..12], .little);
         self.eth_vid_pid = (@as(u32, eth_vid) << 16) | eth_pid;
 
-        // SET_ADDRESS(2)
         if (!self.controlTransfer(0, 64, 0x00, 5, 2, 0, null)) {
             self.stage = .eth_enum_fail;
+            self.scanHidPorts();
             return false;
         }
         hw.delayMs(10);
 
-        // SET_CONFIGURATION(1)
         if (!self.controlTransfer(2, 64, 0x00, 9, 1, 0, null)) {
             self.stage = .eth_enum_fail;
+            self.scanHidPorts();
             return false;
         }
         hw.delayMs(10);
 
-        // 4. Initialize SMSC9514 MAC & PHY
+        // Scan Hub Ports 2..5 for USB Keyboard & Mouse right away!
+        self.scanHidPorts();
+
+        // Initialize SMSC9514 MAC & PHY
         self.smsc_id_rev = self.smscReadReg(SMSC_ID_REV) orelse {
             self.stage = .smsc_init_fail;
             return false;
@@ -515,40 +850,41 @@ pub const UsbEth = struct {
         _ = self.smscWriteReg(SMSC_ADDRL, addrl);
         _ = self.smscWriteReg(SMSC_ADDRH, addrh);
 
-        // Single-frame Bulk-IN (BURST_CAP=0) + HW_CFG_BIR (0x1000: NAK when RX empty!)
+        // Single-frame Bulk-IN (BURST_CAP=0, HW_CFG_BIR=1)
         _ = self.smscWriteReg(SMSC_BURST_CAP, 0);
         _ = self.smscWriteReg(SMSC_BULK_IN_DLY, 0x0000_2000);
         var hw_cfg = self.smscReadReg(SMSC_HW_CFG) orelse 0;
         hw_cfg &= ~@as(u32, 0x0000_0622); // Clear RXDOFF, MEF, BCE
-        hw_cfg |= 0x0000_1000; // HW_CFG_BIR_ = Bulk-In returns NAK when idle
+        hw_cfg |= 0x0000_1000; // HW_CFG_BIR_
         _ = self.smscWriteReg(SMSC_HW_CFG, hw_cfg);
 
         _ = self.smscWriteReg(SMSC_INT_STS, 0xFFFF_FFFF);
-        // Enable Speed, Link, Full-Duplex LEDs on the RJ45 jack!
         _ = self.smscWriteReg(SMSC_LED_GPIO_CFG, 0x0111_0000);
         _ = self.smscWriteReg(SMSC_FLOW, 0);
         _ = self.smscWriteReg(SMSC_AFC_CFG, 0x00F8_30A1);
         _ = self.smscWriteReg(SMSC_VLAN1, 0x8100);
-        _ = self.smscWriteReg(SMSC_COE_CR, 0); // Disable HW checksum offload
+        _ = self.smscWriteReg(SMSC_COE_CR, 0);
 
         // Restart PHY Auto-Negotiation (Internal PHY ID = 1)
-        self.smscMiiWrite(1, 0, 0x8000); // BMCR reset
+        self.smscMiiWrite(1, 0, 0x8000);
         hw.delayMs(20);
-        self.smscMiiWrite(1, 4, 0x01E1); // Advertise 10/100 HD/FD + CSMA
-        self.smscMiiWrite(1, 0, 0x1200); // Auto-Neg Enable + Restart
+        self.smscMiiWrite(1, 4, 0x01E1);
+        self.smscMiiWrite(1, 0, 0x1200);
 
-        // Enable TX & RX paths (pass multicast + own MAC + broadcast)
-        _ = self.smscWriteReg(SMSC_TX_CFG, 0x0000_0004); // TX_CFG_ON_
+        // Exact U-Boot order: MAC_CR |= TXEN -> TX_CFG = ON -> MAC_CR |= RXEN
         var mac_cr = self.smscReadReg(SMSC_MAC_CR) orelse 0;
-        mac_cr |= 0x0008_0000 | 0x0000_0008 | 0x0000_0004; // MCPAS | TXEN | RXEN
-        mac_cr &= ~@as(u32, 0x0004_0000); // No promiscuous needed
+        mac_cr |= 0x0008_0000 | 0x0000_0008; // MCPAS | TXEN
+        mac_cr &= ~@as(u32, 0x0004_0800); // Clear PRMS, BCAST(disable)
+        _ = self.smscWriteReg(SMSC_MAC_CR, mac_cr);
+        _ = self.smscWriteReg(SMSC_TX_CFG, 0x0000_0004);
+        mac_cr |= 0x0000_0004; // RXEN
         _ = self.smscWriteReg(SMSC_MAC_CR, mac_cr);
 
         // Wait up to 2.5s for Ethernet link-up (BMSR bit 2)
         var link_up = false;
         t = 0;
         while (t < 50) : (t += 1) {
-            _ = self.smscMiiRead(1, 1); // BMSR is latched-low; read twice
+            _ = self.smscMiiRead(1, 1);
             self.phy_bmsr = self.smscMiiRead(1, 1);
             if ((self.phy_bmsr & 0x0004) != 0) {
                 link_up = true;
@@ -561,7 +897,6 @@ pub const UsbEth = struct {
             return false;
         }
 
-        // Arm asynchronous Bulk-IN on Host Channel 1
         self.tx_pid = PID_DATA0;
         self.rx_pid = PID_DATA0;
         self.armRxChannel();
@@ -571,25 +906,23 @@ pub const UsbEth = struct {
 
     pub fn init(self: *UsbEth) bool {
         self.* = .{};
-        // Power on BCM2835 USB HCD (device 3)
         if (!mailbox.setPowerState(3, 3)) {
             self.stage = .power_fail;
             return false;
         }
         hw.delayMs(50);
-
         if (!self.initDwc2Host()) return false;
         return self.enumerateAndInitSmsc();
     }
 
     fn armRxChannel(self: *UsbEth) void {
         const hcchar: u32 =
-            (@as(u32, 2) << 22) | // dev_addr = 2 (SMSC9514)
-            (1 << 20) | // MULTICNT = 1
+            (@as(u32, 2) << 22) |
+            (1 << 20) |
             (EPTYPE_BULK << 18) |
             HCCHAR_EPDIR_IN |
             (@as(u32, self.ep_in) << 11) |
-            512; // HS Bulk max packet size
+            512;
 
         hw.write32(hcReg(1, HC_SPLT), 0);
         hw.write32(hcReg(1, HC_INT), 0x3FFF);
@@ -601,8 +934,6 @@ pub const UsbEth = struct {
         self.rx_armed = true;
     }
 
-    /// Non-blocking poll for one received Ethernet frame (returns slice into usb_rx_buf, or null).
-    /// Takes ~50 nanoseconds when idle!
     pub fn pollRx(self: *UsbEth, out_buf: []u8) ?[]const u8 {
         if (self.stage != .ready or !self.rx_armed) return null;
 
@@ -623,7 +954,6 @@ pub const UsbEth = struct {
                 const fl: usize = @intCast((rx_sts >> 16) & 0x3FFF);
                 const err_sum = (rx_sts & 0x8000) != 0;
                 if (!err_sum and fl >= 14 and fl <= 1522 and 4 + fl <= urb_len) {
-                    // Strip trailing 4-byte Ethernet FCS if included
                     const payload_len = if (fl >= 18) fl - 4 else fl;
                     const copy_len = @min(payload_len, out_buf.len);
                     @memcpy(out_buf[0..copy_len], usb_rx_buf[4 .. 4 + copy_len]);
@@ -637,18 +967,16 @@ pub const UsbEth = struct {
             self.rx_errors +%= 1;
         }
 
-        // Immediately re-arm Host Channel 1 for next packet
         self.armRxChannel();
 
         if (frame_len > 0) return out_buf[0..frame_len];
         return null;
     }
 
-    /// Transmit one raw Ethernet frame (up to 1518 bytes) synchronously over Bulk-OUT EP 2.
     pub fn sendFrame(self: *UsbEth, frame: []const u8) bool {
         if (self.stage != .ready or frame.len == 0 or frame.len > 1518) return false;
 
-        const tx_cmd_a: u32 = @as(u32, @intCast(frame.len)) | 0x0000_2000 | 0x0000_1000; // FIRST_SEG | LAST_SEG
+        const tx_cmd_a: u32 = @as(u32, @intCast(frame.len)) | 0x0000_2000 | 0x0000_1000;
         const tx_cmd_b: u32 = @as(u32, @intCast(frame.len));
         std.mem.writeInt(u32, usb_tx_buf[0..4], tx_cmd_a, .little);
         std.mem.writeInt(u32, usb_tx_buf[4..8], tx_cmd_b, .little);
@@ -656,7 +984,7 @@ pub const UsbEth = struct {
         hw.dsb();
 
         const total_len: u32 = @intCast(8 + frame.len);
-        const res = self.ch0Transfer(2, self.ep_out, EPTYPE_BULK, false, 512, &self.tx_pid, @intFromPtr(&usb_tx_buf), total_len, 100);
+        const res = self.ch0Chunk(2, self.ep_out, EPTYPE_BULK, false, 512, .high, 0, &self.tx_pid, @intFromPtr(&usb_tx_buf), total_len, true, 100);
         if (res.res == .ok) {
             self.tx_packets +%= 1;
             return true;

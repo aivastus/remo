@@ -210,6 +210,58 @@ fn jumpStageByNumber(eng: *engine.DemoEngine, stage_num: u8) void {
     }
 }
 
+fn handleHidInput(
+    ev: @import("usb_eth.zig").HidEvent,
+    eng: *engine.DemoEngine,
+    stats: *net_mod.LiveStats,
+) void {
+    // Mouse clicks: Left = pause/resume, Right = 16:9/4:3, Middle = HUD
+    if (ev.mouse_click_left) {
+        stats.paused = !stats.paused;
+        eng.paused = stats.paused;
+    }
+    if (ev.mouse_click_right) {
+        stats.wide_on = !stats.wide_on;
+    }
+    if (ev.mouse_click_mid) {
+        stats.hud_on = !stats.hud_on;
+    }
+
+    // USB HID Boot Keyboard usage codes (matches ../nexus7 keymap!)
+    switch (ev.key_pressed) {
+        0 => {},
+        0x2C => { // Space: Pause / Resume
+            stats.paused = !stats.paused;
+            eng.paused = stats.paused;
+        },
+        0x04 => stats.wide_on = !stats.wide_on, // 'A': Aspect 16:9 <-> 4:3
+        0x0B => stats.hud_on = !stats.hud_on, // 'H': HUD on/off
+        0x50 => eng.seekSongPosDelta(-1), // Left arrow
+        0x4F => eng.seekSongPosDelta(1), // Right arrow
+        // '1'..'9','0' -> stages 1..10
+        0x1E => jumpStageByNumber(eng, 1),
+        0x1F => jumpStageByNumber(eng, 2),
+        0x20 => jumpStageByNumber(eng, 3),
+        0x21 => jumpStageByNumber(eng, 4),
+        0x22 => jumpStageByNumber(eng, 5),
+        0x23 => jumpStageByNumber(eng, 6),
+        0x24 => jumpStageByNumber(eng, 7),
+        0x25 => jumpStageByNumber(eng, 8),
+        0x26 => jumpStageByNumber(eng, 9),
+        0x27 => jumpStageByNumber(eng, 10),
+        // 'Q','W','E','R','T','Y','U','I' -> stages 11..18
+        0x14 => jumpStageByNumber(eng, 11),
+        0x1A => jumpStageByNumber(eng, 12),
+        0x08 => jumpStageByNumber(eng, 13),
+        0x15 => jumpStageByNumber(eng, 14),
+        0x17 => jumpStageByNumber(eng, 15),
+        0x1C => jumpStageByNumber(eng, 16),
+        0x18 => jumpStageByNumber(eng, 17),
+        0x0C => jumpStageByNumber(eng, 18),
+        else => {},
+    }
+}
+
 export fn kernelMain(r0: u32, r1: u32, r2: u32, boot_cpsr: u32) callconv(.c) noreturn {
     _ = r0;
     _ = r1;
@@ -226,7 +278,7 @@ export fn kernelMain(r0: u32, r1: u32, r2: u32, boot_cpsr: u32) callconv(.c) nor
     const mmu_rep = mmu.enable(fb.arm_addr, fb.size);
 
     var con = console_mod.Console.init(fb);
-    con.drawHeaderBar("REMO OS v0.3 - 16:9 + REMO-NET");
+    con.drawHeaderBar("REMO OS v0.4 - USB HID + REMO-NET");
 
     const board_name = mailbox.decodeBoardName(board.board_rev);
     const soc_name = mailbox.decodeSocName(board.board_rev);
@@ -272,8 +324,8 @@ export fn kernelMain(r0: u32, r1: u32, r2: u32, boot_cpsr: u32) callconv(.c) nor
         .{ @tagName(ad.status), ad.hsm_hz, ad.pixel_hz, ad.cts_reg, ad.mai_ctl_after & 0xFFFF },
     );
 
-    // 3. Bare-metal DWC2 USB 2.0 + LAN9514 Ethernet + DHCP init
-    con.printLine(0xFF40_C8FF, 1, "Net    : Probing DWC2 USB + LAN9514 Ethernet + DHCP...", .{});
+    // 3. Bare-metal DWC2 USB 2.0 + LAN9514 Ethernet + HID Keyboard/Mouse + DHCP
+    con.printLine(0xFF40_C8FF, 1, "USB    : Probing DWC2 + LAN9514 Eth + HID Kbd/Mouse + DHCP...", .{});
     _ = net_stack.init(3000);
     if (net_stack.isReady()) {
         con.printLine(
@@ -287,14 +339,15 @@ export fn kernelMain(r0: u32, r1: u32, r2: u32, boot_cpsr: u32) callconv(.c) nor
                 net_stack.eth.mac[4],       net_stack.eth.mac[5],
             },
         );
-        con.printLine(0xFFCC_DDFF, 1, "USB    : DWC2=0x{X:0>8} Hub={X:0>8} Eth={X:0>8} SMSC={X:0>8} UDP:7777", .{
+        con.printLine(0xFFCC_DDFF, 1, "USB    : DWC2={X:0>8} Hub={X:0>8} Eth={X:0>8} SMSC={X:0>8} BMSR={X:0>4}", .{
             net_stack.eth.dwc2_id,
             net_stack.eth.hub_vid_pid,
             net_stack.eth.eth_vid_pid,
             net_stack.eth.smsc_id_rev,
+            net_stack.eth.phy_bmsr,
         });
     } else {
-        con.printLine(0xFFFF_9060, 1, "Eth    : {s}  DWC2=0x{X:0>8} HPRT=0x{X:0>8} Hub={X:0>8} Eth={X:0>8}", .{
+        con.printLine(0xFFFF_9060, 1, "Eth    : {s} DWC2={X:0>8} HPRT={X:0>8} Hub={X:0>8} Eth={X:0>8}", .{
             @tagName(net_stack.eth.stage),
             net_stack.eth.dwc2_id,
             net_stack.eth.hprt0,
@@ -302,6 +355,25 @@ export fn kernelMain(r0: u32, r1: u32, r2: u32, boot_cpsr: u32) callconv(.c) nor
             net_stack.eth.eth_vid_pid,
         });
     }
+
+    // Print discovered USB HID Keyboard & Mouse
+    const kbd = &net_stack.eth.kbd;
+    const mse = &net_stack.eth.mouse;
+    con.printLine(
+        if (kbd.present or mse.present) 0xFF80_FF90 else 0xFFCC_DDFF,
+        1,
+        "HID    : Kbd={s} (P{d} {X:0>8} {s})  Mouse={s} (P{d} {X:0>8} {s})",
+        .{
+            if (kbd.present) "OK" else "no",
+            kbd.hub_port,
+            kbd.vid_pid,
+            @tagName(kbd.speed),
+            if (mse.present) "OK" else "no",
+            mse.hub_port,
+            mse.vid_pid,
+            @tagName(mse.speed),
+        },
+    );
 
     // 4. Initialize Nexus 7 engine & benchmark 480x360
     const t_init0 = hw.nowUs();
@@ -314,17 +386,23 @@ export fn kernelMain(r0: u32, r1: u32, r2: u32, boot_cpsr: u32) callconv(.c) nor
     const t_p1_us = hw.nowUs() -% t_p1_0;
     demo_engine.initInPlace();
 
-    con.printLine(0xFFFF_F080, 1, "Nexus7 : Init={d}ms  480x360={d}.{d}ms/frame  (16:9 ambient wings ON)", .{
+    con.printLine(0xFFFF_F080, 1, "Nexus7 : Init={d}ms  480x360={d}.{d}ms  [SPACE=Pause A=16:9 H=HUD 1-0/Q-I]", .{
         t_init_ms,
         t_p1_us / 1000,
         (t_p1_us % 1000) / 100,
     });
 
-    // Brief 4-second diagnostic hold (also responsive to REMO-NET hot-reload!)
-    const hold_us: u64 = 4_000_000;
-    const t_hold_start = hw.nowUs();
-    const footer_y: usize = @min(con.cursor_y + 12, fb.height - 26);
+    // 8-second diagnostic hold: press SPACE (or left-click) to pause boot indefinitely!
+    // Press SPACE again (or ENTER) to launch Nexus 7.
+    const hold_us: u64 = 8_000_000;
+    var elapsed_hold_us: u64 = 0;
+    var last_hold_us = hw.nowUs();
+    const footer_y: usize = @min(con.cursor_y + 10, fb.height - 34);
     var last_ui_us: u64 = 0;
+    var boot_paused = false;
+    var last_key_code: u8 = 0;
+    var mouse_x: i32 = 0;
+    var mouse_y: i32 = 0;
     var stats: net_mod.LiveStats = .{
         .arm_mhz = arm_mhz,
         .fps_x10 = 500,
@@ -336,10 +414,15 @@ export fn kernelMain(r0: u32, r1: u32, r2: u32, boot_cpsr: u32) callconv(.c) nor
     };
 
     while (true) {
-        const elapsed = hw.nowUs() -% t_hold_start;
-        if (elapsed >= hold_us and !net_stack.upload.active) break;
+        const now = hw.nowUs();
+        const dt = now -% last_hold_us;
+        last_hold_us = now;
+        if (!boot_paused and !net_stack.upload.active) {
+            elapsed_hold_us +%= dt;
+        }
+        if (elapsed_hold_us >= hold_us and !boot_paused and !net_stack.upload.active) break;
 
-        if (elapsed < 400_000 and !net_stack.upload.active) {
+        if (elapsed_hold_us < 400_000 and !boot_paused and !net_stack.upload.active) {
             audio_dev.pumpTestBeep();
         } else {
             audio_dev.pumpEngine(&demo_engine, struct {
@@ -349,6 +432,26 @@ export fn kernelMain(r0: u32, r1: u32, r2: u32, boot_cpsr: u32) callconv(.c) nor
             }.silence);
         }
 
+        // Poll USB Keyboard & Mouse during boot!
+        const hid = net_stack.eth.pollHid();
+        if (hid.key_pressed != 0) {
+            last_key_code = hid.key_pressed;
+            if (hid.key_pressed == 0x2C) {
+                // SPACE toggles boot pause; if already paused, pressing SPACE resumes & launches!
+                if (boot_paused) break;
+                boot_paused = true;
+            } else if (hid.key_pressed == 0x28) {
+                // ENTER launches immediately
+                break;
+            }
+        }
+        if (hid.mouse_click_left) {
+            if (boot_paused) break;
+            boot_paused = true;
+        }
+        mouse_x += hid.mouse_dx;
+        mouse_y += hid.mouse_dy;
+
         const act = net_stack.poll(&stats);
         if (act == .exec_hotload) {
             hw.delayMs(25);
@@ -357,24 +460,40 @@ export fn kernelMain(r0: u32, r1: u32, r2: u32, boot_cpsr: u32) callconv(.c) nor
             hotload.execStagedKernel(act.exec_hotload);
         }
 
-        if (elapsed -% last_ui_us >= 100_000) {
-            last_ui_us = elapsed;
+        if (now -% last_ui_us >= 100_000) {
+            last_ui_us = now;
             if (net_stack.upload.active) {
                 drawUploadOverlay(fb, 0, &net_stack.upload);
             } else {
-                const secs_left: u32 = @intCast((hold_us - @min(elapsed, hold_us) + 999_999) / 1_000_000);
-                const pct: u32 = @intCast((@min(elapsed, hold_us) * 100) / hold_us);
+                const secs_left: u32 = @intCast((hold_us - @min(elapsed_hold_us, hold_us) + 999_999) / 1_000_000);
+                const pct: u32 = @intCast((@min(elapsed_hold_us, hold_us) * 100) / hold_us);
                 var fbuf: [120]u8 = undefined;
-                const ftxt = std.fmt.bufPrint(&fbuf, "Launching Nexus 7 in {d}s...  IP={d}.{d}.{d}.{d}  RX={d} TX={d} CH={d}", .{
-                    secs_left,
-                    net_stack.ip[0],
-                    net_stack.ip[1],
-                    net_stack.ip[2],
-                    net_stack.ip[3],
-                    net_stack.eth.rx_packets,
-                    net_stack.eth.tx_packets,
-                    audio_dev.diag.chunks_filled,
-                }) catch fbuf[0..];
+                const ftxt = if (boot_paused)
+                    std.fmt.bufPrint(&fbuf, "PAUSED (SPACE=Go) IP={d}.{d}.{d}.{d} RX={d} TX={d} ERR={d} HC={X:0>4} K={X:0>2} M={d},{d}", .{
+                        net_stack.ip[0],
+                        net_stack.ip[1],
+                        net_stack.ip[2],
+                        net_stack.ip[3],
+                        net_stack.eth.rx_packets,
+                        net_stack.eth.tx_packets,
+                        net_stack.eth.rx_errors,
+                        net_stack.eth.last_hcint & 0xFFFF,
+                        last_key_code,
+                        mouse_x,
+                        mouse_y,
+                    }) catch fbuf[0..]
+                else
+                    std.fmt.bufPrint(&fbuf, "Launch in {d}s (SPACE=Pause) IP={d}.{d}.{d}.{d} RX={d} TX={d} ERR={d} HC={X:0>4}", .{
+                        secs_left,
+                        net_stack.ip[0],
+                        net_stack.ip[1],
+                        net_stack.ip[2],
+                        net_stack.ip[3],
+                        net_stack.eth.rx_packets,
+                        net_stack.eth.tx_packets,
+                        net_stack.eth.rx_errors,
+                        net_stack.eth.last_hcint & 0xFFFF,
+                    }) catch fbuf[0..];
                 con.drawStatusFooter(footer_y, ftxt, pct);
             }
         }
@@ -434,8 +553,12 @@ export fn kernelMain(r0: u32, r1: u32, r2: u32, boot_cpsr: u32) callconv(.c) nor
             audio_dev.pumpEngine(&demo_engine, mixEngineAudio);
         }
 
-        // Wait until at least 1 PAL VBL (20ms) has elapsed while polling network & audio
+        // Wait until at least 1 PAL VBL (20ms) has elapsed while polling network, HID & audio
         while (true) {
+            const hid = net_stack.eth.pollHid();
+            if (hid.key_pressed != 0 or hid.mouse_click_left or hid.mouse_click_right or hid.mouse_click_mid) {
+                handleHidInput(hid, &demo_engine, &stats);
+            }
             const act = net_stack.poll(&stats);
             switch (act) {
                 .none => {},
