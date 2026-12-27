@@ -1,6 +1,7 @@
 const std = @import("std");
 const hw = @import("hw.zig");
 const mailbox = @import("mailbox.zig");
+const log_mod = @import("log.zig");
 
 // Clean 8x8 monochrome bitmap font for printable ASCII 32..126 (95 glyphs)
 // Bit 7 is leftmost pixel, bit 0 is rightmost pixel.
@@ -225,6 +226,7 @@ pub const Console = struct {
         const text = std.fmt.bufPrint(&line_buf, fmt, args) catch line_buf[0..];
         hw.uartPuts(text);
         hw.uartPuts("\n");
+        log_mod.appendLine(text);
 
         if (self.fb.ok and self.cursor_y + 10 <= self.fb.height) {
             drawStringXY(

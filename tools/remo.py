@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""REMO-NET CLI — Discover, inspect, live-control, and hot-reload the bare-metal REMO OS over Ethernet."""
+"""REMO-NET Mars Rover CLI — Discover, inspect, screenshot, log, benchmark, calibrate, and hot-reload REMO OS."""
 
 import argparse
 import os
 import socket
 import struct
+import subprocess
 import sys
 import time
 import zlib
@@ -16,7 +17,6 @@ CHUNK_SIZE = 1360
 
 
 def discover(timeout: float = 4.0) -> tuple[str, str]:
-    """Listen for REMO UDP broadcast beacons or actively ping 10.0.0.255 / 255.255.255.255."""
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     try:
@@ -27,7 +27,6 @@ def discover(timeout: float = 4.0) -> tuple[str, str]:
     sock.bind(("", BEACON_PORT))
     sock.settimeout(0.5)
 
-    # Also fire broadcast PINGs to port 7777 for instant discovery
     ping_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     ping_sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
     ping_sock.settimeout(0.25)
@@ -41,22 +40,22 @@ def discover(timeout: float = 4.0) -> tuple[str, str]:
             except OSError:
                 pass
         try:
-            data, (ip, _) = ping_sock.recvfrom(1024)
+            data, (ip, _) = ping_sock.recvfrom(1400)
             if data.startswith(MAGIC) and len(data) >= 8 and data[4] == 0x81:
                 return ip, data[8:].decode("utf-8", errors="replace")
         except socket.timeout:
             pass
         try:
-            data, (ip, _) = sock.recvfrom(1024)
+            data, (ip, _) = sock.recvfrom(1400)
             if data.startswith(MAGIC) and len(data) >= 8 and data[4] == 0xB0:
                 return ip, data[8:].decode("utf-8", errors="replace")
         except socket.timeout:
             pass
 
-    raise RuntimeError("No REMO device found on local network (is Pi booted & Ethernet plugged in?)")
+    raise RuntimeError("No REMO device found on local network")
 
 
-def send_cmd(ip: str, cmd: int, payload: bytes = b"", seq: int = 1, retries: int = 5, timeout: float = 0.25) -> bytes:
+def send_cmd(ip: str, cmd: int, payload: bytes = b"", seq: int = 1, retries: int = 6, timeout: float = 0.25) -> bytes:
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     sock.settimeout(timeout)
     pkt = MAGIC + struct.pack("<BHB", cmd, seq & 0xFFFF, 0) + payload
@@ -74,6 +73,91 @@ def send_cmd(ip: str, cmd: int, payload: bytes = b"", seq: int = 1, retries: int
         sock.close()
 
 
+def fetch_log(ip: str) -> str:
+    out = bytearray()
+    off = 0
+    seq = 1
+    while True:
+        r = send_cmd(ip, 0x04, struct.pack("<I", off), seq=seq)
+        if r[4] != 0x84 or len(r) < 12:
+            break
+        total = struct.unpack_from("<I", r, 8)[0]
+        chunk = r[12:]
+        if not chunk:
+            break
+        out.extend(chunk)
+        off += len(chunk)
+        seq += 1
+        if off >= total:
+            break
+    return out.decode("utf-8", errors="replace")
+
+
+def grab_screen(ip: str, out_path: str, step: int = 1) -> None:
+    info = send_cmd(ip, 0x05, struct.pack("<HHHH", 0xFFFF, 0, 0, 1))
+    fb_w, fb_h = struct.unpack_from("<HH", info, 8)
+    if fb_w == 0 or fb_h == 0:
+        raise RuntimeError("Pi reported empty framebuffer")
+    if step == 0:
+        step = 2 if fb_w >= 1280 else 1
+
+    out_w = (fb_w + step - 1) // step
+    out_h = (fb_h + step - 1) // step
+    print(f"Capturing live framebuffer {fb_w}x{fb_h} -> {out_w}x{out_h} (step={step}) from {ip}...")
+
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.settimeout(0.25)
+    rgb = bytearray(out_w * out_h * 3)
+    t0 = time.time()
+    seq = 1
+    try:
+        for oy in range(out_h):
+            sy = oy * step
+            ox = 0
+            while ox < out_w:
+                cnt = min(440, out_w - ox)
+                sx = ox * step
+                pkt = MAGIC + struct.pack("<BHBHHHH", 0x05, seq & 0xFFFF, 0, sy, sx, cnt, step)
+                got = None
+                for _ in range(8):
+                    sock.sendto(pkt, (ip, REMO_PORT))
+                    try:
+                        r, _ = sock.recvfrom(1500)
+                        if r.startswith(MAGIC) and len(r) >= 12 and r[4] == 0x85:
+                            ry, rx = struct.unpack_from("<HH", r, 8)
+                            if ry == sy and rx == sx:
+                                got = r[12:]
+                                break
+                    except socket.timeout:
+                        continue
+                if got is None:
+                    raise TimeoutError(f"Row {sy} x={sx} timed out")
+                dst_off = (oy * out_w + ox) * 3
+                rgb[dst_off : dst_off + len(got)] = got
+                ox += cnt
+                seq += 1
+    finally:
+        sock.close()
+
+    ppm_path = out_path if out_path.endswith(".ppm") else out_path + ".ppm"
+    with open(ppm_path, "wb") as f:
+        f.write(f"P6\n{out_w} {out_h}\n255\n".encode("ascii"))
+        f.write(rgb)
+    if out_path.endswith(".png"):
+        subprocess.run(["sips", "-s", "format", "png", ppm_path, "--out", out_path], check=True, stdout=subprocess.DEVNULL)
+        os.remove(ppm_path)
+    print(f"Saved {out_path} in {time.time() - t0:.2f}s")
+
+
+def run_bench(ip: str) -> None:
+    print(f"Benchmarking all 18 Nexus 7 stages live on {ip}...")
+    for st in range(1, 19):
+        send_cmd(ip, 0x02, bytes([st]), seq=st)
+        time.sleep(1.3)
+        r = send_cmd(ip, 0x01, seq=100 + st)
+        print(f"  Stage {st:2d}: {r[8:].decode('utf-8', errors='replace')}")
+
+
 def push_kernel(ip: str, image_path: str) -> None:
     data = open(image_path, "rb").read()
     total = len(data)
@@ -81,12 +165,10 @@ def push_kernel(ip: str, image_path: str) -> None:
     print(f"Pushing {image_path} ({total / 1024:.1f} KB, CRC32=0x{crc:08X}) -> {ip}:{REMO_PORT}")
 
     t0 = time.time()
-    # 1. UPLOAD_BEGIN
     resp = send_cmd(ip, 0x10, struct.pack("<II", total, crc), seq=1, retries=8, timeout=0.4)
     if resp[4] != 0x90:
         raise RuntimeError(f"UPLOAD_BEGIN rejected (reply=0x{resp[4]:02X})")
 
-    # 2. Stream chunks with fast stop-and-wait ACK (zero packet loss)
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     sock.settimeout(0.25)
     seq = 2
@@ -122,22 +204,36 @@ def push_kernel(ip: str, image_path: str) -> None:
         sock.close()
 
     print()
-    # 3. UPLOAD_EXEC (CRC32 verify + chainload!)
     resp = send_cmd(ip, 0x12, b"", seq=seq, retries=5, timeout=1.0)
     if resp[4] != 0x92:
         actual = struct.unpack_from("<I", resp, 8)[0] if len(resp) >= 12 else 0
         raise RuntimeError(f"CRC32 mismatch on Pi! expected=0x{crc:08X} actual=0x{actual:08X}")
-    dt = time.time() - t0
-    print(f"Verified & chainloading new OS live in {dt:.2f}s! 🎉")
+    print(f"Verified & chainloading new OS live in {time.time() - t0:.2f}s (15s watchdog armed)! 🚀")
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description="REMO-NET bare-metal Raspberry Pi control & hot-reload tool")
+    ap = argparse.ArgumentParser(description="REMO-NET Mars Rover CLI")
     ap.add_argument("--ip", help="Target Pi IP (auto-discovers if omitted)")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     sub.add_parser("discover", help="Find REMO Pi on local Ethernet")
     sub.add_parser("status", help="Query live telemetry from running REMO OS")
+    sub.add_parser("log", help="Fetch circular boot/runtime log from Pi")
+    sub.add_parser("bench", help="Benchmark all 18 Nexus 7 stages live on hardware")
+    sub.add_parser("reboot", help="Hardware watchdog reboot back to golden SD ROM")
+
+    p_scr = sub.add_parser("screen", help="Capture live framebuffer screenshot to PNG/PPM")
+    p_scr.add_argument("out", nargs="?", default="remo_screen.png")
+    p_scr.add_argument("--step", type=int, default=0, help="Downsample stride (0=auto, 1=full)")
+
+    p_tc = sub.add_parser("testcard", help="Toggle 1920x1080 broadcast TV calibration test card")
+    p_tc.add_argument("state", choices=["on", "off"])
+
+    p_cal = sub.add_parser("cal", help="Set TV calibration margins live (left right top bottom)")
+    p_cal.add_argument("left", type=int)
+    p_cal.add_argument("right", type=int)
+    p_cal.add_argument("top", type=int)
+    p_cal.add_argument("bottom", type=int)
 
     p_stage = sub.add_parser("stage", help="Jump live to Nexus 7 stage 1..18")
     p_stage.add_argument("num", type=int, choices=range(1, 19))
@@ -151,8 +247,8 @@ def main() -> None:
     p_pause = sub.add_parser("pause", help="Pause or resume playback")
     p_pause.add_argument("state", choices=["on", "off"])
 
-    p_push = sub.add_parser("push", help="Hot-reload a new kernel.img live over Ethernet!")
-    p_push.add_argument("image", nargs="?", default="zig-out/bin/kernel.img")
+    p_push = sub.add_parser("push", help="Hot-reload a new kernel image live over Ethernet!")
+    p_push.add_argument("image", nargs="?", default="zig-out/bin/kernel7.img")
 
     args = ap.parse_args()
 
@@ -168,6 +264,22 @@ def main() -> None:
     if args.cmd == "status":
         r = send_cmd(ip, 0x01)
         print(f"[{ip}] {r[8:].decode('utf-8', errors='replace')}")
+    elif args.cmd == "log":
+        print(fetch_log(ip))
+    elif args.cmd == "screen":
+        grab_screen(ip, args.out, args.step)
+    elif args.cmd == "bench":
+        run_bench(ip)
+    elif args.cmd == "reboot":
+        send_cmd(ip, 0x0F)
+        print(f"[{ip}] Hardware watchdog reboot triggered!")
+    elif args.cmd == "testcard":
+        on = 1 if args.state == "on" else 0
+        send_cmd(ip, 0x06, bytes([on]))
+        print(f"[{ip}] TV Test Card -> {args.state}")
+    elif args.cmd == "cal":
+        send_cmd(ip, 0x07, struct.pack("<hhhh", args.left, args.right, args.top, args.bottom))
+        print(f"[{ip}] Calibration -> L={args.left} R={args.right} T={args.top} B={args.bottom}")
     elif args.cmd == "stage":
         send_cmd(ip, 0x02, bytes([args.num]))
         print(f"[{ip}] Jumped to stage {args.num}")

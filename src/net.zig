@@ -4,6 +4,7 @@ const std = @import("std");
 const hw = @import("hw.zig");
 const usb_eth = @import("usb_eth.zig");
 const hotload = @import("hotload.zig");
+const log_mod = @import("log.zig");
 
 pub const REMO_UDP_PORT: u16 = 7777;
 pub const REMO_BEACON_PORT: u16 = 7778;
@@ -17,6 +18,9 @@ pub const ControlAction = union(enum) {
     none,
     jump_stage: u8, // 1..18
     set_config: struct { hud: u8, wide: u8, paused: u8 }, // 0xFF = keep current
+    set_testcard: bool,
+    set_calib: struct { left: i16, right: i16, top: i16, bottom: i16 },
+    reboot,
     exec_hotload: usize, // verified image_size ready at 0x02000000
 };
 
@@ -32,6 +36,18 @@ pub const LiveStats = struct {
     hud_on: bool = true,
     wide_on: bool = true,
     paused: bool = false,
+    testcard_on: bool = false,
+    cal_left: i32 = 16,
+    cal_right: i32 = 16,
+    cal_top: i32 = 10,
+    cal_bottom: i32 = 10,
+    cal_vis_w: u32 = 1888,
+    cal_vis_h: u32 = 1060,
+    // Active framebuffer descriptor for remote screenshot capture
+    fb_arm_addr: usize = 0,
+    fb_width: u32 = 0,
+    fb_height: u32 = 0,
+    fb_pitch: u32 = 0,
     stage_label: []const u8 = "",
 };
 
@@ -301,14 +317,16 @@ pub const NetStack = struct {
     fn formatStatusPayload(self: *const NetStack, stats: *const LiveStats, buf: []u8) []const u8 {
         return std.fmt.bufPrint(
             buf,
-            "ip={d}.{d}.{d}.{d} mac={X:0>2}:{X:0>2}:{X:0>2}:{X:0>2}:{X:0>2}:{X:0>2} arm={d} fps={d}.{d} ren_us={d} blt_us={d} vbl={d} sync={X:0>4} hdmi={s} ch={d} wide={d} hud={d} pause={d} stage={s}",
+            "ip={d}.{d}.{d}.{d} mac={X:0>2}:{X:0>2}:{X:0>2}:{X:0>2}:{X:0>2}:{X:0>2} arm={d} fps={d}.{d} ren_us={d} blt_us={d} vbl={d} sync={X:0>4} hdmi={s} ch={d} wide={d} hud={d} pause={d} tc={d} cal={d},{d},{d},{d} vis={d}x{d} stage={s}",
             .{
-                self.ip[0],                self.ip[1],                self.ip[2],                self.ip[3],
-                self.eth.mac[0],           self.eth.mac[1],           self.eth.mac[2],           self.eth.mac[3],
-                self.eth.mac[4],           self.eth.mac[5],           stats.arm_mhz,             stats.fps_x10 / 10,
-                stats.fps_x10 % 10,        stats.ren_us,              stats.blt_us,              stats.vbl,
-                stats.sync_word,           stats.hdmi_status,         stats.hdmi_chunks,         @as(u8, @intFromBool(stats.wide_on)),
-                @as(u8, @intFromBool(stats.hud_on)), @as(u8, @intFromBool(stats.paused)), stats.stage_label,
+                self.ip[0],                           self.ip[1],                           self.ip[2],                           self.ip[3],
+                self.eth.mac[0],                      self.eth.mac[1],                      self.eth.mac[2],                      self.eth.mac[3],
+                self.eth.mac[4],                      self.eth.mac[5],                      stats.arm_mhz,                        stats.fps_x10 / 10,
+                stats.fps_x10 % 10,                   stats.ren_us,                         stats.blt_us,                         stats.vbl,
+                stats.sync_word,                      stats.hdmi_status,                    stats.hdmi_chunks,                    @as(u8, @intFromBool(stats.wide_on)),
+                @as(u8, @intFromBool(stats.hud_on)),  @as(u8, @intFromBool(stats.paused)),  @as(u8, @intFromBool(stats.testcard_on)),
+                stats.cal_left,                       stats.cal_right,                      stats.cal_top,                        stats.cal_bottom,
+                stats.cal_vis_w,                      stats.cal_vis_h,                      stats.stage_label,
             },
         ) catch buf[0..0];
     }
@@ -330,7 +348,7 @@ pub const NetStack = struct {
         const seq_hi = payload[6];
         const body = payload[8..];
 
-        var reply: [320]u8 = undefined;
+        var reply: [1420]u8 = undefined;
         @memcpy(reply[0..4], "REMO");
         reply[5] = seq_lo;
         reply[6] = seq_hi;
@@ -358,6 +376,76 @@ pub const NetStack = struct {
                 reply[4] = 0x83;
                 self.sendUdp(src_mac, self.ip, src_ip, REMO_UDP_PORT, src_port, reply[0..8]);
                 return .{ .set_config = .{ .hud = body[0], .wide = body[1], .paused = body[2] } };
+            },
+            0x04 => {
+                // GET_LOG <offset:u32> -> 0x84 <total:u32> <bytes...>
+                const off: usize = if (body.len >= 4) std.mem.readInt(u32, body[0..4], .little) else 0;
+                const res = log_mod.readChunk(off, reply[12..1212]);
+                reply[4] = 0x84;
+                std.mem.writeInt(u32, reply[8..12], @intCast(res.total), .little);
+                self.sendUdp(src_mac, self.ip, src_ip, REMO_UDP_PORT, src_port, reply[0 .. 12 + res.copied]);
+                return .none;
+            },
+            0x05 => {
+                // SCREEN_GRAB <y:u16> <x_start:u16> <count:u16> <step:u16>
+                // y == 0xFFFF returns FB info [w:u16, h:u16]
+                if (body.len < 8) return .none;
+                const req_y = std.mem.readInt(u16, body[0..2], .little);
+                const req_x = std.mem.readInt(u16, body[2..4], .little);
+                const req_cnt = std.mem.readInt(u16, body[4..6], .little);
+                const req_step = @max(@as(u16, 1), std.mem.readInt(u16, body[6..8], .little));
+                reply[4] = 0x85;
+                if (req_y == 0xFFFF or stats.fb_arm_addr == 0) {
+                    std.mem.writeInt(u16, reply[8..10], @truncate(stats.fb_width), .little);
+                    std.mem.writeInt(u16, reply[10..12], @truncate(stats.fb_height), .little);
+                    self.sendUdp(src_mac, self.ip, src_ip, REMO_UDP_PORT, src_port, reply[0..12]);
+                    return .none;
+                }
+                const max_px: usize = @min(@as(usize, req_cnt), 450); // 450 * 3 = 1350 bytes
+                std.mem.writeInt(u16, reply[8..10], req_y, .little);
+                std.mem.writeInt(u16, reply[10..12], req_x, .little);
+                var out_i: usize = 12;
+                if (req_y < stats.fb_height) {
+                    const row_ptr: [*]const u32 = @ptrFromInt(stats.fb_arm_addr + @as(usize, req_y) * @as(usize, stats.fb_pitch));
+                    var k: usize = 0;
+                    while (k < max_px) : (k += 1) {
+                        const sx = @as(usize, req_x) + k * @as(usize, req_step);
+                        if (sx >= stats.fb_width) break;
+                        const px = row_ptr[sx];
+                        reply[out_i] = @truncate((px >> 16) & 0xFF); // R
+                        reply[out_i + 1] = @truncate((px >> 8) & 0xFF); // G
+                        reply[out_i + 2] = @truncate(px & 0xFF); // B
+                        out_i += 3;
+                    }
+                }
+                self.sendUdp(src_mac, self.ip, src_ip, REMO_UDP_PORT, src_port, reply[0..out_i]);
+                return .none;
+            },
+            0x06 => {
+                // SET_TESTCARD <0|1>
+                if (body.len < 1) return .none;
+                reply[4] = 0x86;
+                reply[8] = body[0];
+                self.sendUdp(src_mac, self.ip, src_ip, REMO_UDP_PORT, src_port, reply[0..9]);
+                return .{ .set_testcard = (body[0] != 0) };
+            },
+            0x07 => {
+                // SET_CALIB <left:i16> <right:i16> <top:i16> <bottom:i16>
+                if (body.len < 8) return .none;
+                reply[4] = 0x87;
+                self.sendUdp(src_mac, self.ip, src_ip, REMO_UDP_PORT, src_port, reply[0..8]);
+                return .{ .set_calib = .{
+                    .left = std.mem.readInt(i16, body[0..2], .little),
+                    .right = std.mem.readInt(i16, body[2..4], .little),
+                    .top = std.mem.readInt(i16, body[4..6], .little),
+                    .bottom = std.mem.readInt(i16, body[6..8], .little),
+                } };
+            },
+            0x0F => {
+                // REBOOT via hardware watchdog back to golden SD ROM
+                reply[4] = 0x8F;
+                self.sendUdp(src_mac, self.ip, src_ip, REMO_UDP_PORT, src_port, reply[0..8]);
+                return .reboot;
             },
             0x10 => {
                 // UPLOAD_BEGIN <total_size:u32> <crc32:u32>

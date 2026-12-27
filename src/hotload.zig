@@ -1,10 +1,18 @@
-//! Live bare-metal OS hot-reload (chainloads a freshly uploaded kernel.img at 0x8000).
+//! Live bare-metal OS hot-reload (L1+L2 DCCMVAC coherent!) + BCM Hardware Watchdog auto-recovery.
 
 const hw = @import("hw.zig");
 
 pub const STAGE_ADDR: usize = 0x0200_0000; // 32 MB mark (safe above ~10 MB kernel)
 pub const MAX_IMAGE_SIZE: usize = 12 * 1024 * 1024;
-const TRAMPOLINE_ADDR: usize = 0x01F0_0000; // 31 MB mark (safe from 0x8000..0x00C08000 copy)
+const TRAMPOLINE_ADDR: usize = 0x01F0_0000; // 31 MB mark (untouched by 0x8000 copy)
+
+// BCM2835/2836/2837 Power Manager / Hardware Watchdog registers
+const PM_BASE: u32 = hw.PERIPH_BASE + 0x0010_0000;
+const PM_RSTC: u32 = PM_BASE + 0x1C;
+const PM_WDOG: u32 = PM_BASE + 0x24;
+const PM_PASSWORD: u32 = 0x5A00_0000;
+const PM_RSTC_WRCFG_FULL_RESET: u32 = 0x0000_0020;
+const PM_RSTC_WRCFG_CLR: u32 = 0xFFFF_FFCF;
 
 extern const hotload_trampoline_start: u8;
 extern const hotload_trampoline_end: u8;
@@ -30,56 +38,54 @@ pub fn crc32(data: []const u8) u32 {
     return ~crc;
 }
 
-fn cleanAndInvalidateCaches() void {
-    if (hw.IS_ARMV7) {
-        // Clean & invalidate L1 D-cache by set/way
-        asm volatile ("mcr p15, 2, %[v], c0, c0, 0"
-            :
-            : [v] "r" (@as(u32, 0)),
-        );
-        hw.isb();
-        const ccsidr = asm volatile ("mrc p15, 1, %[r], c0, c0, 0"
-            : [r] "=r" (-> u32),
-        );
-        const line_shift: u5 = @truncate((ccsidr & 0x7) + 4);
-        const max_way: u32 = (ccsidr >> 3) & 0x3FF;
-        const max_set: u32 = (ccsidr >> 13) & 0x7FFF;
-        const way_shift: u5 = @intCast(@clz(max_way));
+/// Arm BCM hardware watchdog timer (65536 ticks/sec, max ~15s).
+/// If not disarmed before expiry, the Pi performs a full hardware reboot back to golden SD ROM!
+pub fn armWatchdog(seconds: u32) void {
+    const secs: u32 = @min(@max(seconds, 1), 15);
+    const ticks: u32 = secs * 65536;
+    hw.write32(PM_WDOG, PM_PASSWORD | (ticks & 0x000F_FFFF));
+    const cur = hw.read32(PM_RSTC);
+    hw.write32(PM_RSTC, PM_PASSWORD | (cur & PM_RSTC_WRCFG_CLR) | PM_RSTC_WRCFG_FULL_RESET);
+    hw.dsb();
+}
 
-        var way: u32 = 0;
-        while (way <= max_way) : (way += 1) {
-            var set: u32 = 0;
-            while (set <= max_set) : (set += 1) {
-                const val: u32 = (way << way_shift) | (set << line_shift);
-                asm volatile ("mcr p15, 0, %[v], c7, c14, 2"
-                    :
-                    : [v] "r" (val),
-                    : .{ .memory = true }
-                );
-            }
-        }
-        asm volatile ("mcr p15, 0, %[z], c7, c5, 0"
+/// Disarm hardware watchdog once the new OS has booted cleanly.
+pub fn disarmWatchdog() void {
+    hw.write32(PM_RSTC, PM_PASSWORD | 0x0000_0102); // Reset/stop watchdog
+    hw.dsb();
+}
+
+/// Trigger an immediate clean hardware reboot (~15ms) back to the SD card golden ROM.
+pub fn hardReboot() noreturn {
+    hw.write32(PM_WDOG, PM_PASSWORD | 1024); // ~15 ms
+    const cur = hw.read32(PM_RSTC);
+    hw.write32(PM_RSTC, PM_PASSWORD | (cur & PM_RSTC_WRCFG_CLR) | PM_RSTC_WRCFG_FULL_RESET);
+    hw.dsb();
+    while (true) {}
+}
+
+/// Clean an address range from ALL cache levels (L1 + L2) to Point of Coherency (physical SDRAM)
+/// using DCCMVAC (mcr p15, 0, addr, c7, c10, 1). Works on both ARMv6 (Pi 1) and ARMv7 (Pi 2/3)!
+fn cleanRangeToPoC(start: usize, len: usize) void {
+    const line_size: usize = 32; // Safe for both 32B (ARM1176) and 64B (Cortex-A7) cache lines
+    var addr: usize = start & ~(line_size - 1);
+    const end: usize = start + len;
+    while (addr < end) : (addr += line_size) {
+        asm volatile ("mcr p15, 0, %[a], c7, c10, 1"
             :
-            : [z] "r" (@as(u32, 0)),
-            : .{ .memory = true }
-        );
-    } else {
-        // ARMv6 (ARM1176JZF-S): clean & invalidate entire D-cache + invalidate I-cache
-        asm volatile (
-            \\mcr p15, 0, %[z], c7, c14, 0
-            \\mcr p15, 0, %[z], c7, c5, 0
-            :
-            : [z] "r" (@as(u32, 0)),
+            : [a] "r" (@as(u32, @truncate(addr))),
             : .{ .memory = true }
         );
     }
     hw.dsb();
-    hw.isb();
 }
 
 /// Copies the staged kernel image from 0x02000000 to 0x00008000 via high-RAM trampoline
-/// and cold-boots it immediately. Never returns.
+/// and cold-boots it immediately with a 15-second hardware watchdog safety net! Never returns.
 pub fn execStagedKernel(image_size: usize) noreturn {
+    // 0. Arm Mars-Rover 15s hardware watchdog so any broken kernel auto-recovers to SD ROM!
+    armWatchdog(15);
+
     // 1. Copy position-independent trampoline to 0x01F00000
     const t_start = @intFromPtr(&hotload_trampoline_start);
     const t_end = @intFromPtr(&hotload_trampoline_end);
@@ -88,8 +94,18 @@ pub fn execStagedKernel(image_size: usize) noreturn {
     const dst_bytes: [*]u8 = @ptrFromInt(TRAMPOLINE_ADDR);
     @memcpy(dst_bytes[0..t_len], src_bytes[0..t_len]);
 
-    // 2. Flush staged kernel + trampoline out of D-cache into physical SDRAM
-    cleanAndInvalidateCaches();
+    // 2. Clean BOTH staged kernel and trampoline through L1 + L2 all the way to physical SDRAM!
+    cleanRangeToPoC(TRAMPOLINE_ADDR, t_len + 64);
+    cleanRangeToPoC(STAGE_ADDR, image_size + 64);
+
+    // Invalidate entire I-cache
+    asm volatile ("mcr p15, 0, %[z], c7, c5, 0"
+        :
+        : [z] "r" (@as(u32, 0)),
+        : .{ .memory = true }
+    );
+    hw.dsb();
+    hw.isb();
 
     // 3. Disable MMU, D-cache, I-cache, Branch prediction
     var sctlr = hw.readSctlr();

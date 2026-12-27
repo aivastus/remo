@@ -66,15 +66,15 @@ fn invalidateDcacheV7() void {
 }
 
 /// Enable 1:1 flat MMU + L1/L2 caches + branch prediction.
-/// Keeps `.dma_uncached` Non-Cacheable, framebuffer Non-Cacheable (fast coherent writes),
-/// and MMIO peripherals Device memory.
-pub fn enable(fb_arm_addr: usize, fb_size: usize) MmuReport {
+/// Keeps `.dma_uncached` and the entire VideoCore RAM aperture Non-Cacheable so runtime
+/// framebuffer resolution switching (640x360 <-> 1920x1080) is always coherent!
+pub fn enable(vc_mem_base: usize, vc_mem_size: usize) MmuReport {
     const sctlr_before = hw.readSctlr();
 
     const dma_mb_start: u32 = @truncate(@intFromPtr(&__dma_start) >> 20);
     const dma_mb_end: u32 = @truncate((@intFromPtr(&__dma_end) + 0xFFFFF) >> 20);
-    const fb_mb_start: u32 = @truncate(fb_arm_addr >> 20);
-    const fb_mb_end: u32 = if (fb_size > 0) @truncate((fb_arm_addr + fb_size + 0xFFFFF) >> 20) else fb_mb_start;
+    const fb_mb_start: u32 = @truncate(vc_mem_base >> 20);
+    const fb_mb_end: u32 = if (vc_mem_size > 0) @truncate((vc_mem_base + vc_mem_size + 0xFFFFF) >> 20) else fb_mb_start;
     const periph_mb: u32 = hw.PERIPH_BASE >> 20;
 
     const share_bit: u32 = if (hw.IS_ARMV7) DESC_S else 0;
@@ -90,8 +90,8 @@ pub fn enable(fb_arm_addr: usize, fb_size: usize) MmuReport {
         } else if (mb >= dma_mb_start and mb < dma_mb_end) {
             // Uncached DMA & Mailbox buffer region
             attrs = ATTR_NORMAL_NC | share_bit;
-        } else if (fb_size > 0 and mb >= fb_mb_start and mb < fb_mb_end) {
-            // Framebuffer: Non-cacheable Normal so VideoCore HVS sees every pixel immediately
+        } else if (vc_mem_size > 0 and mb >= fb_mb_start and mb < fb_mb_end) {
+            // Entire VideoCore RAM aperture: Non-cacheable Normal for dynamic FB switching
             attrs = ATTR_NORMAL_NC | share_bit;
         } else if (mb < periph_mb) {
             // Normal RAM: Write-Back Write-Allocate Cacheable!
