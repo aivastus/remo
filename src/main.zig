@@ -236,7 +236,7 @@ fn syncFbStats(stats: *net_mod.LiveStats, fb: mailbox.Framebuffer, page: u32) vo
 }
 
 /// Mode 1: Xerox-inspired REMO Desktop Windowing GUI (960x540, 2x2 integer scale -> 1080p)
-fn runDesktopLoop(
+noinline fn runDesktopLoop(
     cal: *testcard.CalibRect,
     stats: *net_mod.LiveStats,
     board_name: []const u8,
@@ -334,7 +334,7 @@ fn runDesktopLoop(
 }
 
 /// Mode 2: Interactive 1920x1080 Classic Broadcast TV Calibration Test Card
-fn runTestCardLoop(cal: *testcard.CalibRect, stats: *net_mod.LiveStats) OsMode {
+noinline fn runTestCardLoop(cal: *testcard.CalibRect, stats: *net_mod.LiveStats) OsMode {
     if (!tc_state.enter(cal.*)) return .desktop;
     stats.testcard_on = true;
     stats.stage_label = "TV Calibration Test Card (1920x1080)";
@@ -416,7 +416,7 @@ fn runTestCardLoop(cal: *testcard.CalibRect, stats: *net_mod.LiveStats) OsMode {
 
 /// Mode 3: Full-screen 50 Hz PAL Andromeda Nexus 7 Demo.
 /// Safe accidental-exit guard: hit ESC 5 times OR click both mouse buttons (L+R) 5 times to return to REMO Desktop!
-fn runNexus7Loop(cal: *testcard.CalibRect, stats: *net_mod.LiveStats) OsMode {
+noinline fn runNexus7Loop(cal: *testcard.CalibRect, stats: *net_mod.LiveStats) OsMode {
     const fb = mailbox.initFramebuffer(FB_W, FB_H, true);
     const pitch_u32: usize = @as(usize, fb.pitch) / 4;
     const double_buf = (fb.virt_height >= fb.height * 2);
@@ -628,8 +628,9 @@ export fn kernelMain(r0: u32, r1: u32, r2: u32, boot_cpsr: u32) callconv(.c) nor
     _ = r1;
     _ = r2;
     hw.uartInit();
-    log_mod.logFmt("=== REMO OS v0.8 - XEROX-INSPIRED DESKTOP + MARS ROVER ===", .{});
+    hw.uartPuts("\n=== REMO OS v0.8 ===\n");
 
+    // CRITICAL: Keep all pre-MMU code strictly 32-bit aligned (no std.fmt / memcpy before MMU is on!)
     mailbox.boostTurboClocks();
 
     const midr = hw.readMidr();
@@ -638,6 +639,9 @@ export fn kernelMain(r0: u32, r1: u32, r2: u32, boot_cpsr: u32) callconv(.c) nor
     const vc_base: usize = if (board.vc_mem_size > 0) board.vc_mem_base else boot_fb.arm_addr;
     const vc_size: usize = if (board.vc_mem_size > 0) board.vc_mem_size else boot_fb.size;
     _ = mmu.enable(vc_base, vc_size);
+
+    // MMU + L1/L2 caches are now active — full Normal memory semantics (unaligned/NEON safe!)
+    log_mod.logFmt("=== REMO OS v0.8 - XEROX-INSPIRED DESKTOP + MARS ROVER ===", .{});
 
     const board_name = mailbox.decodeBoardName(board.board_rev);
     const cpu_name = hw.decodeCpuPart(midr);

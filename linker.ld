@@ -43,10 +43,10 @@ SECTIONS
         __dma_end = .;
     }
 
-    /* 256KB kernel stack */
+    /* 512KB kernel stack */
     .stack (NOLOAD) : ALIGN(16) {
         __stack_bottom = .;
-        . += 0x00040000;
+        . += 0x00080000;
         __stack_top = .;
     }
 
