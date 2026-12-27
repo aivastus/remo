@@ -31,16 +31,6 @@ var audio_dev: hdmi_audio.HdmiAudio = .{};
 var net_stack: net_mod.NetStack = .{};
 var tc_state: testcard.TestCardState = .{};
 
-// Smooth vignette LUT (0..80 -> 64..248) for seamless 16:9 side-wing expansion
-const WING_VIGNETTE: [WING_W]u32 = blk: {
-    var lut: [WING_W]u32 = undefined;
-    for (0..WING_W) |i| {
-        const t: u32 = @intCast(i);
-        lut[i] = 64 + ((t * t * 184) / ((WING_W - 1) * (WING_W - 1)));
-    }
-    break :blk lut;
-};
-
 pub fn panic(msg: []const u8, _: ?*std.builtin.StackTrace, _: ?usize) noreturn {
     hw.uartPuts("\n!!! REMO KERNEL PANIC: ");
     hw.uartPuts(msg);
@@ -54,20 +44,14 @@ fn mixEngineAudio(eng: *engine.DemoEngine, out: []i16) void {
     eng.mixAudio(out);
 }
 
-inline fn scalePixelRgb(px: u32, factor_256: u32) u32 {
-    const rb = ((px & 0x00FF_00FF) * factor_256) >> 8;
-    const g = ((px & 0x0000_FF00) * factor_256) >> 8;
-    return 0xFF00_0000 | (rb & 0x00FF_00FF) | (g & 0x0000_FF00);
-}
-
-/// Fast blit of 480x360 core (+ optional 16:9 ambient wings) clipped cleanly inside
-/// the calibrated visible TV margins (converted from 1080p -> 360p by /3).
+/// Fast burst blit of exact 4:3 480x360 core centered inside 640x360 with pure OLED black pillars,
+/// clipped cleanly inside the calibrated visible TV margins (converted from 1080p -> 360p by /3).
 fn blitFrame(
     src: [*]const u32,
     dst_arm_addr: usize,
     pitch_u32: usize,
     hud_on: bool,
-    wide_wings: bool,
+    _: bool,
     cal: *const testcard.CalibRect,
 ) void {
     const dst: [*]u32 = @ptrFromInt(dst_arm_addr);
@@ -81,7 +65,6 @@ fn blitFrame(
     const y_end: usize = if (mb < FB_H) FB_H - mb else 0;
     const x_end: usize = if (mr < FB_W) FB_W - mr else 0;
 
-    // Clear top/bottom calibrated outer border to pure OLED black
     if (!hud_on and mt > 0) {
         var y: usize = 0;
         while (y < mt) : (y += 1) @memset(dst[y * pitch_u32 ..][0..FB_W], 0xFF00_0000);
@@ -94,31 +77,13 @@ fn blitFrame(
         const srow = src[y * RENDER_W ..][0..RENDER_W];
         const drow = dst[y * pitch_u32 ..][0..FB_W];
 
-        // 1. Copy 480px 4:3 core directly via burst @memcpy
+        // Pure OLED black pillars + crisp centered 480x360 4:3 core
+        @memset(drow[0..WING_W], 0xFF00_0000);
         @memcpy(drow[WING_W .. WING_W + RENDER_W], srow);
+        @memset(drow[WING_W + RENDER_W .. FB_W], 0xFF00_0000);
 
-        // 2. Side wings (80px left, 80px right)
-        if (wide_wings) {
-            var i: usize = 0;
-            while (i < WING_W) : (i += 2) {
-                const dist = (WING_W - 1 - i) >> 1;
-                const lp = scalePixelRgb(srow[dist], WING_VIGNETTE[i]);
-                drow[i] = lp;
-                drow[i + 1] = lp;
-
-                const r_dist = i >> 1;
-                const rp = scalePixelRgb(srow[RENDER_W - 1 - r_dist], WING_VIGNETTE[WING_W - 1 - i]);
-                drow[WING_W + RENDER_W + i] = rp;
-                drow[WING_W + RENDER_W + i + 1] = rp;
-            }
-        } else {
-            @memset(drow[0..WING_W], 0xFF00_0000);
-            @memset(drow[WING_W + RENDER_W .. FB_W], 0xFF00_0000);
-        }
-
-        // Mask calibrated left/right overscan margins cleanly to pure OLED black
-        if (ml > 0) @memset(drow[0..@min(ml, FB_W)], 0xFF00_0000);
-        if (x_end < FB_W) @memset(drow[x_end..FB_W], 0xFF00_0000);
+        if (ml > WING_W) @memset(drow[0..@min(ml, FB_W)], 0xFF00_0000);
+        if (x_end < WING_W + RENDER_W) @memset(drow[x_end..FB_W], 0xFF00_0000);
     }
 }
 
@@ -521,7 +486,7 @@ export fn kernelMain(r0: u32, r1: u32, r2: u32, boot_cpsr: u32) callconv(.c) nor
         .ren_us = @intCast(t_p1_us),
         .hdmi_status = @tagName(ad.status),
         .hud_on = true,
-        .wide_on = true,
+        .wide_on = false,
         .stage_label = "Boot Diag",
     };
     syncCalStats(&stats, &cal);
