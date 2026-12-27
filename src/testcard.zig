@@ -1,11 +1,16 @@
 //! Classic Broadcast TV Calibration Test Card (Philips PM5544 / SMPTE tribute)
-//! Runs at native 1920x1080 (double-buffered) with 1px GREEN inner border & FULL RED outer fill.
-//! Controls:
-//!   - Arrows          : Move the whole picture (1px; hold for smooth repeat; Ctrl = 10px)
-//!   - Shift + Arrows  : Resize the picture (Right/Left = Wider/Narrower, Down/Up = Taller/Shorter)
-//!   - Mouse Left-Drag : Drag inside to Move 1:1; drag near any edge/corner to Resize 1:1
-//!   - R / [0px FULL]  : Reset to full 1920x1080 (0,0,0,0)
-//!   - SPACE/ENTER/ESC : Save & return to REMO Desktop
+//! Native 1920x1080 double-buffered with 1px GREEN inner border & FULL RED outer fill.
+//! Direct-manipulation HCI design (Xerox PARC / Fitts's Law):
+//!   - Generous 110px edge & corner hit zones with instant YELLOW hover glow
+//!   - Bold 2x cursor that morphs into <->, ^v, diagonal corner arrows, or 4-way Move
+//!   - 4 Corner Brackets (TL/TR/BL/BR) + 4 Edge Grab Pills (never clipped by bezel)
+//!   - Keyboard:
+//!       TAB           : Cycle focus (ALL -> TOP -> RIGHT -> BOTTOM -> LEFT)
+//!       ARROWS        : Move picture (or move highlighted edge when single-edge focused)
+//!       SHIFT+ARROWS  : Resize width/height (Right/Left = W, Down/Up = H)
+//!       + / -         : Grow / Shrink all 4 edges equally
+//!       CTRL          : 10px fast step
+//!       R / SPACE/ESC : Reset 0px Full / Save & Exit
 
 const std = @import("std");
 const hw = @import("hw.zig");
@@ -16,16 +21,16 @@ const usb_eth = @import("usb_eth.zig");
 pub const CalibRect = struct {
     fb_w: u32 = 1920,
     fb_h: u32 = 1080,
-    left: i32 = 16,
-    right: i32 = 16,
-    top: i32 = 10,
-    bottom: i32 = 10,
+    left: i32 = 24,
+    right: i32 = 24,
+    top: i32 = 24,
+    bottom: i32 = 24,
 
     pub fn clamp(self: *CalibRect) void {
         const w: i32 = @intCast(self.fb_w);
         const h: i32 = @intCast(self.fb_h);
-        const min_w: i32 = 240;
-        const min_h: i32 = 160;
+        const min_w: i32 = 320;
+        const min_h: i32 = 200;
         self.left = std.math.clamp(self.left, 0, w - min_w);
         self.right = std.math.clamp(self.right, 0, w - min_w - self.left);
         self.top = std.math.clamp(self.top, 0, h - min_h);
@@ -43,13 +48,50 @@ pub const CalibRect = struct {
     }
 };
 
-pub const DragMode = enum { none, move_picture, left_edge, right_edge, top_edge, bottom_edge };
+pub const HitZone = enum {
+    none,
+    move_picture,
+    left_edge,
+    right_edge,
+    top_edge,
+    bottom_edge,
+    corner_tl,
+    corner_tr,
+    corner_bl,
+    corner_br,
+    btn_reset,
+    btn_save,
+};
+
+pub const KeyFocus = enum(u8) {
+    all = 0,
+    top = 1,
+    right = 2,
+    bottom = 3,
+    left = 4,
+
+    pub fn next(self: KeyFocus) KeyFocus {
+        return @enumFromInt((@intFromEnum(self) + 1) % 5);
+    }
+
+    pub fn label(self: KeyFocus) []const u8 {
+        return switch (self) {
+            .all => "ALL (Arrows=Move, Shift=Size)",
+            .top => "TOP EDGE (Up/Down Arrows)    ",
+            .right => "RIGHT EDGE (Left/Right)      ",
+            .bottom => "BOTTOM EDGE (Up/Down Arrows) ",
+            .left => "LEFT EDGE (Left/Right)       ",
+        };
+    }
+};
 
 const BtnRect = struct { x: i32 = 0, y: i32 = 0, w: i32 = 0, h: i32 = 0 };
 
 fn ptInBtn(px: i32, py: i32, r: BtnRect) bool {
     return px >= r.x and px < r.x + r.w and py >= r.y and py < r.y + r.h;
 }
+
+const CUR_SIZE: usize = 32;
 
 pub const TestCardState = struct {
     fb: mailbox.Framebuffer = undefined,
@@ -58,22 +100,20 @@ pub const TestCardState = struct {
     cal: CalibRect = .{},
     cursor_x: i32 = 960,
     cursor_y: i32 = 540,
-    drag: DragMode = .none,
+    hover: HitZone = .none,
+    drag: HitZone = .none,
+    key_focus: KeyFocus = .all,
     dirty: bool = true,
     cursor_drawn: bool = false,
     drawn_cx: i32 = 960,
     drawn_cy: i32 = 540,
-    saved_under_h: [33]u32 = undefined,
-    saved_under_v: [33]u32 = undefined,
+    saved_under: [CUR_SIZE * CUR_SIZE]u32 = undefined,
     btn_reset: BtnRect = .{},
     btn_save: BtnRect = .{},
 
     pub fn enter(self: *TestCardState, initial_cal: CalibRect) bool {
-        // Double-buffered 1920x1080 (16.6 MB inside 64 MB VC RAM) for zero-flicker moves/resizes
         self.fb = mailbox.initFramebuffer(1920, 1080, true);
-        if (!self.fb.ok) {
-            self.fb = mailbox.initFramebuffer(1920, 1080, false);
-        }
+        if (!self.fb.ok) self.fb = mailbox.initFramebuffer(1920, 1080, false);
         if (!self.fb.ok) {
             self.fb = mailbox.initFramebuffer(640, 360, false);
             if (!self.fb.ok) return false;
@@ -86,7 +126,9 @@ pub const TestCardState = struct {
         self.cal.clamp();
         self.cursor_x = @intCast(self.fb.width / 2);
         self.cursor_y = @intCast(self.fb.height / 2);
+        self.hover = .none;
         self.drag = .none;
+        self.key_focus = .all;
         self.dirty = true;
         self.cursor_drawn = false;
         return true;
@@ -108,9 +150,7 @@ pub const TestCardState = struct {
         if (a > b) return;
         const row = buf[@as(usize, @intCast(y)) * pitch_u32 ..];
         var x = a;
-        while (x <= b) : (x += 1) {
-            row[@intCast(x)] = col;
-        }
+        while (x <= b) : (x += 1) row[@intCast(x)] = col;
     }
 
     fn drawVLine(buf: [*]u32, pitch_u32: usize, w: i32, h: i32, x: i32, y0: i32, y1: i32, col: u32) void {
@@ -119,9 +159,7 @@ pub const TestCardState = struct {
         const b = @min(y1, h - 1);
         if (a > b) return;
         var y = a;
-        while (y <= b) : (y += 1) {
-            buf[@as(usize, @intCast(y)) * pitch_u32 + @as(usize, @intCast(x))] = col;
-        }
+        while (y <= b) : (y += 1) buf[@as(usize, @intCast(y)) * pitch_u32 + @as(usize, @intCast(x))] = col;
     }
 
     fn fillBox(buf: [*]u32, pitch_u32: usize, w: i32, h: i32, x0: i32, y0: i32, bw: i32, bh: i32, col: u32) void {
@@ -133,10 +171,62 @@ pub const TestCardState = struct {
         while (y < by) : (y += 1) {
             const row = buf[@as(usize, @intCast(y)) * pitch_u32 ..];
             var x = ax;
-            while (x < bx) : (x += 1) {
-                row[@intCast(x)] = col;
-            }
+            while (x < bx) : (x += 1) row[@intCast(x)] = col;
         }
+    }
+
+    fn drawOutlineBox(buf: [*]u32, pitch_u32: usize, w: i32, h: i32, x0: i32, y0: i32, bw: i32, bh: i32, col: u32) void {
+        drawHLine(buf, pitch_u32, w, h, x0, x0 + bw - 1, y0, col);
+        drawHLine(buf, pitch_u32, w, h, x0, x0 + bw - 1, y0 + bh - 1, col);
+        drawVLine(buf, pitch_u32, w, h, x0, y0, y0 + bh - 1, col);
+        drawVLine(buf, pitch_u32, w, h, x0 + bw - 1, y0, y0 + bh - 1, col);
+    }
+
+    /// Determine which handle/edge/corner/button is under (px, py) with generous 110px Fitts's Law hit zones!
+    fn hitTest(self: *const TestCardState, px: i32, py: i32) HitZone {
+        if (ptInBtn(px, py, self.btn_reset)) return .btn_reset;
+        if (ptInBtn(px, py, self.btn_save)) return .btn_save;
+
+        const w: i32 = @intCast(self.fb.width);
+        const h: i32 = @intCast(self.fb.height);
+        const x0 = self.cal.left;
+        const x1 = w - 1 - self.cal.right;
+        const y0 = self.cal.top;
+        const y1 = h - 1 - self.cal.bottom;
+
+        // Generous hit margin (110px inside OR anywhere outside in the red overscan area!)
+        const near_l = (px <= x0 + 110);
+        const near_r = (px >= x1 - 110);
+        const near_t = (py <= y0 + 110);
+        const near_b = (py >= y1 - 110);
+
+        // Corners take priority (adjust 2 borders in one drag!)
+        if (near_l and near_t) return .corner_tl;
+        if (near_r and near_t) return .corner_tr;
+        if (near_l and near_b) return .corner_bl;
+        if (near_r and near_b) return .corner_br;
+
+        // Single edges
+        if (near_l) return .left_edge;
+        if (near_r) return .right_edge;
+        if (near_t) return .top_edge;
+        if (near_b) return .bottom_edge;
+
+        return .move_picture;
+    }
+
+    fn activeZone(self: *const TestCardState) HitZone {
+        return if (self.drag != .none) self.drag else self.hover;
+    }
+
+    fn edgeHighlighted(self: *const TestCardState, edge: enum { l, r, t, b }) bool {
+        const z = self.activeZone();
+        return switch (edge) {
+            .l => z == .left_edge or z == .corner_tl or z == .corner_bl or self.key_focus == .left,
+            .r => z == .right_edge or z == .corner_tr or z == .corner_br or self.key_focus == .right,
+            .t => z == .top_edge or z == .corner_tl or z == .corner_tr or self.key_focus == .top,
+            .b => z == .bottom_edge or z == .corner_bl or z == .corner_br or self.key_focus == .bottom,
+        };
     }
 
     fn eraseCursor(self: *TestCardState) void {
@@ -145,15 +235,19 @@ pub const TestCardState = struct {
         const pitch_u32: usize = @as(usize, self.fb.pitch) / 4;
         const w: i32 = @intCast(self.fb.width);
         const h: i32 = @intCast(self.fb.height);
-        var i: i32 = -16;
-        while (i <= 16) : (i += 1) {
-            const idx: usize = @intCast(i + 16);
-            putPx(buf, pitch_u32, w, h, self.drawn_cx + i, self.drawn_cy, self.saved_under_h[idx]);
-            putPx(buf, pitch_u32, w, h, self.drawn_cx, self.drawn_cy + i, self.saved_under_v[idx]);
+        const ox = self.drawn_cx - 16;
+        const oy = self.drawn_cy - 16;
+        var dy: usize = 0;
+        while (dy < CUR_SIZE) : (dy += 1) {
+            var dx: usize = 0;
+            while (dx < CUR_SIZE) : (dx += 1) {
+                putPx(buf, pitch_u32, w, h, ox + @as(i32, @intCast(dx)), oy + @as(i32, @intCast(dy)), self.saved_under[dy * CUR_SIZE + dx]);
+            }
         }
         self.cursor_drawn = false;
     }
 
+    /// Draw a bold 2x context-sensitive cursor (arrow, <->, ^v, diagonal corner, or 4-way move)!
     fn drawCursorOn(self: *TestCardState, pg: u32) void {
         if (!self.fb.ok) return;
         const buf = self.pageBuf(pg);
@@ -161,32 +255,164 @@ pub const TestCardState = struct {
         const w: i32 = @intCast(self.fb.width);
         const h: i32 = @intCast(self.fb.height);
 
-        var i: i32 = -16;
-        while (i <= 16) : (i += 1) {
-            const idx: usize = @intCast(i + 16);
-            const hx = self.cursor_x + i;
-            const hy = self.cursor_y;
-            self.saved_under_h[idx] = if (hx >= 0 and hx < w and hy >= 0 and hy < h)
-                buf[@as(usize, @intCast(hy)) * pitch_u32 + @as(usize, @intCast(hx))]
-            else
-                0xFF00_0000;
+        const ox = self.cursor_x - 16;
+        const oy = self.cursor_y - 16;
 
-            const vx = self.cursor_x;
-            const vy = self.cursor_y + i;
-            self.saved_under_v[idx] = if (vx >= 0 and vx < w and vy >= 0 and vy < h)
-                buf[@as(usize, @intCast(vy)) * pitch_u32 + @as(usize, @intCast(vx))]
-            else
-                0xFF00_0000;
+        // 1. Save 32x32 pixels underneath
+        var dy: usize = 0;
+        while (dy < CUR_SIZE) : (dy += 1) {
+            const sy = oy + @as(i32, @intCast(dy));
+            var dx: usize = 0;
+            while (dx < CUR_SIZE) : (dx += 1) {
+                const sx = ox + @as(i32, @intCast(dx));
+                self.saved_under[dy * CUR_SIZE + dx] = if (sx >= 0 and sx < w and sy >= 0 and sy < h)
+                    buf[@as(usize, @intCast(sy)) * pitch_u32 + @as(usize, @intCast(sx))]
+                else
+                    0xFF00_0000;
+            }
         }
 
-        const col: u32 = if (self.drag != .none) 0xFFFF_40FF else 0xFFFF_FF00;
-        i = -16;
-        while (i <= 16) : (i += 1) {
-            if (i >= -2 and i <= 2) continue;
-            putPx(buf, pitch_u32, w, h, self.cursor_x + i, self.cursor_y, col);
-            putPx(buf, pitch_u32, w, h, self.cursor_x, self.cursor_y + i, col);
+        // 2. Choose 16x16 bitmap (rendered 2x -> 32x32 bold, unmistakable on 65" 1080p!)
+        const z = self.activeZone();
+        const bmp_arrow = [16][]const u8{
+            "1...............",
+            "11..............",
+            "121.............",
+            "1221............",
+            "12221...........",
+            "122221..........",
+            "1222221.........",
+            "12222221........",
+            "122222221.......",
+            "1222211111......",
+            "121221..........",
+            "11.1221.........",
+            "....1221........",
+            ".....1221.......",
+            "......11........",
+            "................",
+        };
+        const bmp_horiz = [16][]const u8{
+            "................",
+            "................",
+            "................",
+            "....1......1....",
+            "...11......11...",
+            "..121......121..",
+            ".12211111111221.",
+            "1222222222222221",
+            "1222222222222221",
+            ".12211111111221.",
+            "..121......121..",
+            "...11......11...",
+            "....1......1....",
+            "................",
+            "................",
+            "................",
+        };
+        const bmp_vert = [16][]const u8{
+            ".......11.......",
+            "......1221......",
+            ".....122221.....",
+            "....12222221....",
+            "...1111221111...",
+            "......1221......",
+            "......1221......",
+            "......1221......",
+            "......1221......",
+            "......1221......",
+            "......1221......",
+            "...1111221111...",
+            "....12222221....",
+            ".....122221.....",
+            "......1221......",
+            ".......11.......",
+        };
+        const bmp_diag1 = [16][]const u8{
+            "1111111.........",
+            "1222221.........",
+            "122221..........",
+            "12221...........",
+            "122221..........",
+            "1211221.........",
+            "11..1221........",
+            ".....1221.......",
+            "......1221......",
+            ".......1221..11.",
+            "........1221121.",
+            ".........122221.",
+            "..........12221.",
+            ".........122221.",
+            "........1222221.",
+            "........1111111.",
+        };
+        const bmp_diag2 = [16][]const u8{
+            ".........1111111",
+            ".........1222221",
+            "..........122221",
+            "...........12221",
+            "..........122221",
+            ".........1221121",
+            "........1221..11",
+            ".......1221.....",
+            "......1221......",
+            ".11..1221.......",
+            ".1211221........",
+            ".122221.........",
+            ".12221..........",
+            ".122221.........",
+            ".1222221........",
+            ".1111111........",
+        };
+        const bmp_move = [16][]const u8{
+            ".......11.......",
+            "......1221......",
+            ".....122221.....",
+            "....11122111....",
+            "...1..1221..1...",
+            "..121.1221.121..",
+            ".12211122111221.",
+            "1222222222222221",
+            "1222222222222221",
+            ".12211122111221.",
+            "..121.1221.121..",
+            "...1..1221..1...",
+            "....11122111....",
+            ".....122221.....",
+            "......1221......",
+            ".......11.......",
+        };
+
+        const bmp: *const [16][]const u8 = switch (z) {
+            .left_edge, .right_edge => &bmp_horiz,
+            .top_edge, .bottom_edge => &bmp_vert,
+            .corner_tl, .corner_br => &bmp_diag1,
+            .corner_tr, .corner_bl => &bmp_diag2,
+            .move_picture => &bmp_move,
+            else => &bmp_arrow,
+        };
+
+        // Bright yellow fill when hovering/dragging a resize handle, crisp white otherwise
+        const fill_col: u32 = if (self.drag != .none)
+            0xFFFF_40FF
+        else if (z != .none and z != .move_picture)
+            0xFFFF_F020
+        else
+            0xFFFF_FFFF;
+
+        for (0..16) |ry| {
+            for (0..16) |rx| {
+                const ch = bmp[ry][rx];
+                if (ch == '.') continue;
+                const col: u32 = if (ch == '1') 0xFF00_0000 else fill_col;
+                const px0 = ox + @as(i32, @intCast(rx * 2));
+                const py0 = oy + @as(i32, @intCast(ry * 2));
+                putPx(buf, pitch_u32, w, h, px0, py0, col);
+                putPx(buf, pitch_u32, w, h, px0 + 1, py0, col);
+                putPx(buf, pitch_u32, w, h, px0, py0 + 1, col);
+                putPx(buf, pitch_u32, w, h, px0 + 1, py0 + 1, col);
+            }
         }
-        putPx(buf, pitch_u32, w, h, self.cursor_x, self.cursor_y, 0xFFFF_FFFF);
 
         self.drawn_cx = self.cursor_x;
         self.drawn_cy = self.cursor_y;
@@ -215,58 +441,48 @@ pub const TestCardState = struct {
 
         const RED: u32 = 0xFFFF_0000;
         const GREEN: u32 = 0xFF00_FF00;
+        const YELLOW: u32 = 0xFFFF_F000;
 
-        // 1. Fill ONLY the out-of-picture outer margins with FULL BRIGHT RED (0xFFFF0000)
-        //    (avoids writing inside pixels twice -> much faster & smoother!)
+        // 1. Out-of-picture top/bottom FULL BRIGHT RED fill
         var y: i32 = 0;
-        while (y < y0) : (y += 1) {
-            @memset(buf[@as(usize, @intCast(y)) * pitch_u32 ..][0..@intCast(w)], RED);
-        }
+        while (y < y0) : (y += 1) @memset(buf[@as(usize, @intCast(y)) * pitch_u32 ..][0..@intCast(w)], RED);
         y = y1 + 1;
-        while (y < h) : (y += 1) {
-            @memset(buf[@as(usize, @intCast(y)) * pitch_u32 ..][0..@intCast(w)], RED);
-        }
+        while (y < h) : (y += 1) @memset(buf[@as(usize, @intCast(y)) * pitch_u32 ..][0..@intCast(w)], RED);
 
-        // 2. Active broadcast geometry grid inside the picture + left/right red strips
+        // 2. Left/right FULL RED fill + broadcast geometry grid inside picture
         const grid_step: i32 = @max(@divTrunc(ah, 18), 24);
         y = y0;
         while (y <= y1) : (y += 1) {
             const row = buf[@as(usize, @intCast(y)) * pitch_u32 ..];
             if (x0 > 0) @memset(row[0..@intCast(x0)], RED);
             if (x1 + 1 < w) @memset(row[@intCast(x1 + 1)..@intCast(w)], RED);
-
             if (y > y0 and y < y1) {
                 const dy_c = @abs(y - cy);
                 const is_grid_y = (@rem(dy_c, @as(u32, @intCast(grid_step))) == 0);
                 if (is_grid_y) {
                     var x = x0 + 1;
-                    while (x < x1) : (x += 1) row[@intCast(x)] = 0xFF90_9090;
+                    while (x < x1) : (x += 1) row[@intCast(x)] = 0xFF68_7080;
                 } else {
                     var x = x0 + 1;
                     while (x < x1) : (x += 1) {
                         const dx_c = @abs(x - cx);
-                        row[@intCast(x)] = if (@rem(dx_c, @as(u32, @intCast(grid_step))) == 0) 0xFF90_9090 else 0xFF28_2C34;
+                        row[@intCast(x)] = if (@rem(dx_c, @as(u32, @intCast(grid_step))) == 0) 0xFF68_7080 else 0xFF20_242C;
                     }
                 }
             }
         }
 
-        // 3. Central Philips PM5544 Circular Test Card (1:1 aspect ratio circle)
-        const radius: i32 = @min(@divTrunc(ah * 42, 100), @divTrunc(aw * 42, 100));
+        // 3. Central Philips PM5544 Circular Test Card (1:1 aspect ratio)
+        const radius: i32 = @min(@divTrunc(ah * 40, 100), @divTrunc(aw * 40, 100));
         const r2: i64 = @as(i64, radius) * radius;
         const r_inner2: i64 = @as(i64, @max(radius - 3, 1)) * @max(radius - 3, 1);
 
         const color_bars = [_]u32{
-            0xFFC0_C0C0, // White
-            0xFFC0_C000, // Yellow
-            0xFF00_C0C0, // Cyan
-            0xFF00_C000, // Green
-            0xFFC0_00C0, // Magenta
-            0xFFC0_0000, // Red
-            0xFF00_00C0, // Blue
+            0xFFC0_C0C0, 0xFFC0_C000, 0xFF00_C0C0, 0xFF00_C000,
+            0xFFC0_00C0, 0xFFC0_0000, 0xFF00_00C0,
         };
-        const bar_top = cy - @divTrunc(radius * 55, 100);
-        const bar_bot = cy - @divTrunc(radius * 8, 100);
+        const bar_top = cy - @divTrunc(radius * 56, 100);
+        const bar_bot = cy - @divTrunc(radius * 18, 100);
         const info_top = bar_bot;
         const info_bot = cy + @divTrunc(radius * 46, 100);
         const gray_bot = cy + @divTrunc(radius * 72, 100);
@@ -307,81 +523,141 @@ pub const TestCardState = struct {
             }
         }
 
-        // 4. Center reticle lines
-        drawHLine(buf, pitch_u32, w, h, x0 + 1, x1 - 1, cy, 0xFF40_4858);
-        drawVLine(buf, pitch_u32, w, h, cx, y0 + 1, bar_top, 0xFFFF_FFFF);
-
-        // 5. EXACT 1-PIXEL GREEN BORDER (with bright outer RED fill right outside it!)
-        drawHLine(buf, pitch_u32, w, h, x0, x1, y0, GREEN);
-        drawHLine(buf, pitch_u32, w, h, x0, x1, y1, GREEN);
-        drawVLine(buf, pitch_u32, w, h, x0, y0, y1, GREEN);
-        drawVLine(buf, pitch_u32, w, h, x1, y0, y1, GREEN);
-
-        // Subtle inside edge grab indicators (2px inset so the 1px green outer edge stays pure!)
-        const h_col_l: u32 = if (self.drag == .left_edge) 0xFFFF_FF00 else 0xFF00_A040;
-        const h_col_r: u32 = if (self.drag == .right_edge) 0xFFFF_FF00 else 0xFF00_A040;
-        const h_col_t: u32 = if (self.drag == .top_edge) 0xFFFF_FF00 else 0xFF00_A040;
-        const h_col_b: u32 = if (self.drag == .bottom_edge) 0xFFFF_FF00 else 0xFF00_A040;
-        fillBox(buf, pitch_u32, w, h, x0 + 2, cy - 32, 4, 64, h_col_l);
-        fillBox(buf, pitch_u32, w, h, x1 - 5, cy - 32, 4, 64, h_col_r);
-        fillBox(buf, pitch_u32, w, h, cx - 32, y0 + 2, 64, 4, h_col_t);
-        fillBox(buf, pitch_u32, w, h, cx - 32, y1 - 5, 64, 4, h_col_b);
-
-        // 6. Telemetry, Controls & Clickable Buttons inside center card
-        const scale: usize = if (w >= 1280) 2 else 1;
+        // 4. Center telemetry card (framed cleanly so text NEVER overflows!)
+        const scale: usize = if (w >= 1280 and aw >= 900) 2 else 1;
         const line_h: usize = 8 * scale + 5;
-        const tx: usize = @intCast(@max(cx - @divTrunc(radius * 72, 100), x0 + 20));
-        var ty: usize = @intCast(@max(info_top + 10, y0 + 20));
+        const max_card_w: i32 = if (scale == 2) 780 else 420;
+        const card_w: i32 = @min(aw - 180, max_card_w);
+        const card_h: i32 = @intCast(line_h * 6 + 38);
+        const card_x: i32 = cx - @divTrunc(card_w, 2);
+        const card_y: i32 = @max(info_top + 4, cy - @divTrunc(card_h, 2) + 20);
 
+        fillBox(buf, pitch_u32, w, h, card_x, card_y, card_w, card_h, 0xFF0A_1428);
+        drawOutlineBox(buf, pitch_u32, w, h, card_x, card_y, card_w, card_h, 0xFF40_70A0);
+
+        const tx: usize = @intCast(@max(card_x + 16, x0 + 20));
+        var ty: usize = @intCast(@max(card_y + 10, y0 + 20));
         var b: [128]u8 = undefined;
-        const t0 = std.fmt.bufPrint(&b, "REMO TV CALIB  ({d}MHz  IP:{d}.{d}.{d}.{d})", .{
-            arm_mhz, ip[0], ip[1], ip[2], ip[3],
+
+        const t0 = std.fmt.bufPrint(&b, "REMO TV CALIB  {d}x{d}  (IP {d}.{d}.{d}.{d} {d}MHz)", .{
+            aw, ah, ip[0], ip[1], ip[2], ip[3], arm_mhz,
         }) catch b[0..];
         console_mod.drawStringXY(buf_vol, pitch_u32, @intCast(w), @intCast(h), tx, ty, t0, 0xFFFF_F080, 0xFF0A_1428, scale, scale);
         ty += line_h + 2;
 
-        const ar_x1000: u32 = @intCast((@as(u64, @intCast(aw)) * 1000) / @as(u64, @intCast(@max(ah, 1))));
-        const t1 = std.fmt.bufPrint(&b, "SIZE: {d}x{d} (AR {d}.{d:0>3})  L={d} R={d} T={d} B={d}", .{
-            aw, ah, ar_x1000 / 1000, ar_x1000 % 1000,
+        const t1 = std.fmt.bufPrint(&b, "MARGINS: L={d}  R={d}  T={d}  B={d}  (1px GREEN / RED out)", .{
             self.cal.left, self.cal.right, self.cal.top, self.cal.bottom,
         }) catch b[0..];
         console_mod.drawStringXY(buf_vol, pitch_u32, @intCast(w), @intCast(h), tx, ty, t1, 0xFF80_FF90, 0xFF0A_1428, scale, scale);
         ty += line_h;
 
-        const t2 = "ARROWS = Move Picture  |  SHIFT+ARROWS = Resize";
-        console_mod.drawStringXY(buf_vol, pitch_u32, @intCast(w), @intCast(h), tx, ty, t2, 0xFF70_F0FF, 0xFF0A_1428, scale, scale);
+        const t2 = std.fmt.bufPrint(&b, "KEY [TAB]: {s}", .{self.key_focus.label()}) catch b[0..];
+        console_mod.drawStringXY(buf_vol, pitch_u32, @intCast(w), @intCast(h), tx, ty, t2, YELLOW, 0xFF0A_1428, scale, scale);
         ty += line_h;
 
-        const t3 = "CTRL = 10px Fast Step  |  MOUSE = Drag Body/Edge";
-        console_mod.drawStringXY(buf_vol, pitch_u32, @intCast(w), @intCast(h), tx, ty, t3, 0xFFCC_DDFF, 0xFF0A_1428, scale, scale);
+        const t3 = "MOUSE: Drag any glowing YELLOW Corner/Edge (or Center)";
+        console_mod.drawStringXY(buf_vol, pitch_u32, @intCast(w), @intCast(h), tx, ty, t3, 0xFF70_F0FF, 0xFF0A_1428, scale, scale);
+        ty += line_h;
+
+        const t4 = "KEYS : Arrows/Shift+Arrows | +/- Zoom | Ctrl=10px";
+        console_mod.drawStringXY(buf_vol, pitch_u32, @intCast(w), @intCast(h), tx, ty, t4, 0xFFCC_DDFF, 0xFF0A_1428, scale, scale);
         ty += line_h + 6;
 
         // Clickable [ 0px FULL (R) ] and [ SAVE & EXIT (ESC) ] buttons
-        const btn_h: i32 = @intCast(line_h + 8);
+        const btn_h: i32 = @intCast(line_h + 10);
         const btn_w1: i32 = if (scale == 2) 236 else 124;
-        const btn_w2: i32 = if (scale == 2) 276 else 144;
+        const btn_w2: i32 = if (scale == 2) 292 else 154;
         self.btn_reset = .{ .x = @intCast(tx), .y = @intCast(ty), .w = btn_w1, .h = btn_h };
-        self.btn_save = .{ .x = @as(i32, @intCast(tx)) + btn_w1 + 16, .y = @intCast(ty), .w = btn_w2, .h = btn_h };
+        self.btn_save = .{ .x = @as(i32, @intCast(tx)) + btn_w1 + 18, .y = @intCast(ty), .w = btn_w2, .h = btn_h };
 
-        fillBox(buf, pitch_u32, w, h, self.btn_reset.x, self.btn_reset.y, self.btn_reset.w, self.btn_reset.h, 0xFF20_3858);
-        drawHLine(buf, pitch_u32, w, h, self.btn_reset.x, self.btn_reset.x + self.btn_reset.w - 1, self.btn_reset.y, 0xFF60_C0FF);
-        drawHLine(buf, pitch_u32, w, h, self.btn_reset.x, self.btn_reset.x + self.btn_reset.w - 1, self.btn_reset.y + self.btn_reset.h - 1, 0xFF60_C0FF);
-        console_mod.drawStringXY(buf_vol, pitch_u32, @intCast(w), @intCast(h), @intCast(self.btn_reset.x + 12), @intCast(self.btn_reset.y + 6), "0px FULL (R)", 0xFFFF_FFFF, 0xFF20_3858, scale, scale);
+        const r_bg: u32 = if (self.hover == .btn_reset) 0xFF34_5C90 else 0xFF20_3858;
+        const s_bg: u32 = if (self.hover == .btn_save) 0xFF28_7840 else 0xFF18_4828;
+        fillBox(buf, pitch_u32, w, h, self.btn_reset.x, self.btn_reset.y, self.btn_reset.w, self.btn_reset.h, r_bg);
+        drawOutlineBox(buf, pitch_u32, w, h, self.btn_reset.x, self.btn_reset.y, self.btn_reset.w, self.btn_reset.h, 0xFF70_D0FF);
+        console_mod.drawStringXY(buf_vol, pitch_u32, @intCast(w), @intCast(h), @intCast(self.btn_reset.x + 14), @intCast(self.btn_reset.y + 7), "0px FULL (R)", 0xFFFF_FFFF, r_bg, scale, scale);
 
-        fillBox(buf, pitch_u32, w, h, self.btn_save.x, self.btn_save.y, self.btn_save.w, self.btn_save.h, 0xFF18_4828);
-        drawHLine(buf, pitch_u32, w, h, self.btn_save.x, self.btn_save.x + self.btn_save.w - 1, self.btn_save.y, GREEN);
-        drawHLine(buf, pitch_u32, w, h, self.btn_save.x, self.btn_save.x + self.btn_save.w - 1, self.btn_save.y + self.btn_save.h - 1, GREEN);
-        console_mod.drawStringXY(buf_vol, pitch_u32, @intCast(w), @intCast(h), @intCast(self.btn_save.x + 12), @intCast(self.btn_save.y + 6), "SAVE & EXIT (ESC)", 0xFF90_FF90, 0xFF18_4828, scale, scale);
+        fillBox(buf, pitch_u32, w, h, self.btn_save.x, self.btn_save.y, self.btn_save.w, self.btn_save.h, s_bg);
+        drawOutlineBox(buf, pitch_u32, w, h, self.btn_save.x, self.btn_save.y, self.btn_save.w, self.btn_save.h, GREEN);
+        console_mod.drawStringXY(buf_vol, pitch_u32, @intCast(w), @intCast(h), @intCast(self.btn_save.x + 14), @intCast(self.btn_save.y + 7), "SAVE & EXIT (ESC)", 0xFF90_FF90, s_bg, scale, scale);
 
-        // Edge labels right inside each green border
-        const lbl_l = std.fmt.bufPrint(&b, "L={d}", .{self.cal.left}) catch b[0..];
-        console_mod.drawStringXY(buf_vol, pitch_u32, @intCast(w), @intCast(h), @intCast(x0 + 10), @intCast(cy - 8), lbl_l, GREEN, 0xFF00_0000, scale, scale);
-        const lbl_r = std.fmt.bufPrint(&b, "R={d}", .{self.cal.right}) catch b[0..];
-        console_mod.drawStringXY(buf_vol, pitch_u32, @intCast(w), @intCast(h), @intCast(@max(x1 - 80, x0 + 16)), @intCast(cy - 8), lbl_r, GREEN, 0xFF00_0000, scale, scale);
-        const lbl_t = std.fmt.bufPrint(&b, "T={d}", .{self.cal.top}) catch b[0..];
-        console_mod.drawStringXY(buf_vol, pitch_u32, @intCast(w), @intCast(h), @intCast(cx - 28), @intCast(y0 + 10), lbl_t, GREEN, 0xFF00_0000, scale, scale);
-        const lbl_b = std.fmt.bufPrint(&b, "B={d}", .{self.cal.bottom}) catch b[0..];
-        console_mod.drawStringXY(buf_vol, pitch_u32, @intCast(w), @intCast(h), @intCast(cx - 28), @intCast(@max(y1 - 28, y0 + 16)), lbl_b, GREEN, 0xFF00_0000, scale, scale);
+        // 5. LIVE YELLOW HOVER/FOCUS GLOW BANDS (inset 2px inside the 1px GREEN border so GREEN stays 100% pure!)
+        const hi_l = self.edgeHighlighted(.l);
+        const hi_r = self.edgeHighlighted(.r);
+        const hi_t = self.edgeHighlighted(.t);
+        const hi_b = self.edgeHighlighted(.b);
+
+        if (hi_l) fillBox(buf, pitch_u32, w, h, x0 + 2, y0 + 2, 5, ah - 4, YELLOW);
+        if (hi_r) fillBox(buf, pitch_u32, w, h, x1 - 6, y0 + 2, 5, ah - 4, YELLOW);
+        if (hi_t) fillBox(buf, pitch_u32, w, h, x0 + 2, y0 + 2, aw - 4, 5, YELLOW);
+        if (hi_b) fillBox(buf, pitch_u32, w, h, x0 + 2, y1 - 6, aw - 4, 5, YELLOW);
+
+        // 6. BIG UNMISTAKABLE CORNER L-BRACKETS (52px arms, 6px thick, inset 2px from green!)
+        const z = self.activeZone();
+        const clen: i32 = 54;
+        const cthk: i32 = 6;
+        const col_tl: u32 = if (z == .corner_tl) YELLOW else 0xFFC0_FFE0;
+        const col_tr: u32 = if (z == .corner_tr) YELLOW else 0xFFC0_FFE0;
+        const col_bl: u32 = if (z == .corner_bl) YELLOW else 0xFFC0_FFE0;
+        const col_br: u32 = if (z == .corner_br) YELLOW else 0xFFC0_FFE0;
+
+        // Top-Left bracket
+        fillBox(buf, pitch_u32, w, h, x0 + 2, y0 + 2, clen, cthk, col_tl);
+        fillBox(buf, pitch_u32, w, h, x0 + 2, y0 + 2, cthk, clen, col_tl);
+        // Top-Right bracket
+        fillBox(buf, pitch_u32, w, h, x1 - 1 - clen, y0 + 2, clen, cthk, col_tr);
+        fillBox(buf, pitch_u32, w, h, x1 - 1 - cthk, y0 + 2, cthk, clen, col_tr);
+        // Bottom-Left bracket
+        fillBox(buf, pitch_u32, w, h, x0 + 2, y1 - 1 - cthk, clen, cthk, col_bl);
+        fillBox(buf, pitch_u32, w, h, x0 + 2, y1 - 1 - clen, cthk, clen, col_bl);
+        // Bottom-Right bracket
+        fillBox(buf, pitch_u32, w, h, x1 - 1 - clen, y1 - 1 - cthk, clen, cthk, col_br);
+        fillBox(buf, pitch_u32, w, h, x1 - 1 - cthk, y1 - 1 - clen, cthk, clen, col_br);
+
+        // 7. BIG CLEAR EDGE GRAB PILLS (inset 20px so they're NEVER clipped by the bezel!)
+        const pill_w: i32 = 132;
+        const pill_h: i32 = 30;
+        const drawPill = struct {
+            fn f(
+                bf: [*]u32,
+                bfv: [*]volatile u32,
+                p32: usize,
+                fw: i32,
+                fh: i32,
+                px: i32,
+                py: i32,
+                pw: i32,
+                ph: i32,
+                hi: bool,
+                txt: []const u8,
+            ) void {
+                const bg: u32 = if (hi) 0xFF44_3800 else 0xFF10_2018;
+                const bd: u32 = if (hi) 0xFFFF_F000 else 0xFF00_D060;
+                const fg: u32 = if (hi) 0xFFFF_F000 else 0xFF80_FF90;
+                fillBox(bf, p32, fw, fh, px, py, pw, ph, bg);
+                drawOutlineBox(bf, p32, fw, fh, px, py, pw, ph, bd);
+                const tx_i: usize = @intCast(@max(px + 10, 0));
+                const ty_i: usize = @intCast(@max(py + 7, 0));
+                console_mod.drawStringXY(bfv, p32, @intCast(fw), @intCast(fh), tx_i, ty_i, txt, fg, bg, 2, 2);
+            }
+        }.f;
+
+        const lbl_l = std.fmt.bufPrint(&b, "< L={d} >", .{self.cal.left}) catch b[0..];
+        drawPill(buf, buf_vol, pitch_u32, w, h, x0 + 18, cy - 15, pill_w, pill_h, hi_l, lbl_l);
+
+        const lbl_r = std.fmt.bufPrint(&b, "< R={d} >", .{self.cal.right}) catch b[0..];
+        drawPill(buf, buf_vol, pitch_u32, w, h, x1 - 18 - pill_w, cy - 15, pill_w, pill_h, hi_r, lbl_r);
+
+        const lbl_t = std.fmt.bufPrint(&b, "^ T={d} v", .{self.cal.top}) catch b[0..];
+        drawPill(buf, buf_vol, pitch_u32, w, h, cx - @divTrunc(pill_w, 2), y0 + 18, pill_w, pill_h, hi_t, lbl_t);
+
+        const lbl_b = std.fmt.bufPrint(&b, "^ B={d} v", .{self.cal.bottom}) catch b[0..];
+        drawPill(buf, buf_vol, pitch_u32, w, h, cx - @divTrunc(pill_w, 2), y1 - 18 - pill_h, pill_w, pill_h, hi_b, lbl_b);
+
+        // 8. EXACT 1-PIXEL GREEN OUTERMOST BORDER (drawn LAST so nothing ever paints over it!)
+        drawHLine(buf, pitch_u32, w, h, x0, x1, y0, GREEN);
+        drawHLine(buf, pitch_u32, w, h, x0, x1, y1, GREEN);
+        drawVLine(buf, pitch_u32, w, h, x0, y0, y1, GREEN);
+        drawVLine(buf, pitch_u32, w, h, x1, y0, y1, GREEN);
 
         self.drawCursorOn(target_page);
         if (self.double_buf) {
@@ -413,7 +689,6 @@ pub const TestCardState = struct {
     }
 
     fn resizePicture(self: *TestCardState, dw: i32, dh: i32) void {
-        // Wider (+dw): expand right first, then left if right is already at 0
         if (dw > 0) {
             const dr = @min(dw, self.cal.right);
             self.cal.right -= dr;
@@ -422,7 +697,6 @@ pub const TestCardState = struct {
         } else if (dw < 0) {
             self.cal.right += -dw;
         }
-        // Taller (+dh): expand bottom first, then top if bottom is already at 0
         if (dh > 0) {
             const db = @min(dh, self.cal.bottom);
             self.cal.bottom -= db;
@@ -433,6 +707,14 @@ pub const TestCardState = struct {
         }
     }
 
+    fn zoomUniform(self: *TestCardState, delta: i32) void {
+        // delta > 0 grows picture outward (smaller margins); delta < 0 shrinks inward
+        self.cal.left -= delta;
+        self.cal.right -= delta;
+        self.cal.top -= delta;
+        self.cal.bottom -= delta;
+    }
+
     /// Process USB Keyboard & Mouse input in Test Card mode.
     /// Returns true if user requested exit (SPACE / ENTER / ESC / Save button).
     pub fn handleHid(self: *TestCardState, ev: usb_eth.HidEvent) bool {
@@ -440,32 +722,58 @@ pub const TestCardState = struct {
         const h: i32 = @intCast(self.fb.height);
         const old_cal = self.cal;
         const old_drag = self.drag;
+        const old_hover = self.hover;
+        const old_focus = self.key_focus;
         var moved = false;
 
-        const shift = (ev.modifiers & 0x22) != 0; // Left or Right Shift
-        const ctrl = (ev.modifiers & 0x11) != 0; // Left or Right Ctrl
+        const shift = (ev.modifiers & 0x22) != 0;
+        const ctrl = (ev.modifiers & 0x11) != 0;
         const step: i32 = if (ctrl) 10 else 1;
 
-        // Keyboard: Arrows = Move Picture, Shift+Arrows = Resize Picture!
         switch (ev.key_pressed) {
             0 => {},
-            0x2C, 0x28, 0x29, 0x06, 0x2B, 0x3A => {
-                if (!ev.key_repeat) return true; // SPACE, ENTER, ESC, C, TAB, F1 -> save & exit!
+            0x2C, 0x28, 0x29, 0x06, 0x3A => {
+                if (!ev.key_repeat) return true; // SPACE, ENTER, ESC, C, F1 -> save & exit!
             },
-            0x15 => { // 'R' -> full 1920x1080 (0,0,0,0)
+            0x2B => { // TAB -> cycle active edge highlight (ALL -> TOP -> RIGHT -> BOTTOM -> LEFT)
+                if (!ev.key_repeat) self.key_focus = self.key_focus.next();
+            },
+            0x15 => { // 'R' -> reset to 0,0,0,0 (full 1920x1080)
                 self.cal.left = 0;
                 self.cal.right = 0;
                 self.cal.top = 0;
                 self.cal.bottom = 0;
             },
-            0x50 => if (shift) self.resizePicture(-step, 0) else self.movePicture(-step, 0), // Left
-            0x4F => if (shift) self.resizePicture(step, 0) else self.movePicture(step, 0), // Right
-            0x52 => if (shift) self.resizePicture(0, -step) else self.movePicture(0, -step), // Up
-            0x51 => if (shift) self.resizePicture(0, step) else self.movePicture(0, step), // Down
+            0x2E, 0x57 => self.zoomUniform(step), // '=' / '+' / Numpad '+' -> grow all 4 sides
+            0x2D, 0x56 => self.zoomUniform(-step), // '-' / Numpad '-' -> shrink all 4 sides
+            0x50 => switch (self.key_focus) { // Left Arrow
+                .all => if (shift) self.resizePicture(-step, 0) else self.movePicture(-step, 0),
+                .left => self.cal.left -= step,
+                .right => self.cal.right += step,
+                else => {},
+            },
+            0x4F => switch (self.key_focus) { // Right Arrow
+                .all => if (shift) self.resizePicture(step, 0) else self.movePicture(step, 0),
+                .left => self.cal.left += step,
+                .right => self.cal.right -= step,
+                else => {},
+            },
+            0x52 => switch (self.key_focus) { // Up Arrow
+                .all => if (shift) self.resizePicture(0, -step) else self.movePicture(0, -step),
+                .top => self.cal.top -= step,
+                .bottom => self.cal.bottom += step,
+                else => {},
+            },
+            0x51 => switch (self.key_focus) { // Down Arrow
+                .all => if (shift) self.resizePicture(0, step) else self.movePicture(0, step),
+                .top => self.cal.top += step,
+                .bottom => self.cal.bottom -= step,
+                else => {},
+            },
             else => {},
         }
 
-        // Mouse movement (1:1 pixel ratio while dragging so borders stay glued to cursor!)
+        // Mouse movement (2x speed when cruising across 65" TV, exact 1:1 while dragging!)
         const mdx: i32 = @as(i32, ev.mouse_dx);
         const mdy: i32 = @as(i32, ev.mouse_dy);
         if (mdx != 0 or mdy != 0) {
@@ -476,63 +784,61 @@ pub const TestCardState = struct {
             moved = true;
         }
 
+        self.hover = self.hitTest(self.cursor_x, self.cursor_y);
+
         const l_down = (ev.mouse_buttons & 1) != 0;
+        const r_down = (ev.mouse_buttons & 2) != 0;
 
         if (ev.mouse_click_left) {
-            // 1. Check clickable center buttons first
-            if (ptInBtn(self.cursor_x, self.cursor_y, self.btn_reset)) {
+            if (self.hover == .btn_reset) {
                 self.cal.left = 0;
                 self.cal.right = 0;
                 self.cal.top = 0;
                 self.cal.bottom = 0;
                 self.drag = .none;
-            } else if (ptInBtn(self.cursor_x, self.cursor_y, self.btn_save)) {
+            } else if (self.hover == .btn_save) {
                 return true;
             } else {
-                // 2. Near any border (within 48px) -> resize that exact edge 1:1!
-                //    Otherwise inside the picture -> drag/move the whole picture 1:1!
-                const x0 = self.cal.left;
-                const x1 = w - 1 - self.cal.right;
-                const y0 = self.cal.top;
-                const y1 = h - 1 - self.cal.bottom;
-                const d_l: i32 = @intCast(@abs(self.cursor_x - x0));
-                const d_r: i32 = @intCast(@abs(self.cursor_x - x1));
-                const d_t: i32 = @intCast(@abs(self.cursor_y - y0));
-                const d_b: i32 = @intCast(@abs(self.cursor_y - y1));
-                const min_d = @min(@min(d_l, d_r), @min(d_t, d_b));
-                if (min_d <= 48) {
-                    if (min_d == d_l) {
-                        self.drag = .left_edge;
-                    } else if (min_d == d_r) {
-                        self.drag = .right_edge;
-                    } else if (min_d == d_t) {
-                        self.drag = .top_edge;
-                    } else {
-                        self.drag = .bottom_edge;
-                    }
-                } else {
-                    self.drag = .move_picture;
-                }
+                self.drag = self.hover;
             }
         } else if (!l_down) {
             self.drag = .none;
         }
 
-        if (self.drag != .none and (mdx != 0 or mdy != 0)) {
+        // Right-button drag anywhere = intuitive uniform zoom (up/right = bigger, down/left = smaller)
+        if (r_down and (mdx != 0 or mdy != 0)) {
+            self.zoomUniform(mdx - mdy);
+        } else if (self.drag != .none and (mdx != 0 or mdy != 0)) {
             switch (self.drag) {
                 .move_picture => self.movePicture(mdx, mdy),
                 .left_edge => self.cal.left += mdx,
                 .right_edge => self.cal.right -= mdx,
                 .top_edge => self.cal.top += mdy,
                 .bottom_edge => self.cal.bottom -= mdy,
-                .none => {},
+                .corner_tl => {
+                    self.cal.left += mdx;
+                    self.cal.top += mdy;
+                },
+                .corner_tr => {
+                    self.cal.right -= mdx;
+                    self.cal.top += mdy;
+                },
+                .corner_bl => {
+                    self.cal.left += mdx;
+                    self.cal.bottom -= mdy;
+                },
+                .corner_br => {
+                    self.cal.right -= mdx;
+                    self.cal.bottom -= mdy;
+                },
+                else => {},
             }
         }
 
         self.cal.clamp();
         if (self.cal.left != old_cal.left or self.cal.right != old_cal.right or
             self.cal.top != old_cal.top or self.cal.bottom != old_cal.bottom or
-            self.drag != old_drag)
+            self.drag != old_drag or self.hover != old_hover or self.key_focus != old_focus)
         {
             self.dirty = true;
         } else if (moved) {
