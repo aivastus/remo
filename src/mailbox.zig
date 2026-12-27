@@ -19,18 +19,23 @@ pub fn callProp(word_count: usize) bool {
     const bus_addr = hw.toBusUncached(@intFromPtr(&mbox_buf));
     const msg = (bus_addr & ~@as(u32, 0xF)) | CH_PROP;
 
-    // Wait until mailbox is not full
-    var timeout: u32 = 1_000_000;
-    while ((hw.read32(MBOX_STATUS) & MBOX_FULL) != 0 and timeout > 0) : (timeout -= 1) {}
-    if (timeout == 0) return false;
+    // Drain any stale unread messages from the RX FIFO
+    while ((hw.read32(MBOX_STATUS) & MBOX_EMPTY) == 0) {
+        _ = hw.read32(MBOX_READ);
+    }
+
+    // Wait up to 500ms until mailbox TX is not full (real System Timer!)
+    const tx_start = hw.nowUs();
+    while ((hw.read32(MBOX_STATUS) & MBOX_FULL) != 0) {
+        if (hw.nowUs() -% tx_start > 500_000) return false;
+    }
 
     hw.write32(MBOX_WRITE, msg);
 
-    // Wait for matching channel response
-    timeout = 2_000_000;
-    while (timeout > 0) : (timeout -= 1) {
-        while ((hw.read32(MBOX_STATUS) & MBOX_EMPTY) != 0 and timeout > 0) : (timeout -= 1) {}
-        if (timeout == 0) return false;
+    // Wait up to 2.0 real seconds for VideoCore response (USB power-on can take ~200ms!)
+    const rx_start = hw.nowUs();
+    while (hw.nowUs() -% rx_start < 2_000_000) {
+        if ((hw.read32(MBOX_STATUS) & MBOX_EMPTY) != 0) continue;
         const resp = hw.read32(MBOX_READ);
         if (resp == msg) {
             hw.dsb();
@@ -124,7 +129,7 @@ pub fn boostTurboClocks() void {
 pub fn setPowerState(device_id: u32, state: u32) bool {
     mbox_buf[2] = 0x0002_8001;
     mbox_buf[3] = 8;
-    mbox_buf[4] = 8;
+    mbox_buf[4] = 0; // Request code = 0 per RPi Mailbox Property spec
     mbox_buf[5] = device_id;
     mbox_buf[6] = state;
     mbox_buf[7] = 0;

@@ -906,11 +906,13 @@ pub const UsbEth = struct {
 
     pub fn init(self: *UsbEth) bool {
         self.* = .{};
-        if (!mailbox.setPowerState(3, 3)) {
+        const pwr_ok = mailbox.setPowerState(3, 3);
+        hw.delayMs(50);
+        self.dwc2_id = hw.read32(GSNPSID);
+        if (!pwr_ok and (self.dwc2_id & 0xFFFF_0000) != 0x4F54_0000) {
             self.stage = .power_fail;
             return false;
         }
-        hw.delayMs(50);
         if (!self.initDwc2Host()) return false;
         return self.enumerateAndInitSmsc();
     }
