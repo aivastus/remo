@@ -37,7 +37,7 @@ pub const CalibRect = struct {
     }
 };
 
-pub const DragMode = enum { none, left_edge, right_edge, top_edge, bottom_edge, top_left, bottom_right };
+pub const DragMode = enum { none, left_edge, right_edge, top_edge, bottom_edge, uniform };
 
 pub const TestCardState = struct {
     fb: mailbox.Framebuffer = undefined,
@@ -175,11 +175,12 @@ pub const TestCardState = struct {
         const cx: i32 = x0 + @divTrunc(aw, 2);
         const cy: i32 = y0 + @divTrunc(ah, 2);
 
-        // 1. Fill entire screen with pure OLED black (outside calibrated region stays black)
+        // 1. Fill entire outer out-of-picture area with FULL BRIGHT RED (0xFFFF0000)!
+        // Any stray red pixel visible on screen means the margin is too large; hide all red so only 1px GREEN shows!
         var y: i32 = 0;
         while (y < h) : (y += 1) {
             const row = buf[@as(usize, @intCast(y)) * pitch_u32 ..][0..@intCast(w)];
-            @memset(row, 0xFF00_0000);
+            @memset(row, 0xFFFF_0000);
         }
 
         // 2. Classic PM5544 neutral gray background + 48px broadcast geometry grid inside active box
@@ -306,7 +307,7 @@ pub const TestCardState = struct {
         console_mod.drawStringXY(buf_vol, pitch_u32, @intCast(w), @intCast(h), tx, ty, t1, 0xFF80_FF90, 0xFF0A_1428, scale, scale);
         ty += line_h;
 
-        const t2 = std.fmt.bufPrint(&b, "MARGINS : L={d}  R={d}  T={d}  B={d}  (1px GREEN in / RED out)", .{
+        const t2 = std.fmt.bufPrint(&b, "MARGINS : L={d}  R={d}  T={d}  B={d}  (1px GREEN edge / FULL RED out)", .{
             self.cal.left, self.cal.right, self.cal.top, self.cal.bottom,
         }) catch b[0..];
         console_mod.drawStringXY(buf_vol, pitch_u32, @intCast(w), @intCast(h), tx, ty, t2, 0xFF70_F0FF, 0xFF0A_1428, scale, scale);
@@ -323,7 +324,7 @@ pub const TestCardState = struct {
         console_mod.drawStringXY(buf_vol, pitch_u32, @intCast(w), @intCast(h), tx, ty, t3, 0xFFFF_FFFF, 0xFF0A_1428, scale, scale);
         ty += line_h + 4;
 
-        const t4 = "MOUSE: Drag near edge (or L-Drag=TL, R-Drag=BR)";
+        const t4 = "MOUSE: Left-Drag=Nearest Edge | Right-Drag=Zoom All 4";
         console_mod.drawStringXY(buf_vol, pitch_u32, @intCast(w), @intCast(h), tx, ty, t4, 0xFFCC_DDFF, 0xFF0A_1428, scale, scale);
         ty += line_h;
 
@@ -387,7 +388,7 @@ pub const TestCardState = struct {
         const r_down = (ev.mouse_buttons & 2) != 0;
 
         if (ev.mouse_click_left) {
-            // Smart edge pick if clicked within 120px of any active border, else top-left drag
+            // Grab whichever of the 4 borders is closest to the cursor (never accidentally moves 2 edges!)
             const x0 = self.cal.left;
             const x1 = w - 1 - self.cal.right;
             const y0 = self.cal.top;
@@ -397,21 +398,17 @@ pub const TestCardState = struct {
             const d_t = @abs(self.cursor_y - y0);
             const d_b = @abs(self.cursor_y - y1);
             const min_d = @min(@min(d_l, d_r), @min(d_t, d_b));
-            if (min_d < 120) {
-                if (min_d == d_l) {
-                    self.drag = .left_edge;
-                } else if (min_d == d_r) {
-                    self.drag = .right_edge;
-                } else if (min_d == d_t) {
-                    self.drag = .top_edge;
-                } else {
-                    self.drag = .bottom_edge;
-                }
+            if (min_d == d_l) {
+                self.drag = .left_edge;
+            } else if (min_d == d_r) {
+                self.drag = .right_edge;
+            } else if (min_d == d_t) {
+                self.drag = .top_edge;
             } else {
-                self.drag = .top_left;
+                self.drag = .bottom_edge;
             }
         } else if (ev.mouse_click_right) {
-            self.drag = .bottom_right;
+            self.drag = .uniform;
         } else if (!l_down and !r_down) {
             self.drag = .none;
         }
@@ -422,13 +419,11 @@ pub const TestCardState = struct {
                 .right_edge => self.cal.right -= ev.mouse_dx,
                 .top_edge => self.cal.top += ev.mouse_dy,
                 .bottom_edge => self.cal.bottom -= ev.mouse_dy,
-                .top_left => {
+                .uniform => {
                     self.cal.left += ev.mouse_dx;
+                    self.cal.right += ev.mouse_dx;
                     self.cal.top += ev.mouse_dy;
-                },
-                .bottom_right => {
-                    self.cal.right -= ev.mouse_dx;
-                    self.cal.bottom -= ev.mouse_dy;
+                    self.cal.bottom += ev.mouse_dy;
                 },
                 .none => {},
             }
