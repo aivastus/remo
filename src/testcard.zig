@@ -392,11 +392,11 @@ pub const TestCardState = struct {
             else => &bmp_arrow,
         };
 
-        // Bright yellow fill when hovering/dragging a resize handle, crisp white otherwise
+        // Bright electric cyan/white fill when hovering/dragging a resize handle, crisp white otherwise
         const fill_col: u32 = if (self.drag != .none)
             0xFFFF_40FF
         else if (z != .none and z != .move_picture)
-            0xFFFF_F020
+            0xFF40_D0FF
         else
             0xFFFF_FFFF;
 
@@ -441,7 +441,8 @@ pub const TestCardState = struct {
 
         const RED: u32 = 0xFFFF_0000;
         const GREEN: u32 = 0xFF00_FF00;
-        const YELLOW: u32 = 0xFFFF_F000;
+        const ACCENT: u32 = 0xFF38_B8FF; // High-contrast electric cyan/blue (zero bleed with 1px GREEN!)
+        const WHITE: u32 = 0xFFFF_FFFF;
 
         // 1. Out-of-picture top/bottom FULL BRIGHT RED fill
         var y: i32 = 0;
@@ -552,11 +553,11 @@ pub const TestCardState = struct {
         ty += line_h;
 
         const t2 = std.fmt.bufPrint(&b, "KEY [TAB]: {s}", .{self.key_focus.label()}) catch b[0..];
-        console_mod.drawStringXY(buf_vol, pitch_u32, @intCast(w), @intCast(h), tx, ty, t2, YELLOW, 0xFF0A_1428, scale, scale);
+        console_mod.drawStringXY(buf_vol, pitch_u32, @intCast(w), @intCast(h), tx, ty, t2, ACCENT, 0xFF0A_1428, scale, scale);
         ty += line_h;
 
-        const t3 = "MOUSE: Drag any glowing YELLOW Corner/Edge (or Center)";
-        console_mod.drawStringXY(buf_vol, pitch_u32, @intCast(w), @intCast(h), tx, ty, t3, 0xFF70_F0FF, 0xFF0A_1428, scale, scale);
+        const t3 = "MOUSE: Drag any WHITE/BLUE Corner or Edge (or Center)";
+        console_mod.drawStringXY(buf_vol, pitch_u32, @intCast(w), @intCast(h), tx, ty, t3, 0xFFE0_F0FF, 0xFF0A_1428, scale, scale);
         ty += line_h;
 
         const t4 = "KEYS : Arrows/Shift+Arrows | +/- Zoom | Ctrl=10px";
@@ -580,40 +581,45 @@ pub const TestCardState = struct {
         drawOutlineBox(buf, pitch_u32, w, h, self.btn_save.x, self.btn_save.y, self.btn_save.w, self.btn_save.h, GREEN);
         console_mod.drawStringXY(buf_vol, pitch_u32, @intCast(w), @intCast(h), @intCast(self.btn_save.x + 14), @intCast(self.btn_save.y + 7), "SAVE & EXIT (ESC)", 0xFF90_FF90, s_bg, scale, scale);
 
-        // 5. LIVE YELLOW HOVER/FOCUS GLOW BANDS (inset 2px inside the 1px GREEN border so GREEN stays 100% pure!)
+        // 5. 3px PURE OLED BLACK ISOLATION MOAT right inside the 1px GREEN border so GREEN reads razor-sharp!
+        //    Hover/focus glow sits cleanly INSIDE the black moat in high-contrast ELECTRIC BLUE + WHITE (never yellow!).
+        drawOutlineBox(buf, pitch_u32, w, h, x0 + 1, y0 + 1, aw - 2, ah - 2, 0xFF00_0000);
+        drawOutlineBox(buf, pitch_u32, w, h, x0 + 2, y0 + 2, aw - 4, ah - 4, 0xFF00_0000);
+        drawOutlineBox(buf, pitch_u32, w, h, x0 + 3, y0 + 3, aw - 6, ah - 6, 0xFF00_0000);
+
         const hi_l = self.edgeHighlighted(.l);
         const hi_r = self.edgeHighlighted(.r);
         const hi_t = self.edgeHighlighted(.t);
         const hi_b = self.edgeHighlighted(.b);
 
-        if (hi_l) fillBox(buf, pitch_u32, w, h, x0 + 2, y0 + 2, 5, ah - 4, YELLOW);
-        if (hi_r) fillBox(buf, pitch_u32, w, h, x1 - 6, y0 + 2, 5, ah - 4, YELLOW);
-        if (hi_t) fillBox(buf, pitch_u32, w, h, x0 + 2, y0 + 2, aw - 4, 5, YELLOW);
-        if (hi_b) fillBox(buf, pitch_u32, w, h, x0 + 2, y1 - 6, aw - 4, 5, YELLOW);
+        if (hi_l) fillBox(buf, pitch_u32, w, h, x0 + 4, y0 + 4, 5, ah - 8, ACCENT);
+        if (hi_r) fillBox(buf, pitch_u32, w, h, x1 - 8, y0 + 4, 5, ah - 8, ACCENT);
+        if (hi_t) fillBox(buf, pitch_u32, w, h, x0 + 4, y0 + 4, aw - 8, 5, ACCENT);
+        if (hi_b) fillBox(buf, pitch_u32, w, h, x0 + 4, y1 - 8, aw - 8, 5, ACCENT);
 
-        // 6. BIG UNMISTAKABLE CORNER L-BRACKETS (52px arms, 6px thick, inset 2px from green!)
+        // 6. BIG UNMISTAKABLE CORNER L-BRACKETS (52px arms, 6px thick, cleanly inside the 3px black moat!)
         const z = self.activeZone();
         const clen: i32 = 54;
         const cthk: i32 = 6;
-        const col_tl: u32 = if (z == .corner_tl) YELLOW else 0xFFC0_FFE0;
-        const col_tr: u32 = if (z == .corner_tr) YELLOW else 0xFFC0_FFE0;
-        const col_bl: u32 = if (z == .corner_bl) YELLOW else 0xFFC0_FFE0;
-        const col_br: u32 = if (z == .corner_br) YELLOW else 0xFFC0_FFE0;
+        const col_tl: u32 = if (z == .corner_tl) WHITE else 0xFF60_90C0;
+        const col_tr: u32 = if (z == .corner_tr) WHITE else 0xFF60_90C0;
+        const col_bl: u32 = if (z == .corner_bl) WHITE else 0xFF60_90C0;
+        const col_br: u32 = if (z == .corner_br) WHITE else 0xFF60_90C0;
 
         // Top-Left bracket
-        fillBox(buf, pitch_u32, w, h, x0 + 2, y0 + 2, clen, cthk, col_tl);
-        fillBox(buf, pitch_u32, w, h, x0 + 2, y0 + 2, cthk, clen, col_tl);
+        fillBox(buf, pitch_u32, w, h, x0 + 4, y0 + 4, clen, cthk, col_tl);
+        fillBox(buf, pitch_u32, w, h, x0 + 4, y0 + 4, cthk, clen, col_tl);
         // Top-Right bracket
-        fillBox(buf, pitch_u32, w, h, x1 - 1 - clen, y0 + 2, clen, cthk, col_tr);
-        fillBox(buf, pitch_u32, w, h, x1 - 1 - cthk, y0 + 2, cthk, clen, col_tr);
+        fillBox(buf, pitch_u32, w, h, x1 - 3 - clen, y0 + 4, clen, cthk, col_tr);
+        fillBox(buf, pitch_u32, w, h, x1 - 3 - cthk, y0 + 4, cthk, clen, col_tr);
         // Bottom-Left bracket
-        fillBox(buf, pitch_u32, w, h, x0 + 2, y1 - 1 - cthk, clen, cthk, col_bl);
-        fillBox(buf, pitch_u32, w, h, x0 + 2, y1 - 1 - clen, cthk, clen, col_bl);
+        fillBox(buf, pitch_u32, w, h, x0 + 4, y1 - 3 - cthk, clen, cthk, col_bl);
+        fillBox(buf, pitch_u32, w, h, x0 + 4, y1 - 3 - clen, cthk, clen, col_bl);
         // Bottom-Right bracket
-        fillBox(buf, pitch_u32, w, h, x1 - 1 - clen, y1 - 1 - cthk, clen, cthk, col_br);
-        fillBox(buf, pitch_u32, w, h, x1 - 1 - cthk, y1 - 1 - clen, cthk, clen, col_br);
+        fillBox(buf, pitch_u32, w, h, x1 - 3 - clen, y1 - 3 - cthk, clen, cthk, col_br);
+        fillBox(buf, pitch_u32, w, h, x1 - 3 - cthk, y1 - 3 - clen, cthk, clen, col_br);
 
-        // 7. BIG CLEAR EDGE GRAB PILLS (inset 20px so they're NEVER clipped by the bezel!)
+        // 7. BIG CLEAR EDGE GRAB PILLS (inset 20px, high-contrast blue/white — zero green/yellow clash!)
         const pill_w: i32 = 132;
         const pill_h: i32 = 30;
         const drawPill = struct {
@@ -630,9 +636,9 @@ pub const TestCardState = struct {
                 hi: bool,
                 txt: []const u8,
             ) void {
-                const bg: u32 = if (hi) 0xFF44_3800 else 0xFF10_2018;
-                const bd: u32 = if (hi) 0xFFFF_F000 else 0xFF00_D060;
-                const fg: u32 = if (hi) 0xFFFF_F000 else 0xFF80_FF90;
+                const bg: u32 = if (hi) 0xFF10_3868 else 0xFF10_1824;
+                const bd: u32 = if (hi) 0xFFFF_FFFF else 0xFF50_80B0;
+                const fg: u32 = if (hi) 0xFFFF_FFFF else 0xFFD0_E4FF;
                 fillBox(bf, p32, fw, fh, px, py, pw, ph, bg);
                 drawOutlineBox(bf, p32, fw, fh, px, py, pw, ph, bd);
                 const tx_i: usize = @intCast(@max(px + 10, 0));
@@ -814,10 +820,10 @@ pub const TestCardState = struct {
             }
         }
 
-        // 2. Draw crisp frame + header bar
+        // 2. Draw crisp frame + header bar (electric cyan/white — high contrast!)
         fillBox(buf, pitch_u32, w, h, lx - 3, ly - 3, LOUPE_W + 6, LOUPE_H + HDR_H + 6, 0xFF0A_1020);
-        drawOutlineBox(buf, pitch_u32, w, h, lx - 3, ly - 3, LOUPE_W + 6, LOUPE_H + HDR_H + 6, 0xFFFF_F000);
-        console_mod.drawStringXY(buf_vol, pitch_u32, @intCast(w), @intCast(h), @intCast(lx + 6), @intCast(ly + 6), title, 0xFFFF_F000, 0xFF0A_1020, 1, 1);
+        drawOutlineBox(buf, pitch_u32, w, h, lx - 3, ly - 3, LOUPE_W + 6, LOUPE_H + HDR_H + 6, 0xFF38_B8FF);
+        console_mod.drawStringXY(buf_vol, pitch_u32, @intCast(w), @intCast(h), @intCast(lx + 6), @intCast(ly + 6), title, 0xFFFF_FFFF, 0xFF0A_1020, 1, 1);
 
         // 3. Draw 8x magnified pixels with subtle pixel grid + white box around exact target center pixel!
         const img_y = ly + HDR_H;
