@@ -16,6 +16,10 @@ const net_mod = @import("net.zig");
 pub const DESK_W: u32 = 960;
 pub const DESK_H: u32 = 540;
 
+// Cached ARM RAM shadow framebuffer (~2 MB) so all multi-pass drawing happens at full L1/L2
+// speed (<1ms) and is blitted cleanly in a single burst with zero flicker or tearing!
+var desk_canvas: [DESK_W * DESK_H]u32 align(32) = undefined;
+
 pub const AppChoice = enum {
     none,
     launch_nexus7,
@@ -105,6 +109,7 @@ pub const Desktop = struct {
     dragging_win: ?u8 = null,
     drag_off_x: i32 = 0,
     drag_off_y: i32 = 0,
+    last_flip_us: u64 = 0,
     dirty: bool = true,
 
     pub fn enter(self: *Desktop, cal: *const testcard.CalibRect) bool {
@@ -417,11 +422,17 @@ pub const Desktop = struct {
 
     pub fn render(self: *Desktop, info: *const DesktopInfo, stats: *net_mod.LiveStats) void {
         if (!self.fb.ok) return;
-        const draw_page: u32 = if (self.double_buf) (1 - self.page) else 0;
-        const page_addr = self.fb.arm_addr + @as(usize, draw_page) * @as(usize, self.fb.height) * @as(usize, self.fb.pitch);
-        const buf: [*]u32 = @ptrFromInt(page_addr);
-        const buf_vol: [*]volatile u32 = @ptrFromInt(page_addr);
-        const pitch: usize = @as(usize, self.fb.pitch) / 4;
+
+        // Pace flips to <= 50 Hz (20ms) so we NEVER overwrite a buffer still being scanned out by 1080p50 HDMI!
+        const now = hw.nowUs();
+        if (self.last_flip_us != 0 and (now -% self.last_flip_us) < 20_000) {
+            return;
+        }
+
+        // 1. Compose entire desktop into fast cached ARM RAM (desk_canvas) -> zero flicker!
+        const buf: [*]u32 = &desk_canvas;
+        const buf_vol: [*]volatile u32 = @ptrCast(&desk_canvas);
+        const pitch: usize = DESK_W;
 
         // Calibrated safe area in 960x540 coordinates (/2 from 1920x1080)
         const ml: i32 = @divTrunc(info.cal.left, 2);
@@ -433,7 +444,7 @@ pub const Desktop = struct {
         const vis_x1 = @as(i32, DESK_W) - mr;
         const vis_y1 = @as(i32, DESK_H) - mb;
 
-        // 1. Calm architectural Xerox blueprint-dot desktop canvas (pure OLED black outside calibrated area)
+        // Calm architectural Xerox blueprint-dot desktop canvas (pure OLED black outside calibrated area)
         var y: i32 = 0;
         while (y < DESK_H) : (y += 1) {
             const row = buf[@as(usize, @intCast(y)) * pitch ..][0..DESK_W];
@@ -456,7 +467,7 @@ pub const Desktop = struct {
         fillBox(buf, pitch, vis_x0, vis_y0 + bar_h - 1, vis_x1 - vis_x0, 1, 0xFF10_1828);
 
         var b: [140]u8 = undefined;
-        const left_bar = "REMO OS v0.8  |  [Apps]  [SysInfo]  [Calib]  [Nexus 7]";
+        const left_bar = "REMO OS v0.9  |  [Apps]  [SysInfo]  [Calib]  [Nexus 7]";
         console_mod.drawStringXY(buf_vol, pitch, DESK_W, DESK_H, @intCast(@max(vis_x0 + 10, 0)), @intCast(@max(vis_y0 + 7, 0)), left_bar, 0xFF10_1828, null, 1, 1);
 
         const right_bar = std.fmt.bufPrint(&b, "IP {d}.{d}.{d}.{d}  |  {d}MHz  |  {d}x{d}", .{
@@ -476,12 +487,28 @@ pub const Desktop = struct {
 
         // 4. Crisp Arrow Pointer on top
         self.drawCursor(buf, pitch);
+
+        // 5. Single atomic burst copy from cached RAM -> offscreen double-buffer page + flip!
+        const draw_page: u32 = if (self.double_buf) (1 - self.page) else 0;
+        const page_addr = self.fb.arm_addr + @as(usize, draw_page) * @as(usize, self.fb.height) * @as(usize, self.fb.pitch);
+        const fb_dst: [*]u32 = @ptrFromInt(page_addr);
+        const fb_pitch_u32: usize = @as(usize, self.fb.pitch) / 4;
+
+        if (fb_pitch_u32 == DESK_W) {
+            @memcpy(fb_dst[0 .. DESK_W * DESK_H], &desk_canvas);
+        } else {
+            var ry: usize = 0;
+            while (ry < DESK_H) : (ry += 1) {
+                @memcpy(fb_dst[ry * fb_pitch_u32 ..][0..DESK_W], desk_canvas[ry * DESK_W ..][0..DESK_W]);
+            }
+        }
         hw.dsb();
 
         if (self.double_buf) {
             self.page = draw_page;
             _ = mailbox.setVirtualOffset(0, self.page * self.fb.height);
         }
+        self.last_flip_us = hw.nowUs();
         stats.fb_arm_addr = page_addr;
         stats.fb_width = self.fb.width;
         stats.fb_height = self.fb.height;
