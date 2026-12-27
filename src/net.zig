@@ -48,10 +48,12 @@ pub const LiveStats = struct {
     cal_bottom: i32 = 10,
     cal_vis_w: u32 = 1888,
     cal_vis_h: u32 = 1060,
-    // Active framebuffer descriptor for remote screenshot capture
+    // Active framebuffer descriptor for remote screenshot capture & JS double-buffered gfx
+    fb_base_addr: usize = 0,
     fb_arm_addr: usize = 0,
     fb_width: u32 = 0,
     fb_height: u32 = 0,
+    fb_virt_height: u32 = 0,
     fb_pitch: u32 = 0,
     stage_label: []const u8 = "",
 };
@@ -628,7 +630,7 @@ pub const NetStack = struct {
             },
             0x28 => {
                 // REMOX_JS_EVAL <js_utf8_source>: Evaluate live ES2023 JavaScript via QuickJS!
-                js_runtime.bindFramebuffer(stats.fb_arm_addr, stats.fb_width, stats.fb_height, stats.fb_pitch);
+                js_runtime.bindFramebuffer(stats.fb_base_addr, stats.fb_arm_addr, stats.fb_width, stats.fb_height, stats.fb_virt_height, stats.fb_pitch);
                 reply[4] = 0xA8;
                 const txt = js_runtime.eval(body, reply[8..]);
                 self.sendUdp(src_mac, self.ip, src_ip, REMO_UDP_PORT, src_port, reply[0 .. 8 + txt.len]);

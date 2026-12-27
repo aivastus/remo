@@ -233,9 +233,11 @@ fn syncCalStats(stats: *net_mod.LiveStats, cal: *const testcard.CalibRect) void 
 
 fn syncFbStats(stats: *net_mod.LiveStats, fb: mailbox.Framebuffer, page: u32) void {
     if (!fb.ok) return;
+    stats.fb_base_addr = fb.arm_addr;
     stats.fb_arm_addr = fb.arm_addr + @as(usize, page) * @as(usize, fb.height) * @as(usize, fb.pitch);
     stats.fb_width = fb.width;
     stats.fb_height = fb.height;
+    stats.fb_virt_height = fb.virt_height;
     stats.fb_pitch = fb.pitch;
 }
 

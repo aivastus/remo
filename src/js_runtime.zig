@@ -6,6 +6,7 @@ const std = @import("std");
 const hw = @import("hw.zig");
 const mailbox = @import("mailbox.zig");
 const console_mod = @import("console.zig");
+const desktop_mod = @import("desktop.zig");
 const sched = @import("sched.zig");
 const smp = @import("smp.zig");
 const log_mod = @import("log.zig");
@@ -24,17 +25,32 @@ extern fn remox_qjs_eval(code: [*]const u8, code_len: u32, out_buf: [*]u8, out_c
 var cap_buf: [1024]u8 = undefined;
 var cap_len: usize = 0;
 
-// Direct framebuffer handle for `gfx.*` calls (uses active Desktop/Mode FB!)
+// Direct double-buffered + cached shadow canvas handle for flicker-free `gfx.*` calls!
+var gfx_fb_base: usize = 0;
 var gfx_fb_addr: usize = 0;
 var gfx_fb_w: u32 = 960;
 var gfx_fb_h: u32 = 540;
 var gfx_fb_pitch: u32 = 960 * 4;
+var gfx_double_buf: bool = false;
+var gfx_page: u32 = 0;
+var gfx_use_shadow: bool = false;
 
-pub fn bindFramebuffer(arm_addr: usize, w: u32, h: u32, pitch: u32) void {
-    gfx_fb_addr = arm_addr;
+pub fn bindFramebuffer(base_addr: usize, cur_addr: usize, w: u32, h: u32, virt_h: u32, pitch: u32) void {
+    gfx_fb_base = if (base_addr != 0) base_addr else cur_addr;
+    gfx_fb_addr = cur_addr;
     gfx_fb_w = w;
     gfx_fb_h = h;
     gfx_fb_pitch = pitch;
+    gfx_double_buf = (gfx_fb_base != 0 and virt_h >= h * 2);
+    gfx_page = if (gfx_double_buf and cur_addr > gfx_fb_base) 1 else 0;
+    gfx_use_shadow = (w == desktop_mod.DESK_W and h == desktop_mod.DESK_H);
+}
+
+inline fn drawDst() struct { ptr: [*]volatile u32, pitch_u32: usize } {
+    if (gfx_use_shadow) {
+        return .{ .ptr = @ptrCast(&desktop_mod.desk_canvas), .pitch_u32 = desktop_mod.DESK_W };
+    }
+    return .{ .ptr = @ptrFromInt(gfx_fb_addr), .pitch_u32 = @as(usize, gfx_fb_pitch) / 4 };
 }
 
 export fn remox_js_log_out(ptr: [*]const u8, len: u32) callconv(.c) void {
@@ -75,31 +91,49 @@ export fn remox_js_gfx_height() callconv(.c) u32 {
 }
 
 export fn remox_js_gfx_clear(rgb: u32) callconv(.c) void {
-    if (gfx_fb_addr == 0) return;
-    const dst: [*]volatile u32 = @ptrFromInt(gfx_fb_addr);
-    const p32: usize = @as(usize, gfx_fb_pitch) / 4;
-    console_mod.fillRect(dst, p32, gfx_fb_w, gfx_fb_h, 0, 0, gfx_fb_w, gfx_fb_h, 0xFF00_0000 | (rgb & 0x00FF_FFFF));
+    if (gfx_fb_base == 0) return;
+    const d = drawDst();
+    console_mod.fillRect(d.ptr, d.pitch_u32, gfx_fb_w, gfx_fb_h, 0, 0, gfx_fb_w, gfx_fb_h, 0xFF00_0000 | (rgb & 0x00FF_FFFF));
 }
 
 export fn remox_js_gfx_rect(x: i32, y: i32, w: i32, h: i32, rgb: u32) callconv(.c) void {
-    if (gfx_fb_addr == 0 or w <= 0 or h <= 0) return;
+    if (gfx_fb_base == 0 or w <= 0 or h <= 0) return;
     const x0: usize = @intCast(@max(x, 0));
     const y0: usize = @intCast(@max(y, 0));
-    const dst: [*]volatile u32 = @ptrFromInt(gfx_fb_addr);
-    const p32: usize = @as(usize, gfx_fb_pitch) / 4;
-    console_mod.fillRect(dst, p32, gfx_fb_w, gfx_fb_h, x0, y0, @intCast(w), @intCast(h), 0xFF00_0000 | (rgb & 0x00FF_FFFF));
+    const d = drawDst();
+    console_mod.fillRect(d.ptr, d.pitch_u32, gfx_fb_w, gfx_fb_h, x0, y0, @intCast(w), @intCast(h), 0xFF00_0000 | (rgb & 0x00FF_FFFF));
 }
 
 export fn remox_js_gfx_text(x: i32, y: i32, ptr: [*]const u8, len: u32, rgb: u32) callconv(.c) void {
-    if (gfx_fb_addr == 0) return;
+    if (gfx_fb_base == 0) return;
     const x0: usize = @intCast(@max(x, 0));
     const y0: usize = @intCast(@max(y, 0));
-    const dst: [*]volatile u32 = @ptrFromInt(gfx_fb_addr);
-    const p32: usize = @as(usize, gfx_fb_pitch) / 4;
-    console_mod.drawStringXY(dst, p32, gfx_fb_w, gfx_fb_h, x0, y0, ptr[0..len], 0xFF00_0000 | (rgb & 0x00FF_FFFF), null, 2, 2);
+    const d = drawDst();
+    console_mod.drawStringXY(d.ptr, d.pitch_u32, gfx_fb_w, gfx_fb_h, x0, y0, ptr[0..len], 0xFF00_0000 | (rgb & 0x00FF_FFFF), null, 2, 2);
 }
 
 export fn remox_js_gfx_flip() callconv(.c) void {
+    if (gfx_fb_base == 0) return;
+    if (gfx_use_shadow) {
+        const next_page: u32 = if (gfx_double_buf) (gfx_page ^ 1) else 0;
+        const page_addr = gfx_fb_base + @as(usize, next_page) * @as(usize, gfx_fb_h) * @as(usize, gfx_fb_pitch);
+        const fb_dst: [*]u32 = @ptrFromInt(page_addr);
+        const fb_p32: usize = @as(usize, gfx_fb_pitch) / 4;
+        if (fb_p32 == desktop_mod.DESK_W) {
+            @memcpy(fb_dst[0 .. desktop_mod.DESK_W * desktop_mod.DESK_H], &desktop_mod.desk_canvas);
+        } else {
+            var ry: usize = 0;
+            while (ry < desktop_mod.DESK_H) : (ry += 1) {
+                @memcpy(fb_dst[ry * fb_p32 ..][0..desktop_mod.DESK_W], desktop_mod.desk_canvas[ry * desktop_mod.DESK_W ..][0..desktop_mod.DESK_W]);
+            }
+        }
+        hw.dsb();
+        if (gfx_double_buf) {
+            gfx_page = next_page;
+            _ = mailbox.setVirtualOffset(0, gfx_page * gfx_fb_h);
+        }
+        return;
+    }
     hw.dsb();
 }
 

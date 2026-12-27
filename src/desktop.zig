@@ -21,7 +21,7 @@ pub const DESK_H: u32 = 540;
 
 // Cached ARM RAM shadow framebuffer (~2 MB) so all multi-pass drawing happens at full L1/L2
 // speed (<1ms) and is blitted cleanly in a single burst with zero flicker or tearing!
-var desk_canvas: [DESK_W * DESK_H]u32 align(32) = undefined;
+pub var desk_canvas: [DESK_W * DESK_H]u32 align(32) = undefined;
 
 pub const AppChoice = enum {
     none,
@@ -543,9 +543,11 @@ pub const Desktop = struct {
             _ = mailbox.setVirtualOffset(0, self.page * self.fb.height);
         }
         self.last_flip_us = hw.nowUs();
+        stats.fb_base_addr = self.fb.arm_addr;
         stats.fb_arm_addr = page_addr;
         stats.fb_width = self.fb.width;
         stats.fb_height = self.fb.height;
+        stats.fb_virt_height = self.fb.virt_height;
         stats.fb_pitch = self.fb.pitch;
         self.dirty = false;
     }
