@@ -114,8 +114,10 @@ pub const HidEndpoint = struct {
 };
 
 pub const HidEvent = struct {
-    key_pressed: u8 = 0, // USB HID usage code on fresh key-down (0x2C = Space)
-    modifiers: u8 = 0,
+    has_event: bool = false,
+    key_pressed: u8 = 0, // USB HID usage code on key-down or repeat (0x2C = Space)
+    key_repeat: bool = false,
+    modifiers: u8 = 0, // Held modifier bits: 0x02/0x20=Shift, 0x01/0x10=Ctrl, 0x04/0x40=Alt
     mouse_dx: i8 = 0,
     mouse_dy: i8 = 0,
     mouse_click_left: bool = false,
@@ -160,6 +162,9 @@ pub const UsbEth = struct {
     kbd: HidEndpoint = .{},
     mouse: HidEndpoint = .{},
     prev_keys: [6]u8 = .{ 0, 0, 0, 0, 0, 0 },
+    prev_modifiers: u8 = 0,
+    repeat_key: u8 = 0,
+    repeat_next_us: u64 = 0,
     prev_mouse_btns: u8 = 0,
     last_hid_poll_us: u64 = 0,
     hid_kbd_events: u32 = 0,
@@ -682,7 +687,10 @@ pub const UsbEth = struct {
 
     /// Non-blocking poll of USB HID Keyboard & Mouse (throttled to ~60 Hz).
     pub fn pollHid(self: *UsbEth) HidEvent {
-        var ev: HidEvent = .{};
+        var ev: HidEvent = .{
+            .modifiers = self.prev_modifiers,
+            .mouse_buttons = self.prev_mouse_btns,
+        };
         if (!self.kbd.present and !self.mouse.present) return ev;
 
         const now = hw.nowUs();
@@ -708,7 +716,8 @@ pub const UsbEth = struct {
             );
             if (r.res == .ok and r.actual >= 8) {
                 self.hid_kbd_events +%= 1;
-                ev.modifiers = usb_hid_buf[0];
+                self.prev_modifiers = usb_hid_buf[0];
+                ev.modifiers = self.prev_modifiers;
                 const keys = usb_hid_buf[2..8];
                 // Detect fresh key-down edge
                 for (keys) |k| {
@@ -722,9 +731,29 @@ pub const UsbEth = struct {
                     }
                     if (!was_down and ev.key_pressed == 0) {
                         ev.key_pressed = k;
+                        ev.has_event = true;
+                        self.repeat_key = k;
+                        self.repeat_next_us = now + 320_000; // 320ms initial delay
                     }
                 }
+                // Stop repeating if the held key was released
+                if (self.repeat_key != 0) {
+                    var still_down = false;
+                    for (keys) |k| {
+                        if (k == self.repeat_key) {
+                            still_down = true;
+                            break;
+                        }
+                    }
+                    if (!still_down) self.repeat_key = 0;
+                }
                 @memcpy(&self.prev_keys, keys);
+            } else if (self.repeat_key != 0 and now >= self.repeat_next_us) {
+                // Smooth auto-repeat while a key (e.g. Arrow / Shift+Arrow) is held down
+                ev.key_pressed = self.repeat_key;
+                ev.key_repeat = true;
+                ev.has_event = true;
+                self.repeat_next_us = now + 35_000; // ~28 Hz repeat
             }
         }
 
@@ -749,12 +778,16 @@ pub const UsbEth = struct {
                 self.hid_mouse_events +%= 1;
                 const btns = usb_hid_buf[0];
                 const rising = btns & ~self.prev_mouse_btns;
+                const changed = (btns != self.prev_mouse_btns);
                 ev.mouse_buttons = btns;
                 ev.mouse_click_left = (rising & 1) != 0;
                 ev.mouse_click_right = (rising & 2) != 0;
                 ev.mouse_click_mid = (rising & 4) != 0;
                 ev.mouse_dx = @bitCast(usb_hid_buf[1]);
                 ev.mouse_dy = @bitCast(usb_hid_buf[2]);
+                if (changed or ev.mouse_dx != 0 or ev.mouse_dy != 0) {
+                    ev.has_event = true;
+                }
                 self.prev_mouse_btns = btns;
             }
         }

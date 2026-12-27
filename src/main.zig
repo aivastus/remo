@@ -270,10 +270,7 @@ noinline fn runDesktopLoop(
         }
 
         const hid = net_stack.eth.pollHid();
-        if (hid.key_pressed != 0 or hid.mouse_dx != 0 or hid.mouse_dy != 0 or
-            hid.mouse_click_left or hid.mouse_click_right or hid.mouse_click_mid or
-            hid.mouse_buttons != 0)
-        {
+        if (hid.has_event) {
             switch (desk.handleHid(hid, cal)) {
                 .none => {},
                 .launch_nexus7 => return .nexus7,
@@ -351,13 +348,13 @@ noinline fn runTestCardLoop(cal: *testcard.CalibRect, stats: *net_mod.LiveStats)
         if (net_stack.upload.active) {
             const act = net_stack.poll(stats);
             if (act == .exec_hotload) {
-                drawUploadOverlay(tc_state.fb, 0, &net_stack.upload);
+                drawUploadOverlay(tc_state.fb, tc_state.page, &net_stack.upload);
                 doHotload(act.exec_hotload);
             }
             const now = hw.nowUs();
             if (now -% last_upload_ui_us >= 80_000) {
                 last_upload_ui_us = now;
-                drawUploadOverlay(tc_state.fb, 0, &net_stack.upload);
+                drawUploadOverlay(tc_state.fb, tc_state.page, &net_stack.upload);
             }
             continue;
         }
@@ -366,13 +363,11 @@ noinline fn runTestCardLoop(cal: *testcard.CalibRect, stats: *net_mod.LiveStats)
             cal.* = tc_state.cal;
             syncCalStats(stats, cal);
             tc_state.render(net_stack.ip, stats.arm_mhz);
+            syncFbStats(stats, tc_state.fb, tc_state.page);
         }
 
         const hid = net_stack.eth.pollHid();
-        if (hid.key_pressed != 0 or hid.mouse_dx != 0 or hid.mouse_dy != 0 or
-            hid.mouse_click_left or hid.mouse_click_right or hid.mouse_click_mid or
-            hid.mouse_buttons != 0)
-        {
+        if (hid.has_event) {
             if (tc_state.handleHid(hid)) {
                 cal.* = tc_state.cal;
                 syncCalStats(stats, cal);
@@ -475,7 +470,7 @@ noinline fn runNexus7Loop(cal: *testcard.CalibRect, stats: *net_mod.LiveStats) O
             }
 
             const hid = net_stack.eth.pollHid();
-            if (hid.key_pressed != 0 or hid.mouse_buttons != 0 or hid.mouse_click_left or hid.mouse_click_right or hid.mouse_click_mid) {
+            if (hid.has_event) {
                 // Check 5-tap BOTH mouse buttons (L+R simultaneously)
                 const both_now = (hid.mouse_buttons & 3) == 3;
                 if (both_now and !both_btns_down) {
