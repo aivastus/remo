@@ -280,6 +280,10 @@ pub fn execute(cmdline: []const u8, ctx: *const ShellCtx, out: []u8) ShellResult
         return .{ .text = copyOut(out, "fs-rot failed (file not found)\n") };
     }
 
+    if (std.mem.eql(u8, cmd, "fs-claim")) {
+        return .{ .text = remoxfs.claimFreePartition(out) };
+    }
+
     if (std.mem.eql(u8, cmd, "rex")) {
         if (rest.len == 0) return .{ .text = copyOut(out, "Usage: rex <expr_or_fn>  (e.g. rex fn f(n){ let s=0; while(n>0){ s=s+n; n=n-1; } return s; })\n") };
         const cr = rex_lang.compile(rest);

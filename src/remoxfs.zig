@@ -948,15 +948,23 @@ pub fn formatLs(out: []u8) []const u8 {
         return std.fmt.bufPrint(out, "REMOXFS not mounted (run `./tools/remo.py fs-format` to initialize!)\n", .{}) catch out[0..0];
     }
     var pos: usize = 0;
-    const free_kb = (fs.sb.total_blocks -| fs.sb.used_blocks) * 4;
-    const total_kb = fs.sb.total_blocks * 4;
+    const used_kb: u64 = @as(u64, fs.sb.used_blocks) * 4;
+    const total_kb: u64 = @as(u64, fs.sb.total_blocks) * 4;
+    const free_kb: u64 = @as(u64, fs.sb.total_blocks -| fs.sb.used_blocks) * 4;
     const arc_tot = arc_hits + arc_misses;
     const arc_pct: u32 = if (arc_tot > 0) (arc_hits * 100) / arc_tot else 0;
-    const hdr = std.fmt.bufPrint(
-        out[pos..],
-        "REMOXFS v2 [Mini-ZFS/{s}] txg={d} snaps={d} heals={d} ARC={d}% ({d}/{d} KB used, {d} KB free):\n",
-        .{ @tagName(fs.backing), fs.sb.txg, fs.sb.snap_count, fs.sb.heals_count, arc_pct, fs.sb.used_blocks * 4, total_kb, free_kb },
-    ) catch return out[0..pos];
+    const hdr = if (total_kb >= 1024 * 1024)
+        std.fmt.bufPrint(
+            out[pos..],
+            "REMOXFS v2 [Mini-ZFS/{s}] txg={d} snaps={d} heals={d} ARC={d}% ({d} KB used / {d} MB total, {d} MB free):\n",
+            .{ @tagName(fs.backing), fs.sb.txg, fs.sb.snap_count, fs.sb.heals_count, arc_pct, used_kb, total_kb / 1024, free_kb / 1024 },
+        ) catch return out[0..pos]
+    else
+        std.fmt.bufPrint(
+            out[pos..],
+            "REMOXFS v2 [Mini-ZFS/{s}] txg={d} snaps={d} heals={d} ARC={d}% ({d}/{d} KB used, {d} KB free):\n",
+            .{ @tagName(fs.backing), fs.sb.txg, fs.sb.snap_count, fs.sb.heals_count, arc_pct, used_kb, total_kb, free_kb },
+        ) catch return out[0..pos];
     pos += hdr.len;
 
     const col = std.fmt.bufPrint(out[pos..], "  NAME                     KIND     LOGICAL    DISK   ZFS-FLAGS  REV  CRC32\n", .{}) catch return out[0..pos];
@@ -978,6 +986,34 @@ pub fn formatLs(out: []u8) []const u8 {
         pos += line.len;
     }
     return out[0..pos];
+}
+
+/// Claim all trailing unallocated SDXC space as a native MBR partition (type=0x52 'R') and format REMOXFS v2 Mini-ZFS on it!
+pub fn claimFreePartition(out: []u8) []const u8 {
+    const part = fat32.createFreeSpacePartition(MBR_TYPE_REMOXFS) orelse
+        return std.fmt.bufPrint(out, "fs-claim failed: no empty MBR slot or < 32 MB unallocated SD space!\n", .{}) catch out[0..0];
+    if (!format(0)) {
+        return std.fmt.bufPrint(out, "Partition created at LBA {d}, but REMOXFS format failed!\n", .{part.lba_start}) catch out[0..0];
+    }
+    const mb = (@as(u64, part.num_sectors) * 512) / (1024 * 1024);
+    const ditto_mb = (@as(u64, fs.sb.ditto_catalog_block) * 4) / 1024;
+    return std.fmt.bufPrint(
+        out,
+        "CLAIMED NATIVE REMOXFS v2 PARTITION (MBR type=0x52 'R')!\n" ++
+            "  LBA        : {d} .. {d} ({d} sectors = {d} MB)\n" ++
+            "  4KB Blocks : {d} blocks | Primary cat=blk 1 | Ditto cat=blk {d} ({d} MB physical separation!)\n" ++
+            "  Status     : MOUNTED (partition) txg={d} | Ready for Mini-ZFS LZ4 + 2xDitto + Snapshots!\n",
+        .{
+            part.lba_start,
+            part.lba_start + part.num_sectors - 1,
+            part.num_sectors,
+            mb,
+            fs.sb.total_blocks,
+            fs.sb.ditto_catalog_block,
+            ditto_mb,
+            fs.sb.txg,
+        },
+    ) catch out[0..0];
 }
 
 pub fn formatInfo(out: []u8) []const u8 {
@@ -1020,7 +1056,7 @@ pub fn formatInfo(out: []u8) []const u8 {
     const r_line = std.fmt.bufPrint(out[pos..], "REMOXFS : v2 Mini-ZFS mounted={s} ({s}) {d}MB txg={d} snaps={d} heals={d} scrubs={d} ARC={d}% ({d} hits)\n", .{
         if (fs.mounted) "YES" else "NO",
         @tagName(fs.backing),
-        (fs.sb.total_blocks * 4) / 1024,
+        (@as(u64, fs.sb.total_blocks) * 4) / 1024,
         fs.sb.txg,
         fs.sb.snap_count,
         fs.sb.heals_count,

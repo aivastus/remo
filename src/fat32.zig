@@ -711,3 +711,76 @@ pub fn createContiguousContainer(name: []const u8, size_bytes: u32) ?ContiguousE
         .num_sectors = clusters_needed * vol.sectors_per_cluster,
     };
 }
+
+/// Safely carve out all trailing unallocated SD space into an empty MBR partition slot (e.g. P3, type 0x52 = 'R' REMOXFS!).
+/// Non-destructive: never modifies existing partitions (P1 bootfs / P2 Linux) and verifies read-back of Sector 0!
+pub fn createFreeSpacePartition(part_type: u8) ?MbrPart {
+    if (!emmc.card.ready or emmc.card.total_sectors < 131072) return null;
+
+    var mbr: [512]u8 = undefined;
+    if (!emmc.readBlock(0, &mbr)) return null;
+    if (mbr[510] != 0x55 or mbr[511] != 0xAA) return null;
+    if (isFat32Bpb(&mbr)) return null; // superfloppy has no MBR partition table
+
+    var max_end: u64 = 2048;
+    var empty_slot: ?usize = null;
+
+    var p: usize = 0;
+    while (p < 4) : (p += 1) {
+        const off = 446 + p * 16;
+        const ptype = mbr[off + 4];
+        const lba = std.mem.readInt(u32, mbr[off + 8 ..][0..4], .little);
+        const nsecs = std.mem.readInt(u32, mbr[off + 12 ..][0..4], .little);
+
+        if (ptype == part_type and nsecs >= 64) {
+            // Already exists — refresh in-memory table & return idempotently!
+            vol.parts[p] = .{ .bootable = mbr[off], .part_type = ptype, .lba_start = lba, .num_sectors = nsecs };
+            return vol.parts[p];
+        }
+        if (ptype == 0 and nsecs == 0) {
+            if (empty_slot == null) empty_slot = p;
+        } else {
+            const end_lba = @as(u64, lba) + @as(u64, nsecs);
+            if (end_lba > max_end) max_end = end_lba;
+        }
+    }
+
+    const slot = empty_slot orelse return null;
+    const start_lba_u64 = ((max_end + 2047) / 2048) * 2048; // 1 MB alignment
+    const card_limit: u64 = @min(emmc.card.total_sectors, @as(u64, 0xFFFF_FFF0));
+    if (card_limit <= start_lba_u64 + 65536) return null; // need >= 32 MB free
+
+    const num_secs_u64 = ((card_limit - start_lba_u64) / 8) * 8; // exact 4 KB block multiple
+    if (num_secs_u64 == 0 or num_secs_u64 > 0xFFFF_FFF0) return null;
+
+    const start_lba: u32 = @intCast(start_lba_u64);
+    const num_secs: u32 = @intCast(num_secs_u64);
+
+    const off = 446 + slot * 16;
+    mbr[off + 0] = 0x00;
+    mbr[off + 1] = 0xFE;
+    mbr[off + 2] = 0xFF;
+    mbr[off + 3] = 0xFF;
+    mbr[off + 4] = part_type;
+    mbr[off + 5] = 0xFE;
+    mbr[off + 6] = 0xFF;
+    mbr[off + 7] = 0xFF;
+    std.mem.writeInt(u32, mbr[off + 8 ..][0..4], start_lba, .little);
+    std.mem.writeInt(u32, mbr[off + 12 ..][0..4], num_secs, .little);
+
+    if (!emmc.writeBlock(0, &mbr)) return null;
+    var verify: [512]u8 = undefined;
+    if (!emmc.readBlock(0, &verify)) return null;
+    if (!std.mem.eql(u8, &mbr, &verify)) return null;
+
+    vol.parts[slot] = .{
+        .bootable = 0,
+        .part_type = part_type,
+        .lba_start = start_lba,
+        .num_sectors = num_secs,
+    };
+    log_mod.logFmt("MBR: created P{d} type=0x{X:0>2} start_lba={d} sectors={d} ({d} MB)!", .{
+        slot + 1, part_type, start_lba, num_secs, (@as(u64, num_secs) * 512) / (1024 * 1024),
+    });
+    return vol.parts[slot];
+}
