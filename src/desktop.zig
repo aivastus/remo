@@ -46,6 +46,7 @@ const COL_SAGE: u32 = 0xFF6D_A37E; // Quiet sage for isolated USR sandbox & live
 pub const AppChoice = enum {
     none,
     launch_nexus7,
+    launch_js_nexus7,
     launch_testcard,
     reboot_rover,
 };
@@ -68,11 +69,12 @@ const IconDef = struct {
 };
 
 const ICONS = [_]IconDef{
-    .{ .id = 0, .label = "Nexus 7", .desc = "Andromeda 1994 Amiga demo (5x ESC or 5x L+R exit)", .rel_x = 46, .rel_y = 74 },
-    .{ .id = 1, .label = "TV Calib", .desc = "1080p broadcast test card (1px green/red border)", .rel_x = 250, .rel_y = 74 },
-    .{ .id = 2, .label = "Monitor", .desc = "Focus 4-Core Multikernel & Security Vault", .rel_x = 454, .rel_y = 74 },
-    .{ .id = 3, .label = "Exploit", .desc = "Test ARMv7 USR/MMU trap (targets kernel 0x8000)", .rel_x = 658, .rel_y = 74 },
-    .{ .id = 4, .label = "Reboot", .desc = "Clean hardware watchdog reboot to SD ROM", .rel_x = 862, .rel_y = 74 },
+    .{ .id = 0, .label = "Nexus 7", .desc = "Andromeda 1994 Amiga demo - Native Zig (5x ESC / L+R exit)", .rel_x = 30, .rel_y = 74 },
+    .{ .id = 1, .label = "JS Nexus7", .desc = "ES2023 QuickJS 16:9 Widescreen Nexus 7 + HDMI audio (5x ESC)", .rel_x = 200, .rel_y = 74 },
+    .{ .id = 2, .label = "TV Calib", .desc = "1080p broadcast test card (1px green/red border)", .rel_x = 370, .rel_y = 74 },
+    .{ .id = 3, .label = "Monitor", .desc = "Focus 4-Core Multikernel & Security Vault", .rel_x = 540, .rel_y = 74 },
+    .{ .id = 4, .label = "Exploit", .desc = "Test ARMv7 USR/MMU trap (targets kernel 0x8000)", .rel_x = 710, .rel_y = 74 },
+    .{ .id = 5, .label = "Reboot", .desc = "Clean hardware watchdog reboot to SD ROM", .rel_x = 880, .rel_y = 74 },
 };
 
 pub const DesktopInfo = struct {
@@ -328,14 +330,14 @@ pub const Desktop = struct {
         x1: i32,
     };
 
-    fn computeTopBar(vis_x0: i32) [6]TopItem {
-        const labels = [6][]const u8{ "REMOX 2.0", "Deck", "Monitor", "Notepad", "Calib", "Nexus 7" };
-        var out: [6]TopItem = undefined;
+    fn computeTopBar(vis_x0: i32) [7]TopItem {
+        const labels = [7][]const u8{ "REMOX 2.0", "Deck", "Monitor", "Notepad", "Calib", "Nexus 7", "JS N7" };
+        var out: [7]TopItem = undefined;
         var cx: i32 = vis_x0 + sc(38);
         for (labels, 0..) |lbl, i| {
             const w = measureProp(lbl, 18.0);
             out[i] = .{ .label = lbl, .x0 = cx, .x1 = cx + w };
-            cx += w + sc(40);
+            cx += w + sc(36);
         }
         return out;
     }
@@ -358,13 +360,19 @@ pub const Desktop = struct {
                 vector.drawSvgPath(buf, pitch, DESK_W, DESK_H, ox, oy, s, fs(2.1), COL_SIGNAL, "M16 74 H84");
             },
             1 => {
+                // JS Nexus7: Crisp 16:9 widescreen vector frame + bold geometric "JS" badge!
+                vector.drawSvgPath(buf, pitch, DESK_W, DESK_H, ox, oy, s, fs(1.5), COL_SAGE, "M12 24 H88 V76 H12 Z");
+                vector.drawTextProp(buf, pitch, DESK_W, DESK_H, ix + sc(23), iy + sc(36), "JS", COL_INK, fs(22.0), fs(2.2));
+                vector.drawSvgPath(buf, pitch, DESK_W, DESK_H, ox, oy, s, fs(1.8), COL_SIGNAL, "M18 68 H82");
+            },
+            2 => {
                 // TV Calib: SVG nested 1px outer vermilion / inner sage testcard + vector circle & crosshair
                 vector.drawSvgPath(buf, pitch, DESK_W, DESK_H, ox, oy, s, fs(1.6), COL_SIGNAL, "M15 21 H85 V79 H15 Z");
                 vector.drawSvgPath(buf, pitch, DESK_W, DESK_H, ox, oy, s, fs(1.6), COL_SAGE, "M20 26 H80 V74 H20 Z");
                 vector.drawCircleAA(buf, pitch, DESK_W, DESK_H, ox + 50 * s, oy + 50 * s, 17 * s, fs(1.5), COL_INK);
                 vector.drawSvgPath(buf, pitch, DESK_W, DESK_H, ox, oy, s, fs(1.3), COL_BORDER, "M50 30 V70 M30 50 H70");
             },
-            2 => {
+            3 => {
                 // Monitor: 4 clean vector core bars (Core 3 in surgical vermilion)
                 vector.drawSvgPath(buf, pitch, DESK_W, DESK_H, ox, oy, s, fs(6.0), COL_INK, "M25 76 V48");
                 vector.drawSvgPath(buf, pitch, DESK_W, DESK_H, ox, oy, s, fs(6.0), COL_BORDER, "M42 76 V36");
@@ -372,7 +380,7 @@ pub const Desktop = struct {
                 vector.drawSvgPath(buf, pitch, DESK_W, DESK_H, ox, oy, s, fs(6.0), COL_SIGNAL, "M76 76 V22");
                 vector.drawSvgPath(buf, pitch, DESK_W, DESK_H, ox, oy, s, fs(1.4), COL_BORDER_DIM, "M15 80 H85");
             },
-            3 => {
+            4 => {
                 // Exploit Test: Anti-aliased SVG precision reticle + vermilion target dot
                 vector.drawCircleAA(buf, pitch, DESK_W, DESK_H, ox + 50 * s, oy + 50 * s, 26 * s, sw, COL_BORDER);
                 vector.drawSvgPath(buf, pitch, DESK_W, DESK_H, ox, oy, s, sw, COL_INK, "M50 14 V38 M50 62 V86 M14 50 H38 M62 50 H86");
@@ -848,20 +856,21 @@ pub const Desktop = struct {
     fn activateIcon(self: *Desktop, icon_id: u8) AppChoice {
         return switch (icon_id) {
             0 => .launch_nexus7,
-            1 => .launch_testcard,
-            2 => {
+            1 => .launch_js_nexus7,
+            2 => .launch_testcard,
+            3 => {
                 self.win_sys.visible = true;
                 self.bringToFront(1);
                 self.dirty = true;
                 return .none;
             },
-            3 => {
+            4 => {
                 self.last_spawn_pid = app_loader.launchRogueExploitTest();
                 self.win_sys.visible = true;
                 self.dirty = true;
                 return .none;
             },
-            4 => .reboot_rover,
+            5 => .reboot_rover,
             else => .none,
         };
     }
@@ -1040,6 +1049,8 @@ pub const Desktop = struct {
                     return .launch_testcard;
                 } else if (mx >= top_items[5].x0 - sc(16) and mx < top_items[5].x1 + sc(16)) {
                     return .launch_nexus7;
+                } else if (mx >= top_items[6].x0 - sc(16) and mx < top_items[6].x1 + sc(16)) {
+                    return .launch_js_nexus7;
                 }
                 return .none;
             }

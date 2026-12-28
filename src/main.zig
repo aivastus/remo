@@ -21,7 +21,7 @@ const fat32 = @import("fat32.zig");
 const remoxfs = @import("remoxfs.zig");
 const multikernel = @import("multikernel.zig");
 
-const OsMode = enum { desktop, nexus7, testcard };
+const OsMode = enum { desktop, nexus7, js_nexus7, testcard };
 
 // Static in-place Nexus 7 engine & 4:3 480x360 render buffer (zero heap!)
 var demo_engine: engine.DemoEngine = undefined;
@@ -106,6 +106,7 @@ noinline fn runOsModeLoop(initial: OsMode) noreturn {
             .desktop => runDesktopLoop(&g_cal, &g_stats, g_board_name, g_cpu_name, g_core_mhz, g_ram_mb),
             .testcard => runTestCardLoop(&g_cal, &g_stats),
             .nexus7 => runNexus7Loop(&g_cal, &g_stats),
+            .js_nexus7 => runJsNexus7Loop(&g_cal, &g_stats),
         };
     }
 }
@@ -482,6 +483,7 @@ noinline fn runDesktopLoop(
             switch (desk.handleHid(hid, cal)) {
                 .none => {},
                 .launch_nexus7 => return .nexus7,
+                .launch_js_nexus7 => return .js_nexus7,
                 .launch_testcard => return .testcard,
                 .reboot_rover => doReboot(),
             }
@@ -496,6 +498,7 @@ noinline fn runDesktopLoop(
             .set_app => |m| switch (m) {
                 1 => return .nexus7,
                 2 => return .testcard,
+                3 => return .js_nexus7,
                 else => {},
             },
             .set_testcard => |on| if (on) return .testcard,
@@ -748,6 +751,7 @@ noinline fn runNexus7Loop(cal: *testcard.CalibRect, stats: *net_mod.LiveStats) O
                 .set_app => |m| switch (m) {
                     0 => return .desktop,
                     2 => return .testcard,
+                    3 => return .js_nexus7,
                     else => {},
                 },
                 .set_testcard => |on| if (on) return .testcard,
@@ -821,6 +825,167 @@ noinline fn runNexus7Loop(cal: *testcard.CalibRect, stats: *net_mod.LiveStats) O
             }
             syncFbStats(stats, fb, cur_page);
             stats.blt_us = @intCast(hw.nowUs() -% b0_us);
+        }
+
+        fps_frames += 1;
+        const now_fps = hw.nowUs();
+        const win_dt = now_fps -% fps_window_us;
+        if (win_dt >= 1_000_000) {
+            stats.fps_x10 = @intCast((@as(u64, fps_frames) * 10_000_000) / win_dt);
+            fps_frames = 0;
+            fps_window_us = now_fps;
+        }
+    }
+}
+
+/// Mode 4: Pure ES2023 JavaScript Nexus 7 (16:9 Widescreen 424x256 via QuickJS + wide_bg_wings.js + 44.1kHz HDMI Audio!)
+noinline fn runJsNexus7Loop(cal: *testcard.CalibRect, stats: *net_mod.LiveStats) OsMode {
+    if (!hw.IS_ARMV7) return .desktop;
+
+    // 442x268 framebuffer -> calibrated active 424x256 1:1 edge-to-edge 16:9 hardware-scaled to 1080p!
+    const JS_FB_W: u32 = 442;
+    const JS_FB_H: u32 = 268;
+    const fb = mailbox.initFramebuffer(JS_FB_W, JS_FB_H, true);
+    if (!fb.ok) return .desktop;
+    const pitch_u32: usize = @as(usize, fb.pitch) / 4;
+    const double_buf = (fb.virt_height >= fb.height * 2);
+
+    console_mod.fillRect(fb.backBuffer(0), pitch_u32, fb.width, fb.height, 0, 0, fb.width, fb.height, 0xFF00_0000);
+    if (double_buf) {
+        console_mod.fillRect(fb.backBuffer(1), pitch_u32, fb.width, fb.height, 0, 0, fb.width, fb.height, 0xFF00_0000);
+    }
+    const pad_x: u32 = @intCast(@min(@divTrunc(cal.left * @as(i32, JS_FB_W), @max(@as(i32, @intCast(cal.fb_w)), 1)), 18));
+    const pad_y: u32 = @intCast(@min(@divTrunc(cal.top * @as(i32, JS_FB_H), @max(@as(i32, @intCast(cal.fb_h)), 1)), 12));
+
+    console_mod.drawStringProp(@ptrFromInt(fb.arm_addr), pitch_u32, fb.width, fb.height, @intCast(pad_x + 12), @intCast(pad_y + 12), "BOOTING ES2023 JAVASCRIPT NEXUS 7 (QUICKJS 16:9 WIDE)...", 0xFFEB_EBEB, 1);
+    hw.dsb();
+
+    multikernel.beat(0);
+    var err_buf: [192]u8 = @splat(0);
+    if (!js_runtime.bootJsNexus7(&err_buf)) {
+        log_mod.logFmt("JS-NEXUS7 boot error: {s}", .{std.mem.sliceTo(&err_buf, 0)});
+        return .desktop;
+    }
+
+    js_runtime.bindJsNexus7Fb(fb.arm_addr, fb.width, fb.height, fb.virt_height, fb.pitch, pad_x, pad_y);
+    demo_engine.initInPlace();
+    stats.paused = false;
+    stats.testcard_on = false;
+    stats.wide_on = true;
+    stats.hud_on = true;
+    stats.stage_label = "JS-NEXUS7 (QuickJS ES2023 16:9)";
+    log_mod.logFmt("Launched ES2023 JS Nexus 7 (QuickJS 424x256 16:9 wide + 44.1kHz HDMI audio!)", .{});
+
+    var fps_window_us: u64 = hw.nowUs();
+    var fps_frames: u32 = 0;
+    var last_tick_us: u64 = fps_window_us;
+    var exit_taps: u8 = 0;
+    var last_tap_us: u64 = 0;
+    var both_btns_down = false;
+    var lbl_buf: [96]u8 = @splat(0);
+    var hud_buf: [96]u8 = undefined;
+
+    while (true) {
+        multikernel.beat(0);
+
+        if (audio_dev.active) {
+            audio_dev.pumpEngine(&demo_engine, mixEngineAudio);
+        }
+
+        // Advance native audio-locked syncWord at 50 Hz PAL rate so JS stays locked to HDMI music!
+        const now_t = hw.nowUs();
+        if (!audio_dev.active and (now_t -% last_tick_us) >= 20_000) {
+            last_tick_us = now_t;
+            demo_engine.mixAudio(&silent_audio_step_buf);
+        }
+        const sw: u32 = demo_engine.syncWord();
+
+        if (stats.hud_on) {
+            const htxt = std.fmt.bufPrint(&hud_buf, "JS-NEXUS7 ES2023 16:9 | {d}.{d} FPS | SW=${X:0>4} | 5xESC", .{
+                stats.fps_x10 / 10, stats.fps_x10 % 10, sw,
+            }) catch hud_buf[0..0];
+            js_runtime.setJsHudText(htxt);
+        } else {
+            js_runtime.setJsHudText("");
+        }
+
+        const r0 = hw.nowUs();
+        const stage_lbl = js_runtime.stepJsNexus7Frame(sw, &lbl_buf);
+        const r1 = hw.nowUs();
+        stats.ren_us = @intCast(r1 -% r0);
+        stats.sync_word = @truncate(sw);
+        stats.vbl +%= 1;
+        if (stage_lbl.len > 0) stats.stage_label = stage_lbl;
+        stats.fb_base_addr = fb.arm_addr;
+        stats.fb_arm_addr = js_runtime.currentJsPageAddr();
+        stats.fb_width = fb.width;
+        stats.fb_height = fb.height;
+        stats.fb_virt_height = fb.virt_height;
+        stats.fb_pitch = fb.pitch;
+        multikernel.publishFb(stats.fb_arm_addr, fb.width, fb.height, fb.pitch);
+
+        if (audio_dev.active) {
+            audio_dev.pumpEngine(&demo_engine, mixEngineAudio);
+        }
+
+        // Poll USB HID (5x ESC or 5x L+R exits cleanly, H toggles HUD, 1..9/0/Q..I jump scenes!)
+        const now_p = hw.nowUs();
+        if (exit_taps > 0 and (now_p -% last_tap_us) > 2_500_000) exit_taps = 0;
+        const hid = net_stack.eth.pollHid();
+        if (hid.has_event) {
+            const both_now = (hid.mouse_buttons & 3) == 3;
+            if (both_now and !both_btns_down) {
+                exit_taps += 1;
+                last_tap_us = now_p;
+                if (exit_taps >= 5) return .desktop;
+            }
+            both_btns_down = both_now;
+
+            if (hid.key_pressed == 0x29) {
+                exit_taps += 1;
+                last_tap_us = now_p;
+                if (exit_taps >= 5) return .desktop;
+            } else if (hid.key_pressed != 0) {
+                switch (hid.key_pressed) {
+                    0x0B => stats.hud_on = !stats.hud_on,
+                    0x1E => jumpStageByNumber(&demo_engine, 1),
+                    0x1F => jumpStageByNumber(&demo_engine, 2),
+                    0x20 => jumpStageByNumber(&demo_engine, 3),
+                    0x21 => jumpStageByNumber(&demo_engine, 4),
+                    0x22 => jumpStageByNumber(&demo_engine, 5),
+                    0x23 => jumpStageByNumber(&demo_engine, 6),
+                    0x24 => jumpStageByNumber(&demo_engine, 7),
+                    0x25 => jumpStageByNumber(&demo_engine, 8),
+                    0x26 => jumpStageByNumber(&demo_engine, 9),
+                    0x27 => jumpStageByNumber(&demo_engine, 10),
+                    0x14 => jumpStageByNumber(&demo_engine, 11),
+                    0x1A => jumpStageByNumber(&demo_engine, 12),
+                    0x08 => jumpStageByNumber(&demo_engine, 13),
+                    0x15 => jumpStageByNumber(&demo_engine, 14),
+                    0x17 => jumpStageByNumber(&demo_engine, 15),
+                    0x1C => jumpStageByNumber(&demo_engine, 16),
+                    0x18 => jumpStageByNumber(&demo_engine, 17),
+                    0x0C => jumpStageByNumber(&demo_engine, 18),
+                    else => {},
+                }
+            }
+        }
+
+        const act = net_stack.poll(stats);
+        switch (act) {
+            .none => {},
+            .jump_stage => |st| jumpStageByNumber(&demo_engine, st),
+            .set_app => |m| switch (m) {
+                0 => return .desktop,
+                1 => return .nexus7,
+                2 => return .testcard,
+                else => {},
+            },
+            .set_testcard => |on| if (on) return .testcard,
+            .reboot => doReboot(),
+            .crash_core0 => panic("Core 0 Panic inside JS Nexus 7 (OS-3 Self-Heal!)", null, null),
+            .exec_hotload => |sz| doHotload(sz),
+            else => {},
         }
 
         fps_frames += 1;

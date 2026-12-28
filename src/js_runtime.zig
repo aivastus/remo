@@ -11,6 +11,8 @@ const sched = @import("sched.zig");
 const smp = @import("smp.zig");
 const remoxfs = @import("remoxfs.zig");
 const log_mod = @import("log.zig");
+const multikernel = @import("multikernel.zig");
+const n7_assets = @import("n7_assets");
 
 // Force inclusion of freestanding C libc symbols on ARMv7
 comptime {
@@ -21,6 +23,8 @@ comptime {
 
 extern fn remox_qjs_init() callconv(.c) c_int;
 extern fn remox_qjs_eval(code: [*]const u8, code_len: u32, out_buf: [*]u8, out_cap: u32) callconv(.c) c_int;
+extern fn remox_qjs_n7_boot(engine_src: [*]const u8, engine_len: u32, err_buf: [*]u8, err_cap: u32) callconv(.c) c_int;
+extern fn remox_qjs_n7_frame(sync_word: u32, lbl_buf: [*]u8, lbl_cap: u32) callconv(.c) c_int;
 
 // Live stdout capture buffer during a JS eval call (returned straight to `./tools/remo.py js`)
 var cap_buf: [1024]u8 = undefined;
@@ -35,6 +39,113 @@ var gfx_fb_pitch: u32 = 960 * 4;
 var gfx_num_pages: u32 = 1;
 var gfx_page: u32 = 0;
 var gfx_use_shadow: bool = false;
+var gfx_pad_x: u32 = 0;
+var gfx_pad_y: u32 = 0;
+var gfx_hud_text: [96]u8 = @splat(0);
+var gfx_hud_len: usize = 0;
+
+pub fn bindJsNexus7Fb(base_addr: usize, w: u32, h: u32, virt_h: u32, pitch: u32, pad_x: u32, pad_y: u32) void {
+    gfx_fb_base = base_addr;
+    gfx_fb_addr = base_addr;
+    gfx_fb_w = w;
+    gfx_fb_h = h;
+    gfx_fb_pitch = pitch;
+    gfx_num_pages = if (base_addr != 0 and h > 0) @min(@max(virt_h / h, 1), 2) else 1;
+    gfx_page = 0;
+    gfx_use_shadow = false;
+    gfx_pad_x = pad_x;
+    gfx_pad_y = pad_y;
+}
+
+pub fn setJsHudText(txt: []const u8) void {
+    const n = @min(txt.len, gfx_hud_text.len);
+    @memcpy(gfx_hud_text[0..n], txt[0..n]);
+    gfx_hud_len = n;
+}
+
+pub fn currentJsPageAddr() usize {
+    return gfx_fb_base + @as(usize, gfx_page) * @as(usize, gfx_fb_h) * @as(usize, gfx_fb_pitch);
+}
+
+export fn remox_js_beat() callconv(.c) void {
+    multikernel.beat(0);
+}
+
+export fn remox_js_find_asset(name: [*]const u8, name_len: u32, out_len: *u32) callconv(.c) ?[*]const u8 {
+    if (n7_assets.findAsset(name[0..name_len])) |sl| {
+        out_len.* = @intCast(sl.len);
+        return sl.ptr;
+    }
+    out_len.* = 0;
+    return null;
+}
+
+export fn remox_js_asset_count() callconv(.c) u32 {
+    return @intCast(n7_assets.assetCount());
+}
+
+export fn remox_js_asset_name(idx: u32, out_len: *u32) callconv(.c) ?[*]const u8 {
+    if (idx >= n7_assets.assetCount()) {
+        out_len.* = 0;
+        return null;
+    }
+    const s = n7_assets.assetNameAt(idx);
+    out_len.* = @intCast(s.len);
+    return s.ptr;
+}
+
+/// Zero-copy ABGR -> ARGB 1:1 blit from QuickJS Uint32Array into off-screen double-buffer page + flip!
+export fn remox_js_gfx_blit_abgr(src: [*]const u32, src_len: u32, src_w: u32, src_h: u32) callconv(.c) void {
+    if (gfx_fb_base == 0 or src_w == 0 or src_h == 0) return;
+    if (@as(u64, src_w) * @as(u64, src_h) > src_len) return;
+
+    const next_page: u32 = if (gfx_num_pages > 1) (gfx_page + 1) % gfx_num_pages else 0;
+    const page_addr = gfx_fb_base + @as(usize, next_page) * @as(usize, gfx_fb_h) * @as(usize, gfx_fb_pitch);
+    const fb_dst: [*]u32 = @ptrFromInt(page_addr);
+    const fb_p32: usize = @as(usize, gfx_fb_pitch) / 4;
+
+    const copy_w: usize = @min(src_w, if (gfx_fb_w > gfx_pad_x) gfx_fb_w - gfx_pad_x else 0);
+    const copy_h: usize = @min(src_h, if (gfx_fb_h > gfx_pad_y) gfx_fb_h - gfx_pad_y else 0);
+
+    var y: usize = 0;
+    while (y < copy_h) : (y += 1) {
+        const srow = src + y * @as(usize, src_w);
+        const drow = fb_dst + (y + gfx_pad_y) * fb_p32 + gfx_pad_x;
+        var x: usize = 0;
+        while (x < copy_w) : (x += 1) {
+            const p = srow[x]; // 0xAABBGGRR -> 0xFFRRGGBB
+            drow[x] = 0xFF00_0000 | ((p & 0x0000_00FF) << 16) | (p & 0x0000_FF00) | ((p >> 16) & 0x0000_00FF);
+        }
+    }
+
+    if (gfx_hud_len > 0) {
+        const dst_vol: [*]volatile u32 = @ptrFromInt(page_addr);
+        console_mod.fillRect(dst_vol, fb_p32, gfx_fb_w, gfx_fb_h, gfx_pad_x + 4, gfx_pad_y + 4, @min(gfx_hud_len * 6 + 10, copy_w - 8), 11, 0xFF00_0000);
+        console_mod.drawStringProp(fb_dst, fb_p32, gfx_fb_w, gfx_fb_h, @intCast(gfx_pad_x + 8), @intCast(gfx_pad_y + 6), gfx_hud_text[0..gfx_hud_len], 0xFFEB_EBEB, 1);
+    }
+
+    hw.dsb();
+    if (gfx_num_pages > 1) {
+        gfx_page = next_page;
+        _ = mailbox.setVirtualOffset(0, gfx_page * gfx_fb_h);
+    }
+}
+
+pub fn bootJsNexus7(err_out: []u8) bool {
+    if (!hw.IS_ARMV7) return false;
+    const src = n7_assets.JS_ENGINE_SRC;
+    const rc = remox_qjs_n7_boot(src.ptr, @intCast(src.len), err_out.ptr, @intCast(err_out.len));
+    return rc == 0;
+}
+
+pub fn stepJsNexus7Frame(sync_word: u32, lbl_out: []u8) []const u8 {
+    if (!hw.IS_ARMV7) return "ARMv7 required";
+    lbl_out[0] = 0;
+    _ = remox_qjs_n7_frame(sync_word, lbl_out.ptr, @intCast(lbl_out.len));
+    var n: usize = 0;
+    while (n < lbl_out.len and lbl_out[n] != 0) : (n += 1) {}
+    return lbl_out[0..n];
+}
 
 pub fn bindFramebuffer(base_addr: usize, cur_addr: usize, w: u32, h: u32, virt_h: u32, pitch: u32) void {
     gfx_fb_base = if (base_addr != 0) base_addr else cur_addr;

@@ -212,9 +212,14 @@ pub fn execute(cmdline: []const u8, ctx: *const ShellCtx, out: []u8) ShellResult
 
     if (std.mem.eql(u8, cmd, "app")) {
         if (std.mem.eql(u8, rest, "desktop")) return .{ .text = copyOut(out, "Switching to REMO Desktop\n"), .effect = .{ .set_app = 0 } };
-        if (std.mem.eql(u8, rest, "nexus7")) return .{ .text = copyOut(out, "Launching Nexus 7\n"), .effect = .{ .set_app = 1 } };
+        if (std.mem.eql(u8, rest, "nexus7")) return .{ .text = copyOut(out, "Launching Nexus 7 (Native Zig)\n"), .effect = .{ .set_app = 1 } };
         if (std.mem.eql(u8, rest, "testcard")) return .{ .text = copyOut(out, "Launching Broadcast Test Card\n"), .effect = .{ .set_app = 2 } };
-        return .{ .text = copyOut(out, "Usage: app <desktop|nexus7|testcard>\n") };
+        if (std.mem.eql(u8, rest, "js-nexus7") or std.mem.eql(u8, rest, "js")) return .{ .text = copyOut(out, "Launching Nexus 7 (ES2023 QuickJS 16:9 Widescreen!)\n"), .effect = .{ .set_app = 3 } };
+        return .{ .text = copyOut(out, "Usage: app <desktop|nexus7|js-nexus7|testcard>\n") };
+    }
+
+    if (std.mem.eql(u8, cmd, "js-nexus7")) {
+        return .{ .text = copyOut(out, "Launching Nexus 7 (ES2023 QuickJS 16:9 Widescreen!)\n"), .effect = .{ .set_app = 3 } };
     }
 
     const s = std.fmt.bufPrint(out, "Unknown command '{s}' (try `help`)\n", .{cmd}) catch out[0..0];

@@ -174,6 +174,15 @@ extern int32_t remox_js_fs_ls(char *buf, uint32_t cap);
 extern int32_t remox_js_fs_read(const char *name, uint32_t name_len, char *buf, uint32_t cap);
 extern int32_t remox_js_fs_write(const char *name, uint32_t name_len, const char *data, uint32_t data_len);
 extern int32_t remox_js_fs_rm(const char *name, uint32_t name_len);
+extern const uint8_t *remox_js_find_asset(const char *name, uint32_t name_len, uint32_t *out_len);
+extern uint32_t remox_js_asset_count(void);
+extern const char *remox_js_asset_name(uint32_t idx, uint32_t *out_len);
+extern void remox_js_beat(void);
+extern void remox_js_gfx_blit_abgr(const uint32_t *src, uint32_t src_len, uint32_t w, uint32_t h);
+
+static void noop_ab_free(JSRuntime *rt, void *opaque, void *ptr) {
+    (void)rt; (void)opaque; (void)ptr;
+}
 
 static JSValue js_console_log(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
     (void)this_val;
@@ -259,6 +268,65 @@ static JSValue js_gfx_flip(JSContext *ctx, JSValueConst this_val, int argc, JSVa
     return JS_UNDEFINED;
 }
 
+static JSValue js_gfx_blit_abgr(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
+    (void)this_val;
+    if (argc < 3) return JS_UNDEFINED;
+    uint32_t w = 0, h = 0;
+    JS_ToUint32(ctx, &w, argv[1]);
+    JS_ToUint32(ctx, &h, argv[2]);
+    size_t byte_off = 0, byte_len = 0, bpe = 0;
+    JSValue ab = JS_GetTypedArrayBuffer(ctx, argv[0], &byte_off, &byte_len, &bpe);
+    if (JS_IsException(ab)) return ab;
+    size_t ab_size = 0;
+    uint8_t *raw = JS_GetArrayBuffer(ctx, &ab_size, ab);
+    if (raw && byte_off + byte_len <= ab_size) {
+        remox_js_gfx_blit_abgr((const uint32_t *)(raw + byte_off), (uint32_t)(byte_len / 4), w, h);
+    }
+    JS_FreeValue(ctx, ab);
+    return JS_UNDEFINED;
+}
+
+static JSValue js_remox_beat(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
+    (void)ctx; (void)this_val; (void)argc; (void)argv;
+    remox_js_beat();
+    return JS_UNDEFINED;
+}
+
+static JSValue js_remox_asset(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
+    (void)this_val;
+    if (argc < 1) return JS_NULL;
+    size_t nlen = 0;
+    const char *name = JS_ToCStringLen(ctx, &nlen, argv[0]);
+    if (!name) return JS_NULL;
+    uint32_t dlen = 0;
+    const uint8_t *data = remox_js_find_asset(name, (uint32_t)nlen, &dlen);
+    JS_FreeCString(ctx, name);
+    if (!data) return JS_NULL;
+    JSValue ab = JS_NewArrayBuffer(ctx, (uint8_t *)data, (size_t)dlen, noop_ab_free, NULL, 0);
+    if (JS_IsException(ab)) return ab;
+    JSValue global = JS_GetGlobalObject(ctx);
+    JSValue u8_ctor = JS_GetPropertyStr(ctx, global, "Uint8Array");
+    JSValue arr = JS_CallConstructor(ctx, u8_ctor, 1, &ab);
+    JS_FreeValue(ctx, u8_ctor);
+    JS_FreeValue(ctx, global);
+    JS_FreeValue(ctx, ab);
+    return arr;
+}
+
+static JSValue js_remox_asset_names(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
+    (void)this_val; (void)argc; (void)argv;
+    uint32_t cnt = remox_js_asset_count();
+    JSValue arr = JS_NewArray(ctx);
+    for (uint32_t i = 0; i < cnt; i++) {
+        uint32_t nlen = 0;
+        const char *name = remox_js_asset_name(i, &nlen);
+        if (name) {
+            JS_SetPropertyUint32(ctx, arr, i, JS_NewStringLen(ctx, name, (size_t)nlen));
+        }
+    }
+    return arr;
+}
+
 static JSValue js_fs_ls(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
     (void)this_val; (void)argc; (void)argv;
     char *buf = (char *)malloc(2048);
@@ -331,12 +399,15 @@ int remox_qjs_init(void) {
     JS_SetPropertyStr(g_ctx, con, "log", JS_NewCFunction(g_ctx, js_console_log, "log", 1));
     JS_SetPropertyStr(g_ctx, global, "console", con);
 
-    // remox.* POSIX/SMP host object
+    // remox.* POSIX/SMP/Asset host object
     JSValue rx = JS_NewObject(g_ctx);
     JS_SetPropertyStr(g_ctx, rx, "pid", JS_NewCFunction(g_ctx, js_remox_pid, "pid", 0));
     JS_SetPropertyStr(g_ctx, rx, "cpu", JS_NewCFunction(g_ctx, js_remox_cpu, "cpu", 0));
     JS_SetPropertyStr(g_ctx, rx, "nowMs", JS_NewCFunction(g_ctx, js_remox_now_ms, "nowMs", 0));
     JS_SetPropertyStr(g_ctx, rx, "sleep", JS_NewCFunction(g_ctx, js_remox_sleep, "sleep", 1));
+    JS_SetPropertyStr(g_ctx, rx, "beat", JS_NewCFunction(g_ctx, js_remox_beat, "beat", 0));
+    JS_SetPropertyStr(g_ctx, rx, "asset", JS_NewCFunction(g_ctx, js_remox_asset, "asset", 1));
+    JS_SetPropertyStr(g_ctx, rx, "assetNames", JS_NewCFunction(g_ctx, js_remox_asset_names, "assetNames", 0));
     JS_SetPropertyStr(g_ctx, global, "remox", rx);
 
     // gfx.* direct bare-metal framebuffer graphics!
@@ -345,6 +416,7 @@ int remox_qjs_init(void) {
     JS_SetPropertyStr(g_ctx, gfx, "rect", JS_NewCFunction(g_ctx, js_gfx_rect, "rect", 5));
     JS_SetPropertyStr(g_ctx, gfx, "text", JS_NewCFunction(g_ctx, js_gfx_text, "text", 4));
     JS_SetPropertyStr(g_ctx, gfx, "flip", JS_NewCFunction(g_ctx, js_gfx_flip, "flip", 0));
+    JS_SetPropertyStr(g_ctx, gfx, "blitAbgr", JS_NewCFunction(g_ctx, js_gfx_blit_abgr, "blitAbgr", 3));
     JS_SetPropertyStr(g_ctx, gfx, "width", JS_NewUint32(g_ctx, remox_js_gfx_width()));
     JS_SetPropertyStr(g_ctx, gfx, "height", JS_NewUint32(g_ctx, remox_js_gfx_height()));
     JS_SetPropertyStr(g_ctx, global, "gfx", gfx);
@@ -394,4 +466,104 @@ int remox_qjs_eval(const char *code, uint32_t code_len, char *out_buf, uint32_t 
     }
     JS_FreeValue(g_ctx, val);
     return rc;
+}
+
+static JSValue g_n7_frame_fn = JS_UNDEFINED;
+static int g_n7_ready = 0;
+
+/// Load & initialize the real ES2023 Nexus 7 JS DemoEngine once (zero-copy ROM assets, 16:9 widescreen)!
+int remox_qjs_n7_boot(const char *engine_src, uint32_t engine_len, char *err_buf, uint32_t err_cap) {
+    if (!remox_qjs_init()) return -1;
+    remox_js_beat();
+    if (!g_n7_ready) {
+        char *copy = (char *)malloc((size_t)engine_len + 1);
+        if (!copy) {
+            snprintf(err_buf, err_cap, "JS OOM loading nexus7_engine.js");
+            return -1;
+        }
+        memcpy(copy, engine_src, engine_len);
+        copy[engine_len] = '\0';
+        remox_js_beat();
+        JSValue ev = JS_Eval(g_ctx, copy, (size_t)engine_len, "nexus7_engine.js", JS_EVAL_TYPE_GLOBAL);
+        free(copy);
+        remox_js_beat();
+        if (JS_IsException(ev)) {
+            JSValue exc = JS_GetException(g_ctx);
+            const char *es = JS_ToCString(g_ctx, exc);
+            snprintf(err_buf, err_cap, "JS Engine Load Err: %s", es ? es : "?");
+            if (es) JS_FreeCString(g_ctx, es);
+            JS_FreeValue(g_ctx, exc);
+            JS_FreeValue(g_ctx, ev);
+            return -1;
+        }
+        JS_FreeValue(g_ctx, ev);
+
+        static const char *BOOT_JS =
+            "(function(){\n"
+            "  var names = remox.assetNames();\n"
+            "  var assets = {};\n"
+            "  for (var i = 0; i < names.length; i++) assets[names[i]] = remox.asset(names[i]);\n"
+            "  remox.beat();\n"
+            "  var eng = new Nexus7Engine.DemoEngine(assets, 44100);\n"
+            "  eng.setWidescreenHint(true);\n"
+            "  globalThis.__n7_eng = eng;\n"
+            "  globalThis.__n7_fb = new Uint32Array(424 * 256);\n"
+            "  globalThis.__n7_step = function(sw) {\n"
+            "    eng.stepVbl(sw);\n"
+            "    eng.render(globalThis.__n7_fb, 424, 256, 0);\n"
+            "    gfx.blitAbgr(globalThis.__n7_fb, 424, 256);\n"
+            "    return eng.activePartLabel();\n"
+            "  };\n"
+            "  globalThis.__n7_reset = function() {\n"
+            "    eng.reset();\n"
+            "    eng.setWidescreenHint(true);\n"
+            "  };\n"
+            "})();";
+        JSValue bv = JS_Eval(g_ctx, BOOT_JS, strlen(BOOT_JS), "n7_boot.js", JS_EVAL_TYPE_GLOBAL);
+        remox_js_beat();
+        if (JS_IsException(bv)) {
+            JSValue exc = JS_GetException(g_ctx);
+            const char *es = JS_ToCString(g_ctx, exc);
+            snprintf(err_buf, err_cap, "JS Boot Err: %s", es ? es : "?");
+            if (es) JS_FreeCString(g_ctx, es);
+            JS_FreeValue(g_ctx, exc);
+            JS_FreeValue(g_ctx, bv);
+            return -1;
+        }
+        JS_FreeValue(g_ctx, bv);
+
+        JSValue global = JS_GetGlobalObject(g_ctx);
+        g_n7_frame_fn = JS_GetPropertyStr(g_ctx, global, "__n7_step");
+        JS_FreeValue(g_ctx, global);
+        g_n7_ready = 1;
+    } else {
+        static const char *RST_JS = "if (globalThis.__n7_reset) globalThis.__n7_reset();";
+        JSValue rv = JS_Eval(g_ctx, RST_JS, strlen(RST_JS), "n7_rst.js", JS_EVAL_TYPE_GLOBAL);
+        JS_FreeValue(g_ctx, rv);
+    }
+    return 0;
+}
+
+/// Execute one JS Nexus 7 frame (zero eval overhead — direct JS_Call!)
+int remox_qjs_n7_frame(uint32_t sync_word, char *lbl_buf, uint32_t lbl_cap) {
+    if (!g_n7_ready || !g_ctx) return -1;
+    JSValue arg = JS_NewUint32(g_ctx, sync_word);
+    JSValue res = JS_Call(g_ctx, g_n7_frame_fn, JS_UNDEFINED, 1, &arg);
+    JS_FreeValue(g_ctx, arg);
+    if (JS_IsException(res)) {
+        JSValue exc = JS_GetException(g_ctx);
+        const char *es = JS_ToCString(g_ctx, exc);
+        snprintf(lbl_buf, lbl_cap, "JS ERR: %s", es ? es : "?");
+        if (es) JS_FreeCString(g_ctx, es);
+        JS_FreeValue(g_ctx, exc);
+        JS_FreeValue(g_ctx, res);
+        return -1;
+    }
+    const char *s = JS_ToCString(g_ctx, res);
+    if (s) {
+        snprintf(lbl_buf, lbl_cap, "%s", s);
+        JS_FreeCString(g_ctx, s);
+    }
+    JS_FreeValue(g_ctx, res);
+    return 0;
 }
