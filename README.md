@@ -1,39 +1,43 @@
-# REMO / REMOX — Bare-Metal Multicore Zig Operating System for Raspberry Pi
+# REMO / REMOX — Bare-Metal 16-Core Zig Operating System for Raspberry Pi
 
 > *"Remote T-Rex. Eats Raspberries."* 🦖🍓
 
-A zero-Linux, zero-libc, freestanding **Zig** operating system for **Raspberry Pi 1 / Zero / 2 / 3** (BCM2835 / BCM2836 / BCM2837), built in one wild Sunday night hack to boot straight from silicon into:
+A zero-Linux, zero-libc, zero-OpenGL, freestanding **Zig (0.17)** operating system for **Raspberry Pi 1 / Zero / 2 / 3** (BCM2835 / BCM2836 / BCM2837), driving all **4 ARM Cortex-A7 CPU cores + 12 VideoCore IV 3D GPU QPU cores (192 SIMD lanes) + Hardware Video Scaler (HVS) + BCM DMA** directly from bare metal:
 
-- **Bare-Metal QuickJS ES2023 Engine** ([js_runtime.zig](src/js_runtime.zig), [js_libc.zig](src/js_libc.zig)) — Fabrice Bellard's full ES2023 JavaScript engine compiled freestanding into ARMv7 with a 32 MB coalescing heap and pure-Zig IEEE-754 `math.h` (zero Linux, zero glibc!), exposing `console.log`, `remox.*` (POSIX/SMP), and `gfx.*` (direct framebuffer) over live Ethernet (`./tools/remo.py js "..."`).
-- **REX Language (`.rex`) & JavaScript EBT ("Early Before Translation") Native ARMv7 Compiler** ([tools/rexc.py](tools/rexc.py)) — Compiles `.rex` or `.js` programs ahead-of-time into ~1.4 KB position-independent Cortex-A7 `-O3` `.rapp` binaries with genuine `SVC #0` syscalls and hot-deploys them live in **17–18 ms** (`32.5×` single-core / `97.5×` 3-core SMP speedup vs interpreted QuickJS on `primes < 250k`!).
-- **OSDI '26 Research Trio Built In** — **Blink** (exact 1 MHz microsecond CPU accounting with zero tick-sampling bias), **Xkernel** (live kernel tunability: `./tools/remo.py tune quantum_ms 2`), and **kSTEP** (deterministic 64-event multicore context-switch trace ring: `./tools/remo.py trace`).
-- **4-Core BCM2836 SMP & Preemptive Process Scheduler (REMOX v1.0+)** — Wakes all 4 physical Cortex-A7 cores via BCM2836 Local Mailboxes, enables shared L1/L2 coherency (`ACTLR.SMP=1`), ARMv7 `LDREX`/`STREX` hardware spinlocks, and a **preemptive Round-Robin scheduler** saving full GPR + all 32 NEON (`d0..d31`) registers.
-- **Genuine ARM EABI `SVC #0` POSIX Syscalls** — `write`, `getpid`, `sched_getcpu`, `usleep`, `sched_yield`, `clock_us`, and `exit` dispatched through a real `VBAR` ARMv7 exception vector table (with fault-isolation handlers for Data/Prefetch Abort & Undef).
-- **Independent Live-Updatable `.rapp` Applications (~17 ms, Zero Reboot!)** — Position-independent ARMv7 `.rapp` binaries (`posix_hello.rapp`, `smp_stress.rapp`) upload over Ethernet UDP, verify CRC32, flush D/I caches (`DCCMVAC` + `ICIALLUIS`), register into the RAM App Registry, and spawn across Cores 1–3 as live scheduled processes without rebooting or dropping DHCP/USB/HDMI.
-- **REMOX Desktop GUI** (`960×540` — 2×2 integer scale to 1080p, 4×4 to 4K) — Original Xerox PARC / HCI-inspired windowing system with a flicker-free cached-RAM compositor + 50 Hz VSync flip pacing, Fitts's Law infinite-edge top bar, draggable paper-white windows, 48×48 procedural pixel-art icons, clickable live `.rapp` launch chips, and a **Live 4-Core SMP CPU Meter & Process Table**.
-- **Andromeda's *Nexus 7* (1994 Amiga AGA Demo)** — Powered by the sibling clean-room Zig engine (`../nexus7`), running at **locked 50.0 FPS** (`1080p50` PAL 1:1 refresh) with pure OLED-black 4:3 pillars and a **5-tap accidental-exit guard** (`5× ESC` or `5× L+R mouse click` returns cleanly to Desktop).
-- **Direct Bare-Metal HDMI Audio** — No Linux, no ALSA, no VCHIQ! Drives BCM283x `HDMI` + `HD` MAI hardware registers, CEA-861 Audio InfoFrame, CRP `N/CTS` clock regeneration (`165,000` @ `148.5 MHz` pixel clock), IEC958 stereo framing, and 4-chunk cyclic BCM DMA (`DREQ 17`) at 44.1 kHz stereo.
-- **Native `1920×1080` Broadcast TV Calibration Test Card** — Double-buffered Philips PM5544 / SMPTE-inspired calibration screen with a **1-pixel GREEN inner border**, **3 px OLED black isolation moat**, **FULL BRIGHT RED out-of-picture fill**, hover-glowing corner brackets, 2× morphing cursor, **live 8× Corner/Edge Pixel Zoom Loupe**, and `Arrows` (move) / `Shift+Arrows` (resize) / `Tab` (single-edge focus).
-- **Full Bare-Metal USB 2.0 + Ethernet + DHCP + HID Stack** — Synopsys DWC2 Host Controller, LAN9514 5-port USB 2.0 Hub, SMSC9514 Ethernet (async non-blocking Channel 1 RX), DWC2 Split Transactions (`SSPLIT`/`CSPLIT`) for Low/Full-Speed USB HID Boot Keyboard & Mouse (with smooth auto-repeat), ARP responder, DHCP client, and UDP control.
-- **REMO-NET "Mars Rover" Live OS Hot-Reload & Remote Debugging** — Push a freshly compiled `kernel7.img` over Ethernet (CRC32-verified, safe secondary-core high-RAM parking at `0x01F01000`, full `CLIDR` L1+L2 `DCCISW`/`DCISW` cache maintenance, high-RAM trampoline chainload at `0x8000`) protected by a **15-second BCM Hardware Watchdog** that auto-reboots back to the golden SD ROM if an experimental build ever crashes.
+### Highlights (`v2.5.0`)
+- **Bare-Metal Broadcom VideoCore IV 12-QPU Hardware 3D GPU Driver (`1920×1080 @ 60.0 FPS`)** ([v3d.zig](src/v3d.zig)) — Zero Linux, zero Mesa, zero OpenGL, zero DRM! Powers up all **3 slices × 4 QPUs = 12 QPUs (192 SIMD lanes) @ 300 MHz**, builds raw Tile Binning (`CT0`) & Tile Rendering (`CT1`) Control Lists in coherent GPU RAM, runs hand-encoded **64-bit QPU Gouraud fragment shader machine code** directly on the GPU, and renders a specular-lit triple-interlocking 3D torus gyro at **`1920×1080 @ 60.0 FPS`** (`bin=146 µs`, `ren=3.00 ms`), double-buffered and **locked to the BCM2836 HVS hardware VSync beam** (zero tearing!) with an automatic 30 ms GPU stall watchdog.
+- **16-Core Split-Architecture Parallelism** — Every hardware unit runs its own dedicated role simultaneously:
+  - **Core 0 (`OS-0: UI/GFX/NET`)**: V3D control-list submission, native 1080p SVG Vector GUI, HVS VSync, 500 Hz USB HID mouse/keyboard, Ethernet/TCP/IPv6/SSH-2/mDNS.
+  - **Core 1 (`OS-1: 3D-COMPUTE`)**: Asynchronous 3D geometry transforms, diffuse/specular/rim lighting & painter sort into double-buffered coherent GPU vertex ping-pong buffers (`frames == c1_frames`) in parallel with V3D rasterization — plus isolated ARMv7 USR-mode `.rapp` sandbox execution.
+  - **Core 2 (`OS-2: AUDIO-DSP`)**: Dedicated 250 Hz real-time **44.1 kHz HDMI MAI Audio** synthesizer/DMA mixer (zero audio jamming even during heavy CPU/JS workloads!).
+  - **Core 3 (`OS-3: DBG+STREAM`)**: **Immortal Self-Healing Watchdog** + **Live Video Streamer** downscaling the active HDMI framebuffer to `320×180` 16:9 RGB565 in parallel and serving live browser video (`./tools/remo.py stream` -> `http://127.0.0.1:8080/`).
+  - **VideoCore IV (`12 QPUs`)**: Hardware tile-binning & pixel-shading directly into `1920×1080` HDMI scanout RAM.
+- **OS-3 → OS-0 Live Self-Healing Multikernel (Zero-Reboot Crash Recovery)** ([multikernel.zig](src/multikernel.zig)) — Inspired by Barrelfish & Minix 3. On Core 0 panic, data abort, or >4.5 s hang, Core 3 immediately mutes HDMI DMA audio (`emergencyMute()`), snapshots Core 0's live 100 Hz sampled `PC/LR/SP/CPSR`, resurrects Core 0 live onto a fresh stack back into the 1080p Desktop (keeping SSH & Cores 1–2 alive!), and auto-opens the on-screen **`NOTEPAD // CRASHDUMP`** window with the full post-mortem.
+- **Native `1920×1080` Minimalist SVG Vector Desktop & Custom Scalable Sans-Serif Font** ([vector.zig](src/vector.zig), [desktop.zig](src/desktop.zig)) — Pure true-OLED `#000000` black + exact 1 px `#777777` Full HD window frames, zero Win95 `[X]` buttons (minimal hollow 1 px dismiss square), pure SDF anti-aliased SVG vector icons & pointer, custom geometric Sans-Serif vector font (proportional for UI, fixed-width strictly for tabular registers), **500 Hz USB mouse** + **0.04 ms dirty-rect cursor compositor**, and an interactive **`NOTEPAD // CRASHDUMP`** window that saves directly to `REMOXFS`.
+- **Full Bare-Metal Network Stack: IPv4 + IPv6 + mDNS (`remox.local`) + TCP + SSH-2** ([net.zig](src/net.zig), [ipv6.zig](src/ipv6.zig), [mdns.zig](src/mdns.zig), [tcp.zig](src/tcp.zig), [ssh.zig](src/ssh.zig), [shell.zig](src/shell.zig)) — Connect directly via `ssh remox@remox.local` using bare-metal Curve25519 + Ed25519 + ChaCha20-Poly1305 (`chacha20-poly1305@openssh.com`) with zero OpenSSL/OpenSSH!
+- **Bare-Metal EMMC SD Driver + FAT32 + Custom `REMOXFS v1` CoW Filesystem** ([emmc.zig](src/emmc.zig), [fat32.zig](src/fat32.zig), [remoxfs.zig](src/remoxfs.zig)) — Remote CRC32-verified Copy-on-Write SD card flashing (`./tools/remo.py sd-put`) and our own transactional CoW filesystem (`REMOXFS v1`) with dual alternating superblocks, transaction groups (`txg`), versioning, and author provenance.
+- **On-Device RPL / REX-EBT Native ARMv7-A JIT Compiler + Bare-Metal QuickJS ES2023** ([rex_lang.zig](src/rex_lang.zig), [js_runtime.zig](src/js_runtime.zig)) — Compiles `.rex` / RPL directly on the Raspberry Pi into native 32-bit ARMv7-A machine code in microseconds (`DCCMVAU`/`ICIALLU` cache coherent), alongside freestanding QuickJS ES2023 running the live 16:9 widescreen JavaScript *Nexus 7* demo with zero-copy ROM assets.
+- **Hardware Raster-Beam VSync (`HVS_DISPSTAT1`) & Experimental AMD FreeSync over HDMI 1.4** ([mailbox.zig](src/mailbox.zig)) — Direct BCM283x HVS + PixelValve2 + HDMI Packet RAM SPD InfoFrame control.
+- **4-Core SMP Preemptive Scheduler, Hardware MMU Domain Isolation & OSDI '26 Research Trio** ([smp.zig](src/smp.zig), [sched.zig](src/sched.zig), [mmu.zig](src/mmu.zig)) — Full GPR+NEON (`d0..d31`) preemption, ARM EABI `SVC #0` POSIX syscalls, 1 MB per-app MMU Domain isolation (`USR` mode), live ~17 ms `.rapp` hot-installs, plus **Blink** (exact microsecond accounting), **Xkernel** (live scheduler knob tuning), and **kSTEP** (deterministic 4-core trace ring).
+- **Direct Bare-Metal HDMI Audio** ([hdmi_audio.zig](src/hdmi_audio.zig)) — Drives BCM283x `HDMI` + `HD` MAI hardware registers, CEA-861 Audio InfoFrame, CRP `N/CTS` regeneration (`165,000` @ `148.5 MHz`), IEC958 framing, and cyclic BCM DMA Ch 5 (`DREQ 17`) at 44.1 kHz stereo.
+- **Native `1920×1080` Broadcast TV Calibration Test Card** ([testcard.zig](src/testcard.zig)) — 1 px green inner border, 3 px black moat, full red overscan fill, hover-glowing corner brackets, live 8× pixel zoom loupe, keyboard & mouse control.
+- **REMO-NET Live Kernel Hot-Reload (~320 KB/s, 15s Hardware Watchdog)** ([hotload.zig](src/hotload.zig)) — Push a freshly built `kernel7.img` over Ethernet with safe SMP secondary-core parking, full `CLIDR` L1+L2 cache clean/invalidate, and automatic hardware watchdog fallback to the golden SD ROM.
 
 ## Architecture
 
 | File | Role |
 | :--- | :--- |
-| [build.zig](build.zig) & [linker.ld](linker.ld) | Universal freestanding ARMv6 (`kernel.img` — Pi 1/Zero) + ARMv7 (`kernel7.img` — Pi 2/3) + standalone PIC `.rapp` apps (`posix_hello.rapp`, `smp_stress.rapp`) |
-| [src/start_v6.S](src/start_v6.S) & [src/start_v7.S](src/start_v7.S) | ARM boot stubs, secondary-core SMP entry, `VBAR` exception vectors (`SVC #0`, preemptive GPR+NEON IRQ switch), hot-reload trampoline & secondary parking stub |
-| [src/smp.zig](src/smp.zig) | BCM2836 4-core bringup (`0x4000008C`), `LDREX`/`STREX` spinlocks, per-core 100 Hz ARM Generic Physical Timer, hot-reload core parking |
-| [src/sched.zig](src/sched.zig) | 16-slot PCB table, Priority Round-Robin preemptive SMP scheduler, POSIX `SVC #0` syscall dispatcher, fault isolation & `ps` formatter |
-| [src/app_loader.zig](src/app_loader.zig) & [apps/](apps/) | `.rapp` binary format loader, RAM App Registry, D/I cache sync (`DCCMVAC` + `ICIALLUIS`), and standalone POSIX SDK (`apps/remox_posix.zig`) |
-| [src/mmu.zig](src/mmu.zig) | 16 KB 1:1 flat L1 Section MMU with full `CLIDR` L1+L2 invalidation and secondary-core SMP MMU bringup |
-| [src/mailbox.zig](src/mailbox.zig) | VideoCore Property Mailbox (board/CPU/MAC/memory probes, bare-metal 1.0 GHz Turbo governor, dynamic framebuffer allocation) |
-| [src/hdmi_audio.zig](src/hdmi_audio.zig) | Direct-register BCM283x HDMI MAI + CEA-861 Audio InfoFrame + IEC958 + cyclic DMA Channel 5 (`DREQ 17`) |
-| [src/usb_eth.zig](src/usb_eth.zig) | Bare-metal DWC2 USB 2.0 Host + LAN9514 Hub + SMSC9514 Ethernet + Split-Transaction HID Keyboard & Mouse |
-| [src/net.zig](src/net.zig) & [src/hotload.zig](src/hotload.zig) | Ethernet / ARP / IPv4 / UDP / DHCP + REMO-NET live control, remote screenshot, log streaming, `.rapp` installer, L1+L2 chainloader & watchdog |
-| [src/desktop.zig](src/desktop.zig) | Xerox PARC / HCI-inspired bare-metal windowing desktop (`960×540`) with live 4-core SMP monitor & `.rapp` launcher |
-| [src/testcard.zig](src/testcard.zig) | Native `1920×1080` Broadcast TV Calibration Test Card (1 px green / full red border, corner brackets, 8× pixel zoom loupe) |
-| [tools/remo.py](tools/remo.py) | Mac/Linux Mars Rover CLI (`discover`, `status`, `ps`, `apps`, `install`, `run`, `kill`, `screen`, `log`, `bench`, `app`, `stage`, `testcard`, `cal`, `push`, `reboot`) |
+| [build.zig](build.zig) & [linker.ld](linker.ld) | Universal freestanding ARMv6 (`kernel.img`) + ARMv7 (`kernel7.img`) + standalone PIC `.rapp` apps |
+| [src/v3d.zig](src/v3d.zig) | Bare-metal Broadcom VideoCore IV 12-QPU 3D GPU driver, 64-bit QPU shaders, Core 1 ↔ V3D ping-pong vertex pipeline |
+| [src/multikernel.zig](src/multikernel.zig) | 4-Core Barrelfish-style coordinator, OS-3 → OS-0 Live Self-Healing Reincarnation Server & Core 3 Live Video Streamer |
+| [src/vector.zig](src/vector.zig) & [src/desktop.zig](src/desktop.zig) | Native `1920×1080` SVG path SDF rasterizer, custom geometric Sans-Serif vector font, OLED Bento Desktop & Notepad // Crashdump |
+| [src/rex_lang.zig](src/rex_lang.zig) & [src/js_runtime.zig](src/js_runtime.zig) | On-device RPL/REX-EBT ARMv7-A JIT compiler + freestanding QuickJS ES2023 runtime |
+| [src/smp.zig](src/smp.zig), [src/sched.zig](src/sched.zig) & [src/mmu.zig](src/mmu.zig) | 4-core BCM2836 bringup, GPR+NEON preemptive scheduler, POSIX `SVC #0`, ARMv7 MMU Domain sandboxing & L1/L2 cache maintenance |
+| [src/ssh.zig](src/ssh.zig), [src/tcp.zig](src/tcp.zig), [src/ipv6.zig](src/ipv6.zig), [src/mdns.zig](src/mdns.zig) | Clean-room bare-metal SSH-2 (Curve25519/Ed25519/ChaCha20-Poly1305), TCP, IPv6 SLAAC/NDP, mDNS (`remox.local`) |
+| [src/emmc.zig](src/emmc.zig), [src/fat32.zig](src/fat32.zig), [src/remoxfs.zig](src/remoxfs.zig) | Bare-metal SDHC/SDSC EMMC driver, CoW-safe FAT32 boot flasher, custom transactional `REMOXFS v1` CoW filesystem |
+| [src/hdmi_audio.zig](src/hdmi_audio.zig) & [src/mailbox.zig](src/mailbox.zig) | Direct BCM283x HDMI MAI DMA audio, VideoCore Mailbox, HVS raster-beam VSync & experimental HDMI 1.4 FreeSync |
+| [src/usb_eth.zig](src/usb_eth.zig) & [src/net.zig](src/net.zig) | DWC2 USB 2.0 Host, LAN9514 Hub, SMSC9514 Ethernet, 500 Hz Split-Transaction HID Mouse/Keyboard & REMO-NET UDP protocol |
+| [tools/remo.py](tools/remo.py) | Mars Rover CLI (`stream`, `push`, `status`, `ps`, `apps`, `install`, `run`, `sd-put`, `fs-*`, `screen`, `app`, `js`, `tune`, `trace`, `reboot`) |
 
 ## Build & Boot
 
@@ -49,40 +53,32 @@ Copy these 6 files onto a FAT32-formatted SD card:
 2. `firmware/config.txt`
 3. `zig-out/bin/kernel.img` and `zig-out/bin/kernel7.img`
 
-### Test in QEMU (4-Core SMP!)
+### Test in QEMU (4-Core SMP)
 
 ```bash
 qemu-system-arm -M raspi2b -kernel zig-out/bin/kernel7.elf -serial stdio
 qemu-system-arm -M raspi1ap -kernel zig-out/bin/kernel.elf -serial stdio
 ```
 
-### Mars Rover CLI (`tools/remo.py`)
+### Mars Rover CLI & Live SSH (`tools/remo.py`)
 
 ```bash
-./tools/remo.py discover                           # Auto-find REMOX on local LAN
-./tools/remo.py status                             # Live FPS, render/blit ms, HDMI, IP, TV calibration
-./tools/remo.py js "console.log('1994 is back! 2**10=', 2**10)"  # Live ES2023 JS on bare-metal QuickJS
-./tools/rexc.py examples/dino.rex --deploy 10.0.0.155           # Compile REX -> native ARMv7 & deploy in 17ms!
-./tools/rexc.py examples/primes_ebt.js --deploy 10.0.0.155      # JS-EBT native ARMv7 (32.5x faster!)
-./tools/remo.py tune quantum_ms 2                               # OSDI '26 Xkernel live scheduler tuning
-./tools/remo.py trace                                           # OSDI '26 kSTEP 4-core preemption trace
-./tools/remo.py ps                                              # OSDI '26 Blink exact microsecond CPU table
-./tools/remo.py install zig-out/bin/posix_hello.rapp  # Hot-install .rapp app in ~18 ms (ZERO reboot!)
-./tools/remo.py install zig-out/bin/smp_stress.rapp   # Hot-install SMP prime cruncher in ~17 ms
-./tools/remo.py apps                               # List installed .rapp apps in RAM registry
-./tools/remo.py run smp_stress                     # Spawn .rapp process across SMP Cores 1..3
-./tools/remo.py kill 4                             # Terminate process by PID
-./tools/remo.py screen shot.png                    # Capture live framebuffer screenshot over Ethernet
-./tools/remo.py log                                # Stream 16 KB circular boot/runtime & POSIX stdout log
-./tools/remo.py bench                              # Benchmark all 18 Nexus 7 stages live on hardware
-./tools/remo.py app desktop|nexus7|testcard        # Switch active OS mode remotely
-./tools/remo.py push zig-out/bin/kernel7.img       # Hot-reload full kernel over Ethernet (15s watchdog)
-./tools/remo.py reboot                             # Hardware watchdog reboot to golden SD ROM
+ssh remox@remox.local                              # Bare-metal SSH-2 shell (v3d-info, ps, rex, js, crash0, reboot...)
+./tools/remo.py stream                             # Core 3 Live Video Streamer -> open http://127.0.0.1:8080/
+./tools/remo.py stream --once shot.png             # Instant ~120 ms Core 3 frame capture
+./tools/remo.py app v3d                            # Launch 16-core 1920x1080 @ 60 FPS VideoCore IV 3D donuts!
+./tools/remo.py app desktop|nexus7|js|rex|testcard # Switch live OS modes over Ethernet
+./tools/remo.py status                             # Live FPS, GPU/render us, HDMI, IP, TV calibration
+./tools/remo.py ps                                 # Live 4-core SMP utilization & process table
+./tools/remo.py push zig-out/bin/kernel7.img       # Hot-reload full kernel live (~320 KB/s, 15s watchdog)
+./tools/remo.py sd-put zig-out/bin/kernel7.img     # Remotely CoW-flash SD card over Ethernet (CRC32 verified!)
+./tools/remo.py fs-ls                              # List transactional CoW files in REMOXFS v1
+./tools/remo.py install zig-out/bin/smp_stress.rapp && ./tools/remo.py run smp_stress
 ```
 
 ## Verified Real Hardware
-- **Raspberry Pi 1 Model B+ (512 MB, BCM2835, ARM1176JZF-S @ 1.0 GHz)** — `kernel.img`, locked 50.0 FPS, direct HDMI audio on LG CX OLED
-- **Raspberry Pi 2 Model B (1 GB, BCM2836, Quad-Core Cortex-A7 @ 1.0 GHz)** — `kernel7.img`, **4/4 cores ONLINE**, 100 Hz preemptive scheduler, ARM `SVC #0` POSIX syscalls, 17 ms `.rapp` live app installs, locked 50.0 FPS (`3.6 ms` render + `1.0 ms` blit), direct HDMI audio, LAN9514 Ethernet + DHCP, Logitech USB HID Keyboard & Mouse
+- **Raspberry Pi 2 Model B (1 GB, BCM2836, Quad-Core Cortex-A7 @ 1.0 GHz + VideoCore IV 12-QPU @ 300 MHz)** — `kernel7.img`, **4/4 ARM cores + 12/12 GPU QPUs ONLINE**, `1920×1080 @ 60.0 FPS` tear-free VSync hardware 3D (`3.0 ms` GPU, `3.3 ms` Core 1 geometry), 44.1 kHz Core 2 HDMI audio, Core 3 live video streaming + zero-reboot OS-0 self-healing, `remox.local` SSH-2 + IPv6, 500 Hz Logitech USB HID mouse/keyboard on an **LG CX 65" OLED**.
+- **Raspberry Pi 1 Model B+ (512 MB, BCM2835, ARM1176JZF-S @ 1.0 GHz)** — `kernel.img`, locked 50.0 FPS, direct HDMI audio.
 
 ## License
 
