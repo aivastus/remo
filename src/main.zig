@@ -356,7 +356,7 @@ fn drawUploadOverlay(fb: mailbox.Framebuffer, page_ptr: *u32, up: *const net_mod
 
     const pct: u32 = if (up.total_size > 0) @intCast((@as(u64, up.bytes_written) * 100) / up.total_size) else 0;
     var msg: [80]u8 = undefined;
-    const txt = std.fmt.bufPrint(&msg, "Receiving image: {d} / {d} KB ({d}%)  pkts={d}", .{
+    const txt = std.fmt.bufPrint(&msg, "{d:>4} / {d:>4} KB  |  {d:>3}%  |  pkts={d:>4}", .{
         up.bytes_written / 1024,
         up.total_size / 1024,
         pct,
@@ -383,7 +383,7 @@ fn drawUploadOverlay(fb: mailbox.Framebuffer, page_ptr: *u32, up: *const net_mod
         console_mod.fillRect(bvol, p32, fw, fh, cbx + 1, cby + 26 * hd, cbw - 2, 1, 0xFF33_3333);
         const fhd: f32 = @floatFromInt(hd);
         vector.drawTextProp(buf, p32, fw, fh, @intCast(cbx + 16 * hd), @intCast(cby + 8 * hd), "REMOX  LIVE KERNEL HOT-RELOAD", 0xFFEB_EBEB, 10.0 * fhd, 0.9 * fhd);
-        vector.drawTextProp(buf, p32, fw, fh, @intCast(cbx + 16 * hd), @intCast(cby + 38 * hd), txt, 0xFF82_8282, 8.5 * fhd, 0.8 * fhd);
+        vector.drawTextMono(buf, p32, fw, fh, @intCast(cbx + 16 * hd), @intCast(cby + 38 * hd), txt, 0xFF82_8282, 8.5 * fhd, 0.8 * fhd);
 
         const bar_x = cbx + 16 * hd;
         const bar_y = cby + 64 * hd;
@@ -430,7 +430,7 @@ fn drawUploadOverlay(fb: mailbox.Framebuffer, page_ptr: *u32, up: *const net_mod
     console_mod.fillRect(dst, pitch_u32, fw, fh, obx + obw - 1, oby, 1, obh, 0xFF77_7777);
     console_mod.fillRect(dst, pitch_u32, fw, fh, obx + 1, oby + 26 * hd, obw - 2, 1, 0xFF33_3333);
     vector.drawTextProp(udst, pitch_u32, fw, fh, @intCast(obx + 16 * hd), @intCast(oby + 8 * hd), "REMOX  LIVE KERNEL HOT-RELOAD", 0xFFEB_EBEB, 10.0 * fhd, 0.9 * fhd);
-    vector.drawTextProp(udst, pitch_u32, fw, fh, @intCast(obx + 16 * hd), @intCast(oby + 38 * hd), txt, 0xFF82_8282, 8.5 * fhd, 0.8 * fhd);
+    vector.drawTextMono(udst, pitch_u32, fw, fh, @intCast(obx + 16 * hd), @intCast(oby + 38 * hd), txt, 0xFF82_8282, 8.5 * fhd, 0.8 * fhd);
     const bar_x = obx + 16 * hd;
     const bar_y = oby + 64 * hd;
     const bar_w = obw - 32 * hd;
@@ -1317,16 +1317,48 @@ noinline fn runV3dDemoLoop(cal: *testcard.CalibRect, stats: *net_mod.LiveStats) 
         }
 
         if (stats.hud_on) {
+            // Fixed-column, zero-jitter aviation instrument HUD: static 1px | dividers + non-proportional tabular digits!
             const dst: [*]u32 = @ptrFromInt(page_arm);
-            const htxt = std.fmt.bufPrint(&hud_buf, "REMOX 16-CORE 3D  |  1080p @ {d}.{d} FPS  |  C1-GEOM={d}us  |  V3D-12QPU={d}.{d}ms  |  {d} TRIS  |  C2=AUDIO C3=STREAM  |  5xESC", .{
-                stats.fps_x10 / 10,
-                stats.fps_x10 % 10,
-                v3d.info.last_c1_geom_us,
-                stats.ren_us / 1000,
-                (stats.ren_us % 1000) / 100,
-                v3d.info.last_tris,
-            }) catch hud_buf[0..0];
-            vector.drawTextProp(dst, pitch_u32, fb.width, fb.height, cal.left + 26, cal.top + 22, htxt, if (ok) 0xFFEB_EBEB else 0xFFE0_4828, 16.5, 1.55);
+            const vdst: [*]volatile u32 = @ptrFromInt(page_arm);
+            const x0: i32 = cal.left + 20;
+            const y0: i32 = cal.top + 20;
+            const ink: u32 = if (ok) 0xFFEB_EBEB else 0xFFE0_4828;
+            const muted: u32 = 0xFF7A_7A7A;
+            const div_col: u32 = 0xFF4A_4A4A;
+
+            // Static 1px column dividers (NEVER move by even 1 pixel!)
+            const divs = [_]i32{ 268, 496, 738, 1006, 1184, 1468 };
+            for (divs) |dx| {
+                console_mod.fillRect(vdst, pitch_u32, fb.width, fb.height, @intCast(x0 + dx), @intCast(y0 - 2), 1, 22, div_col);
+            }
+
+            // Col 0: Title
+            console_mod.fillRect(vdst, pitch_u32, fb.width, fb.height, @intCast(x0), @intCast(y0 + 5), 8, 8, 0xFFE0_4828);
+            vector.drawTextProp(dst, pitch_u32, fb.width, fb.height, x0 + 18, y0, "REMOX 16-CORE 3D", ink, 16.0, 1.5);
+
+            // Col 1: FPS (fixed monospace column!)
+            vector.drawTextProp(dst, pitch_u32, fb.width, fb.height, x0 + 284, y0, "1080p", muted, 15.0, 1.4);
+            const fps_s = std.fmt.bufPrint(&hud_buf, "{d:>2}.{d} FPS", .{ stats.fps_x10 / 10, stats.fps_x10 % 10 }) catch hud_buf[0..0];
+            vector.drawTextMono(dst, pitch_u32, fb.width, fb.height, x0 + 364, y0, fps_s, ink, 16.0, 1.5);
+
+            // Col 2: Core 1 Geometry time (fixed monospace column!)
+            vector.drawTextProp(dst, pitch_u32, fb.width, fb.height, x0 + 512, y0, "C1-GEOM", muted, 15.0, 1.4);
+            const c1_s = std.fmt.bufPrint(&hud_buf, "{d:>4}us", .{v3d.info.last_c1_geom_us}) catch hud_buf[0..0];
+            vector.drawTextMono(dst, pitch_u32, fb.width, fb.height, x0 + 622, y0, c1_s, ink, 16.0, 1.5);
+
+            // Col 3: VideoCore IV 12-QPU GPU time (fixed monospace column!)
+            vector.drawTextProp(dst, pitch_u32, fb.width, fb.height, x0 + 754, y0, "V3D-12QPU", muted, 15.0, 1.4);
+            const gpu_s = std.fmt.bufPrint(&hud_buf, "{d:>2}.{d}ms", .{ stats.ren_us / 1000, (stats.ren_us % 1000) / 100 }) catch hud_buf[0..0];
+            vector.drawTextMono(dst, pitch_u32, fb.width, fb.height, x0 + 894, y0, gpu_s, ink, 16.0, 1.5);
+
+            // Col 4: Triangle count (fixed monospace column!)
+            vector.drawTextProp(dst, pitch_u32, fb.width, fb.height, x0 + 1022, y0, "TRIS", muted, 15.0, 1.4);
+            const tri_s = std.fmt.bufPrint(&hud_buf, "{d:>4}", .{v3d.info.last_tris}) catch hud_buf[0..0];
+            vector.drawTextMono(dst, pitch_u32, fb.width, fb.height, x0 + 1094, y0, tri_s, ink, 16.0, 1.5);
+
+            // Col 5 & Col 6: Subsystems + Exit hint
+            vector.drawTextProp(dst, pitch_u32, fb.width, fb.height, x0 + 1200, y0, "C2=AUDIO  C3=STREAM", muted, 15.0, 1.4);
+            vector.drawTextProp(dst, pitch_u32, fb.width, fb.height, x0 + 1484, y0, "5xESC", muted, 15.0, 1.4);
         }
         hw.dsb();
         if (double_buf) {
