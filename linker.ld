@@ -11,11 +11,16 @@ SECTIONS
         *(.text .text.*)
     }
 
-    .rodata : ALIGN(16) {
+    . = ALIGN(4096);
+    __image_text_end = .;
+    .rodata : ALIGN(4096) {
         *(.rodata .rodata.*)
     }
 
-    .data : ALIGN(16) {
+    /* Keep mutable data out of the last read-only Stage-2 page. */
+    . = ALIGN(4096);
+    __image_ro_end = .;
+    .data : ALIGN(4096) {
         *(.data .data.*)
     }
 
@@ -23,7 +28,11 @@ SECTIONS
         __bss_start = .;
         *(.bss .bss.*)
         *(COMMON)
-        . = ALIGN(16);
+        /* REX is one contiguous, page-aligned extent within one L2 block. */
+        . = ALIGN(65536);
+        __jit_begin = .;
+        *(.rex_code)
+        __jit_end = .;
         __bss_end = .;
     }
 
@@ -50,8 +59,11 @@ SECTIONS
         __stack_top = .;
     }
 
-    /* 2MB-aligned EL2 Foundation Hardware Vault (ARMv7 LPAE Stage-2 VTTBR sealed from EL1/EL0!) */
-    .foundation_vault (NOLOAD) : ALIGN(0x00200000) {
+    /* Warm reload ABI. The vault stays at 16..18 MiB regardless of the
+       preceding image size. Its last page retains Gollum across upgrades. */
+    __foundation_base = 0x01000000;
+    ASSERT(__stack_top <= __foundation_base, "kernel memory overlaps the Foundation vault")
+    .foundation_vault __foundation_base (NOLOAD) : ALIGN(0x00200000) {
         __hyp_vault_start = .;
         *(.foundation_vault.stacks)       /* 4x8KB private SP_hyp stacks -> Stage-2 NO ACCESS! */
         . = ALIGN(4096);
@@ -68,6 +80,9 @@ SECTIONS
         __hyp_vault_used_end = .;
         . = ALIGN(0x00200000);
         __hyp_vault_end = .;
+        __gollum_start = __hyp_vault_end - 4096;
+        ASSERT(__hyp_vault_used_end <= __gollum_start, "Gollum overlaps the active vault")
+        ASSERT(__hyp_vault_end - __hyp_vault_start == 0x200000, "Stage 2 needs exactly one vault block")
     }
 
     __kernel_end = .;

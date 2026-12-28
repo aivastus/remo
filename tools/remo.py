@@ -2,6 +2,9 @@
 """REMO-NET Mars Rover CLI — Discover, inspect, screenshot, log, benchmark, calibrate, and hot-reload REMO OS."""
 
 import argparse
+import hashlib
+from pathlib import Path
+import tempfile
 import os
 import socket
 import struct
@@ -340,7 +343,8 @@ def grab_screen(ip: str, out_path: str, step: int = 1) -> None:
     print(f"Capturing live framebuffer {fb_w}x{fb_h} -> {out_w}x{out_h} (step={step}) from {ip}...")
 
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    sock.settimeout(0.25)
+    ip = socket.gethostbyname(ip)
+    row_timeout = 1.0 if fb_w >= 3840 else 0.25
     rgb = bytearray(out_w * out_h * 3)
     t0 = time.time()
     seq = 1
@@ -355,15 +359,22 @@ def grab_screen(ip: str, out_path: str, step: int = 1) -> None:
                 got = None
                 for _ in range(8):
                     sock.sendto(pkt, (ip, REMO_PORT))
-                    try:
-                        r, _ = sock.recvfrom(1500)
-                        if r.startswith(MAGIC) and len(r) >= 12 and r[4] == 0x85:
-                            ry, rx = struct.unpack_from("<HH", r, 8)
-                            if ry == sy and rx == sx:
-                                got = r[12:]
-                                break
-                    except socket.timeout:
-                        continue
+                    deadline = time.monotonic() + row_timeout
+                    while (left := deadline - time.monotonic()) > 0:
+                        sock.settimeout(left)
+                        try:
+                            r, sender = sock.recvfrom(1500)
+                        except socket.timeout:
+                            break
+                        # Drain late duplicates without retransmitting the next
+                        # fragment. A desktop redraw may delay the first reply.
+                        if (sender[0] == ip and len(r) == 12 + 3 * cnt
+                                and r.startswith(MAGIC) and r[4] == 0x85
+                                and struct.unpack_from("<HH", r, 8) == (sy, sx)):
+                            got = r[12:]
+                            break
+                    if got is not None:
+                        break
                 if got is None:
                     raise TimeoutError(f"Row {sy} x={sx} timed out")
                 dst_off = (oy * out_w + ox) * 3
@@ -524,7 +535,7 @@ def send_windowed_chunks(ip: str, data: bytes, chunk_op: int, ack_op: int, seq_s
                 last_print = now
                 pct = (done_bytes * 100.0) / max(total, 1)
                 rate = (done_bytes / 1024.0) / max(now - t0, 0.001)
-                print(f"\r  {done_bytes / 1024:7.1f} / {total / 1024:.1f} KB ({pct:5.1f}%)  {rate:6.0f} KB/s", end="", flush=True)
+                print(f"\r  {done_bytes / 1024:7.1f} / {total / 1024:.1f} KiB ({pct:5.1f}%)  {rate:6.0f} KiB/s", end="", flush=True)
     finally:
         sock.close()
     if progress:
@@ -532,30 +543,54 @@ def send_windowed_chunks(ip: str, data: bytes, chunk_op: int, ack_op: int, seq_s
     return seq
 
 
-def push_kernel(ip: str, image_path: str) -> None:
-    raw = open(image_path, "rb").read()
+def kernel_delta(base: bytes, raw: bytes) -> bytes:
+    # Zero extend short bases and truncate long ones before the XOR.
+    a = int.from_bytes(base[:len(raw)], "little")
+    b = int.from_bytes(raw, "little")
+    return lz4_compress_block((a ^ b).to_bytes(len(raw), "little"))
+
+
+def push_kernel(ip: str, image_path: str, full: bool = False) -> None:
+    raw = Path(image_path).read_bytes()
     raw_total = len(raw)
-    raw_crc = zlib.crc32(raw) & 0xFFFF_FFFF
-
+    if not 0 < raw_total <= 12 * 1024 * 1024:
+        raise ValueError("Kernel image must fit the 12 MiB staging area")
+    raw_crc = zlib.crc32(raw)
     t0 = time.time()
+    cache = Path(__file__).resolve().parents[1] / ".remox" / "uploads"
+    previous = cache / (hashlib.sha256(ip.encode()).hexdigest() + ".img")
     comp = lz4_compress_block(raw)
-    comp_crc = zlib.crc32(comp) & 0xFFFF_FFFF
-
-    use_lz4 = False
     payload = raw
-    if len(comp) + 4096 < raw_total:
+    mode = "Full kernel"
+    if not full:
         try:
-            resp = send_cmd(ip, 0x14, struct.pack("<IIII", len(comp), comp_crc, raw_total, raw_crc), seq=1, retries=2, timeout=0.18)
-            if resp[4] == 0x94:
-                use_lz4 = True
+            base = previous.read_bytes()
+        except OSError:
+            base = b""
+        if 0 < len(base) <= 12 * 1024 * 1024:
+            patch = kernel_delta(base, raw)
+            if len(patch) + 4096 < min(len(comp), raw_total):
+                metadata = struct.pack("<5I", len(patch), zlib.crc32(patch), raw_total, raw_crc, len(base))
+                metadata += hashlib.sha256(base).digest() + hashlib.sha256(raw).digest()
+                try:
+                    reply = send_cmd(ip, 0x15, metadata, retries=2, timeout=0.8)
+                    if reply[4] == 0x95:
+                        payload = patch
+                        mode = "Kernel delta"
+                except TimeoutError:
+                    pass  # Older firmware and cold starts can take the full image.
+    if payload is raw and len(comp) + 4096 < raw_total:
+        try:
+            header = struct.pack("<4I", len(comp), zlib.crc32(comp), raw_total, raw_crc)
+            if send_cmd(ip, 0x14, header, retries=2, timeout=0.18)[4] == 0x94:
                 payload = comp
         except TimeoutError:
-            use_lz4 = False
+            pass
 
-    if use_lz4:
-        print(f"Express LZ4 pushing {image_path} ({len(comp) / 1024:.1f} KB wire / {raw_total / 1024:.1f} KB raw, {len(comp)*100.0/raw_total:.0f}%) -> {ip}:{REMO_PORT}")
+    if payload is not raw:
+        print(f"{mode} {image_path} ({len(payload) / 1024:.1f} KiB LZ4 / {raw_total / 1024:.1f} KiB raw, {len(payload)*100.0/raw_total:.0f}%) -> {ip}:{REMO_PORT}")
     else:
-        print(f"Pushing {image_path} ({raw_total / 1024:.1f} KB, CRC32=0x{raw_crc:08X}) -> {ip}:{REMO_PORT}")
+        print(f"Full kernel {image_path} ({raw_total / 1024:.1f} KiB, CRC32=0x{raw_crc:08X}) -> {ip}:{REMO_PORT}")
         resp = send_cmd(ip, 0x10, struct.pack("<II", raw_total, raw_crc), seq=1, retries=8, timeout=0.4)
         if resp[4] != 0x90:
             raise RuntimeError(f"UPLOAD_BEGIN rejected (reply=0x{resp[4]:02X})")
@@ -566,6 +601,16 @@ def push_kernel(ip: str, image_path: str) -> None:
     if resp[4] != 0x92:
         actual = struct.unpack_from("<I", resp, 8)[0] if len(resp) >= 12 else 0
         raise RuntimeError(f"CRC32/LZ4 verify failed on Pi! expected=0x{raw_crc:08X} actual=0x{actual:08X}")
+    if len(resp) < 12 or struct.unpack_from("<I", resp, 8)[0] != raw_crc:
+        raise RuntimeError("The board did not acknowledge the expected kernel CRC")
+    try:
+        cache.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=cache) as tmp:
+            candidate = Path(tmp) / "kernel"
+            candidate.write_bytes(raw)
+            candidate.replace(previous)
+    except OSError as err:
+        print(f"Could not cache kernel for the next update: {err}", file=sys.stderr)
     print(f"Verified & chainloading new OS live in {time.time() - t_tx:.2f}s (total {time.time() - t0:.2f}s, 15s watchdog armed)! 🚀")
 
 
@@ -673,7 +718,7 @@ def main() -> None:
     p_js.add_argument("-f", "--file", help="Read JS code from a file")
 
     sub.add_parser("trace", help="OSDI '26 kSTEP: Dump deterministic 4-core scheduler trace ring")
-    sub.add_parser("sd-info", help="Show EMMC SD card, MBR partitions, FAT32 & REMOXFS v1 status")
+    sub.add_parser("sd-info", help="Show EMMC SD card, MBR partitions, FAT32 & REMOXFS status")
     sub.add_parser("sd-ls", help="List files on Raspberry Pi FAT32 boot partition")
     p_scat = sub.add_parser("sd-cat", help="Read a file from FAT32 boot partition (e.g. config.txt)")
     p_scat.add_argument("name")
@@ -681,19 +726,21 @@ def main() -> None:
     p_sput.add_argument("local_path")
     p_sput.add_argument("remote_name", nargs="?")
 
-    p_ffmt = sub.add_parser("fs-format", help="Format custom REMOXFS v1 CoW filesystem (Partition 0x52 or REMOXFS.IMG)")
+    p_ffmt = sub.add_parser("fs-format", help="Format a legacy REMOXFS v2 volume (Partition 0x52 or REMOXFS.IMG)")
     p_ffmt.add_argument("--mb", type=int, default=8, help="Container size in MB if no Partition 0x52 exists (default 8)")
-    sub.add_parser("fs-ls", help="List files in REMOXFS v1 CoW filesystem with txg, rev, CRC32 & provenance")
-    p_fcat = sub.add_parser("fs-cat", help="Read & CRC32-verify a file from REMOXFS v1")
+    sub.add_parser("fs-ls", help="List files in REMOXFS CoW filesystem with txg, rev, CRC32 & provenance")
+    p_fcat = sub.add_parser("fs-cat", help="Read & CRC32-verify a file from REMOXFS")
     p_fcat.add_argument("name")
-    p_fput = sub.add_parser("fs-put", help="Atomically CoW-write a file to REMOXFS v1")
+    p_fput = sub.add_parser("fs-put", help="Atomically CoW-write a file to REMOXFS")
     p_fput.add_argument("local_path")
     p_fput.add_argument("name", nargs="?")
     p_fput.add_argument("--kind", choices=["auto", "raw", "text", "rapp", "js", "rex", "cfg"], default="auto")
-    p_frm = sub.add_parser("fs-rm", help="Atomically CoW-delete a file from REMOXFS v1")
+    p_frm = sub.add_parser("fs-rm", help="Atomically CoW-delete a file from REMOXFS")
     p_frm.add_argument("name")
-    p_frun = sub.add_parser("fs-run", help="Load a persistent .rapp binary from REMOXFS v1 & launch on SMP Cores 1..3!")
+    p_frun = sub.add_parser("fs-run", help="Run a .rapp or a REMOXFS v3 .prg service descriptor")
     p_frun.add_argument("name")
+    p_frun.add_argument("--display", choices=["preview", "test", "native"], help="Run a UHD still producer with a display lease")
+    p_frun.add_argument("--arg", type=int, default=0, help="UHD process argument (0..255)")
 
     sub.add_parser("hdmi-regs", help="Inspect live BCM283x HVS, PixelValve2 & HDMI Packet RAM registers")
     p_fs = sub.add_parser("freesync", help="Experimental AMD FreeSync over HDMI 1.4 (SPD InfoFrame + VFP stretch)")
@@ -713,11 +760,13 @@ def main() -> None:
     p_str.add_argument("--port", type=int, default=8080, help="Local HTTP viewer port (default 8080)")
     p_str.add_argument("--once", help="Grab one fast 320x180 PNG snapshot from Core 3 (~50ms) and exit")
 
-    p_tc = sub.add_parser("testcard", help="Toggle 1920x1080 broadcast TV calibration test card")
+    p_tc = sub.add_parser("testcard", help="Toggle native 4K / HD TV calibration test card")
     p_tc.add_argument("state", choices=["on", "off"])
 
     p_app = sub.add_parser("app", help="Switch active OS mode remotely (desktop, nexus7, testcard, js, rex, v3d)")
-    p_app.add_argument("name", choices=["desktop", "nexus7", "testcard", "js", "rex", "v3d", "corridor", "flashlight"])
+    p_app.add_argument("name", choices=["desktop", "nexus7", "testcard", "js", "rex", "v3d", "corridor", "flashlight", "torus4k", "torus4k-preview", "torus4k-test", "desktop-hd"])
+    timings = ("rb24", "cvt24", "rb25", "rb28", "rb30", "15", "rb31")
+    p_app.add_argument("--timing", choices=timings, help="Select a torus4k HDMI profile (default rb30, 30 Hz)")
 
     p_cal = sub.add_parser("cal", help="Set TV calibration margins live (left right top bottom)")
     p_cal.add_argument("left", type=int)
@@ -738,6 +787,7 @@ def main() -> None:
     p_pause.add_argument("state", choices=["on", "off"])
 
     p_push = sub.add_parser("push", help="Hot-reload a new kernel image live over Ethernet!")
+    p_push.add_argument("--full", action="store_true", help="Send a complete image even if a smaller delta is possible")
     p_push.add_argument("image", nargs="?", default="zig-out/bin/kernel7.img")
 
     args = ap.parse_args()
@@ -832,6 +882,8 @@ def main() -> None:
                     pct = min(100.0, (done_s * 100.0) / max(tot_s, 1))
                     print(f"\r  Core 2 SD CoW flash: {done_s:5d} / {tot_s} sectors ({pct:5.1f}%)  [UI/Mouse 100% LIVE!]", end="", flush=True)
                     if code == 2:
+                        if crc != zlib.crc32(data):
+                            sys.exit("FAT32 read-back checksum differs from the local file")
                         print()
                         print(f"[{ip}] Core 2 CoW-wrote '{rname}' ({len(data)} B, read-back CRC32=0x{crc:08X} OK in {time.time()-t_wr:.1f}s)! 💾⚡")
                         break
@@ -839,6 +891,8 @@ def main() -> None:
                         print()
                         sys.exit("FAT32 async write failed on Core 2!")
         else:
+            if crc != zlib.crc32(data):
+                sys.exit("FAT32 read-back checksum differs from the local file")
             print(f"[{ip}] FAT32 CoW-wrote '{rname}' ({len(data)} B, read-back CRC32=0x{crc:08X} OK)! 💾")
     elif args.cmd == "fs-format":
         r = send_cmd(ip, 0x36, struct.pack("<H", args.mb), retries=1, timeout=15.0)
@@ -874,8 +928,21 @@ def main() -> None:
         r = send_cmd(ip, 0x3A, args.name.encode("utf-8"), timeout=2.0)
         ok = (r[4] == 0xBA and len(r) >= 9 and r[8] == 1)
         print(f"[{ip}] REMOXFS rm '{args.name}' -> {'OK' if ok else 'not found'}")
+    elif args.cmd == "fs-run" and args.display:
+        if not args.name.endswith(".rapp") or not 0 <= args.arg <= 255:
+            sys.exit("Display requests require a .rapp path and an argument in 0..255")
+        mode = {"native": 8, "preview": 9, "test": 10}[args.display]
+        r = send_cmd(ip, 0x08, bytes([mode, args.arg]) + args.name.encode(), timeout=2.0)
+        if r[7]:
+            sys.exit(r[8:].decode(errors="replace"))
+        print(f"[{ip}] Requested {args.name} ({args.display})")
     elif args.cmd == "fs-run":
         r = send_cmd(ip, 0x3B, args.name.encode("utf-8"), timeout=2.0)
+        if args.name.endswith(".prg"):
+            if len(r) != 9 or r[4] != 0xBB or r[7] or r[8] != 6:
+                sys.exit(r[8:].decode(errors="replace") or "Launch requires the desktop and a P2D3 kernel")
+            print(f"[{ip}] Started {args.name} from REMOXFS v3")
+            return
         pid = struct.unpack_from("<I", r, 8)[0] if len(r) >= 12 else 0
         if pid:
             print(f"[{ip}] Launched persistent REMOXFS app '{args.name}' -> PID {pid} on SMP Cores 1..3! 🚀")
@@ -901,9 +968,17 @@ def main() -> None:
         send_cmd(ip, 0x06, bytes([on]))
         print(f"[{ip}] TV Test Card -> {args.state}")
     elif args.cmd == "app":
-        m = {"desktop": 0, "nexus7": 1, "testcard": 2, "js": 3, "rex": 4, "v3d": 5, "corridor": 6, "flashlight": 7}[args.name]
-        send_cmd(ip, 0x08, bytes([m]))
-        print(f"[{ip}] Switched OS mode -> {args.name}")
+        m = {"desktop": 0, "nexus7": 1, "testcard": 2, "js": 3, "rex": 4, "v3d": 5, "corridor": 6, "flashlight": 7, "torus4k": 8, "torus4k-preview": 9, "torus4k-test": 10, "desktop-hd": 11}[args.name]
+        if args.timing and not 8 <= m <= 10:
+            sys.exit("--timing applies to torus4k only")
+        extra = bytes([timings.index(args.timing or "rb30")]) + b"bin/torus4k.rapp" if 8 <= m <= 10 else b""
+        r = send_cmd(ip, 0x08, bytes([m]) + extra, timeout=2.0)
+        if r[7]:
+            sys.exit(r[8:].decode(errors="replace"))
+        if 8 <= m <= 10:
+            print(f"[{ip}] Requested {args.name} from RemoxFS. Check status and hdmi-regs for the active output.")
+        else:
+            print(f"[{ip}] Switched OS mode -> {args.name}")
     elif args.cmd == "cal":
         send_cmd(ip, 0x07, struct.pack("<hhhh", args.left, args.right, args.top, args.bottom))
         print(f"[{ip}] Calibration -> L={args.left} R={args.right} T={args.top} B={args.bottom}")
@@ -925,7 +1000,7 @@ def main() -> None:
     elif args.cmd == "push":
         if not os.path.exists(args.image):
             sys.exit(f"File not found: {args.image}")
-        push_kernel(ip, args.image)
+        push_kernel(ip, args.image, args.full)
 
 
 if __name__ == "__main__":

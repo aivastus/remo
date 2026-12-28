@@ -22,10 +22,12 @@ const MBOX3_CLR_BASE: u32 = LOCAL_BASE + 0xCC; // + core*0x10
 // Uncached SMP handshake flags so Cores 0..3 stay coherent even before/after MMU toggle!
 var core_online_flags: [4]u32 align(32) linksection(".dma_uncached") = .{ 1, 0, 0, 0 };
 var core_park_req: u32 align(32) linksection(".dma_uncached") = 0;
-var core_parked_flags: [4]u32 align(32) linksection(".dma_uncached") = .{ 0, 0, 0, 0 };
+export var core_parked_flags: [4]u32 align(32) linksection(".dma_uncached") = .{ 0, 0, 0, 0 };
 
 pub var online_core_count: u32 = 1;
-pub var timer_freq_hz: u32 = 19_200_000;
+const policy = @import("foundation_policy.zig");
+pub var timer_freq_hz: u32 linksection(".foundation_vault.ro") = 0;
+pub var advertised_hz: u32 linksection(".foundation_vault.ro") = 0;
 pub var quantum_ms: u32 = 10; // Xkernel live-tunable quantum (1..50 ms!)
 pub var quantum_ticks: u32 = 192_000; // 10ms (100 Hz)
 
@@ -73,8 +75,7 @@ pub const SpinLock = struct {
             \\dmb   ish
             :
             : [ptr] "r" (&self.locked),
-            : .{ .r1 = true, .r2 = true, .cpsr = true, .memory = true }
-        );
+            : .{ .r1 = true, .r2 = true, .cpsr = true, .memory = true });
     }
 
     pub fn unlock(self: *SpinLock) void {
@@ -87,8 +88,7 @@ pub const SpinLock = struct {
             \\sev
             :
             : [ptr] "r" (&self.locked),
-            : .{ .r1 = true, .memory = true }
-        );
+            : .{ .r1 = true, .memory = true });
     }
 
     pub fn lockIrqSave(self: *SpinLock) u32 {
@@ -118,8 +118,7 @@ pub fn installVectors() void {
     asm volatile ("mcr p15, 0, %[v], c12, c0, 0"
         :
         : [v] "r" (vbar),
-        : .{ .memory = true }
-    );
+        : .{ .memory = true });
     hw.isb();
 }
 
@@ -138,19 +137,19 @@ pub fn initCoreTimer(cid: u32) void {
         \\mcr p15, 0, r1, c14, c2, 1
         :
         : [t] "r" (ticks),
-        : .{ .r1 = true, .memory = true }
-    );
+        : .{ .r1 = true, .memory = true });
     hw.isb();
 }
 
+pub var input_period: u32 = 0;
 pub inline fn rearmCoreTimer() void {
     if (!hw.IS_ARMV7) return;
-    const ticks = quantum_ticks;
+    const input_ticks = @atomicLoad(u32, &input_period, .acquire);
+    const ticks = if (input_ticks != 0 and coreId() == 1) @min(quantum_ticks, input_ticks) else quantum_ticks;
     asm volatile ("mcr p15, 0, %[t], c14, c2, 0"
         :
         : [t] "r" (ticks),
-        : .{ .memory = true }
-    );
+        : .{ .memory = true });
 }
 
 pub inline fn disableCoreTimer(cid: u32) void {
@@ -158,9 +157,11 @@ pub inline fn disableCoreTimer(cid: u32) void {
     asm volatile (
         \\mov r1, #2
         \\mcr p15, 0, r1, c14, c2, 1
-        ::: .{ .r1 = true, .memory = true }
-    );
-    hw.write32(CORE_TIMER_IRQCNTL_BASE + cid * 4, 0);
+        ::: .{ .r1 = true, .memory = true });
+    // Only the guest timer is being stopped. Retain the PL2 timer route
+    // through a PL1 panic. The Hyp handoff itself disables CNTHP.
+    const reg = CORE_TIMER_IRQCNTL_BASE + cid * 4;
+    hw.write32(reg, hw.read32(reg) & 0x40);
 }
 
 pub inline fn enableIrq() void {
@@ -173,15 +174,20 @@ pub inline fn disableIrq() void {
     asm volatile ("cpsid i" ::: .{ .memory = true });
 }
 
-/// Read CNTFRQ (19.2 MHz on Pi 2B, 62.5 MHz on QEMU raspi2b) and configure 100 Hz quantum.
+/// Measure the effective counter rate before sealing the shared PL2 page.
 pub fn initTimerFreq() void {
     if (!hw.IS_ARMV7) return;
-    var frq = asm volatile ("mrc p15, 0, %[r], c14, c0, 0"
+    advertised_hz = asm volatile ("mrc p15, 0, %[r], c14, c0, 0"
         : [r] "=r" (-> u32),
     );
-    if (frq == 0) frq = 19_200_000;
-    timer_freq_hz = frq;
-    quantum_ticks = frq / 100; // 100 Hz = 10 ms time slice!
+    const f = @import("foundation.zig");
+    const start = hw.nowUs();
+    const t0 = f.readCntpct();
+    hw.delayUs(policy.calibration_us);
+    const ticks = f.readCntpct() -% t0;
+    timer_freq_hz = policy.counterHz(advertised_hz, ticks, hw.nowUs() -% start);
+    setQuantumMs(quantum_ms);
+    hw.dsb();
 }
 
 /// Wake up Cores 1, 2, and 3 on BCM2836/2837 via Local Mailbox 3 + SEV!
@@ -233,9 +239,8 @@ pub fn bootSecondaryCores() u32 {
 }
 
 /// Safely park Cores 1..3 into the high-RAM stub (0x01F0_1000) before Core 0 hot-reloads a new kernel!
-pub fn parkSecondaryCoresForHotload() void {
-    if (!hw.IS_ARMV7) return;
-    if (online_core_count <= 1) return;
+pub fn parkSecondaryCoresForHotload() bool {
+    if (!hw.IS_ARMV7) return true;
 
     // 1. Copy position-independent parking stub to 0x01F0_1000 and clean to PoC
     const s_start = @intFromPtr(@extern(*const u8, .{ .name = "smp_park_stub_start" }));
@@ -251,15 +256,13 @@ pub fn parkSecondaryCoresForHotload() void {
         asm volatile ("mcr p15, 0, %[addr], c7, c10, 1"
             :
             : [addr] "r" (@as(u32, @truncate(a))),
-            : .{ .memory = true }
-        );
+            : .{ .memory = true });
     }
     hw.dsb();
     asm volatile ("mcr p15, 0, %[z], c7, c1, 0" // ICIALLUIS
         :
         : [z] "r" (@as(u32, 0)),
-        : .{ .memory = true }
-    );
+        : .{ .memory = true });
     hw.dsb();
     hw.isb();
 
@@ -268,23 +271,18 @@ pub fn parkSecondaryCoresForHotload() void {
     hw.dsb();
     asm volatile ("sev" ::: .{ .memory = true });
 
-    // 3. Wait up to 250ms for all online secondary cores to acknowledge parking
+    // The relocated assembly acknowledges after the last access to the
+    // old kernel. A timed-out core must never run through overwritten code.
     const t0 = hw.nowUs();
-    while ((hw.nowUs() -% t0) < 250_000) {
+    while ((hw.nowUs() -% t0) < @import("foundation_policy.zig").park_timeout_us) {
         var all_done = true;
-        var c: usize = 1;
-        while (c < 4) : (c += 1) {
-            if (@atomicLoad(u32, &core_online_flags[c], .acquire) != 0 and
-                @atomicLoad(u32, &core_parked_flags[c], .acquire) == 0)
-            {
-                all_done = false;
-            }
+        for (1..MAX_CORES) |c| {
+            if (isCoreOnline(c) and @atomicLoad(u32, &core_parked_flags[c], .acquire) == 0) all_done = false;
         }
-        if (all_done) break;
+        if (all_done) return true;
         hw.delayUs(500);
     }
-    // Brief grace delay so their last instruction enters the 0x01F0_1000 WFE loop
-    hw.delayMs(5);
+    return false;
 }
 
 /// Called from a secondary core when it sees park_req == 1. Never returns!
@@ -293,7 +291,6 @@ pub fn enterParkStub(cid: u32) noreturn {
     disableCoreTimer(cid);
     mmu.setDacr(mmu.DACR_KERNEL);
     mmu.cleanInvalidateL1DcacheV7();
-    if (cid < 4) @atomicStore(u32, &core_parked_flags[cid], 1, .release);
     hw.dsb();
     if (hyp_el2.isActive()) {
         // Re-enter EL2 HYP mode (0x1A) via HVC #0xB008 so hot-reloaded kernel wakes secondary core IN HYP!
@@ -312,14 +309,12 @@ export fn secondaryCoreMain(cid: u32) callconv(.c) noreturn {
     mmu.enableSecondaryV7();
     installVectors();
 
-    // 2. Announce online to Core 0
+    // Make the protection and timer state visible before publishing online.
+    _ = hyp_el2.armStage2OnThisCore();
+    initCoreTimer(cid);
+    _ = hyp_el2.armCnthpOnThisCore();
     if (cid < 4) @atomicStore(u32, &core_online_flags[cid], 1, .release);
     hw.dsb();
     asm volatile ("sev" ::: .{ .memory = true });
-
-    // 3. Start per-core 100 Hz SVC Timer IRQ + 50 Hz un-maskable EL2 CNTHP FIQ + Stage-2 VTTBR wall!
-    initCoreTimer(cid);
-    _ = hyp_el2.armCnthpOnThisCore();
-    _ = hyp_el2.armStage2OnThisCore();
     sched.enterSecondaryScheduler(cid);
 }

@@ -1,4 +1,5 @@
 const hw = @import("hw.zig");
+const uhd = @import("uhd.zig");
 
 extern const __dma_start: u8;
 extern const __dma_end: u8;
@@ -34,8 +35,7 @@ pub inline fn setDacr(val: u32) void {
     asm volatile ("mcr p15, 0, %[d], c3, c0, 0"
         :
         : [d] "r" (val),
-        : .{ .memory = true }
-    );
+        : .{ .memory = true });
     hw.isb();
 }
 
@@ -78,8 +78,7 @@ pub fn maintainAllCachesV7(comptime clean: bool) void {
         asm volatile ("mcr p15, 2, %[v], c0, c0, 0"
             :
             : [v] "r" (csselr),
-            : .{ .memory = true }
-        );
+            : .{ .memory = true });
         hw.isb();
 
         const ccsidr = asm volatile ("mrc p15, 1, %[r], c0, c0, 0"
@@ -99,14 +98,12 @@ pub fn maintainAllCachesV7(comptime clean: bool) void {
                     asm volatile ("mcr p15, 0, %[v], c7, c14, 2" // DCCISW
                         :
                         : [v] "r" (val),
-                        : .{ .memory = true }
-                    );
+                        : .{ .memory = true });
                 } else {
                     asm volatile ("mcr p15, 0, %[v], c7, c6, 2" // DCISW
                         :
                         : [v] "r" (val),
-                        : .{ .memory = true }
-                    );
+                        : .{ .memory = true });
                 }
             }
         }
@@ -116,8 +113,7 @@ pub fn maintainAllCachesV7(comptime clean: bool) void {
     asm volatile ("mcr p15, 2, %[v], c0, c0, 0"
         :
         : [v] "r" (@as(u32, 0)),
-        : .{ .memory = true }
-    );
+        : .{ .memory = true });
     hw.dsb();
     hw.isb();
 }
@@ -133,8 +129,7 @@ pub fn cleanInvalidateL1DcacheV7() void {
     asm volatile ("mcr p15, 2, %[v], c0, c0, 0"
         :
         : [v] "r" (@as(u32, 0)),
-        : .{ .memory = true }
-    );
+        : .{ .memory = true });
     hw.isb();
     const ccsidr = asm volatile ("mrc p15, 1, %[r], c0, c0, 0"
         : [r] "=r" (-> u32),
@@ -151,8 +146,7 @@ pub fn cleanInvalidateL1DcacheV7() void {
             asm volatile ("mcr p15, 0, %[v], c7, c14, 2" // DCCISW
                 :
                 : [v] "r" (val),
-                : .{ .memory = true }
-            );
+                : .{ .memory = true });
         }
     }
     hw.dsb();
@@ -193,6 +187,9 @@ pub fn enable(vc_mem_base: usize, vc_mem_size: usize) MmuReport {
         } else if (vc_mem_size > 0 and mb >= fb_mb_start and mb < fb_mb_end) {
             // Entire VideoCore RAM aperture — Kernel-ONLY!
             attrs = ATTR_NORMAL_NC | share_bit;
+        } else if (hw.IS_ARMV7 and mb >= uhd.base_mb and mb < uhd.end_mb) {
+            // VC4 renders into shared physical pages. Avoid cached CPU aliases.
+            attrs = ATTR_NORMAL_NC | share_bit | DESC_XN;
         } else if (hw.IS_ARMV7 and mb >= USER_SANDBOX_MB_START and mb < USER_SANDBOX_MB_START + USER_SANDBOX_COUNT) {
             // Hardware-isolated 1 MB User App Sandbox (Domain 1..8, AP=11 User RW!)
             const dom: u32 = (mb - USER_SANDBOX_MB_START) + 1;
@@ -226,8 +223,7 @@ pub fn enable(vc_mem_base: usize, vc_mem_size: usize) MmuReport {
         asm volatile ("mcr p15, 0, %[v], c1, c0, 1"
             :
             : [v] "r" (actlr),
-            : .{ .memory = true }
-        );
+            : .{ .memory = true });
         hw.isb();
     }
 
@@ -241,8 +237,7 @@ pub fn enable(vc_mem_base: usize, vc_mem_size: usize) MmuReport {
             \\mcr p15, 0, %[z], c8, c7, 0
             :
             : [z] "r" (@as(u32, 0)),
-            : .{ .memory = true }
-        );
+            : .{ .memory = true });
     } else {
         // ARMv6: invalidate I+D caches, branch target cache, TLB
         asm volatile (
@@ -251,8 +246,7 @@ pub fn enable(vc_mem_base: usize, vc_mem_size: usize) MmuReport {
             \\mcr p15, 0, %[z], c8, c7, 0
             :
             : [z] "r" (@as(u32, 0)),
-            : .{ .memory = true }
-        );
+            : .{ .memory = true });
     }
     hw.dsb();
 
@@ -288,8 +282,7 @@ pub fn enable(vc_mem_base: usize, vc_mem_size: usize) MmuReport {
     asm volatile ("mcr p15, 0, %[v], c1, c0, 0"
         :
         : [v] "r" (sctlr),
-        : .{ .memory = true }
-    );
+        : .{ .memory = true });
     hw.dsb();
     hw.isb();
 
@@ -316,16 +309,14 @@ pub fn enableSecondaryV7() void {
     asm volatile ("mcr p15, 0, %[v], c1, c0, 1"
         :
         : [v] "r" (actlr),
-        : .{ .memory = true }
-    );
+        : .{ .memory = true });
     hw.isb();
 
     // Invalidate ONLY this core's private L1 D-cache (level 0)
     asm volatile ("mcr p15, 2, %[v], c0, c0, 0"
         :
         : [v] "r" (@as(u32, 0)),
-        : .{ .memory = true }
-    );
+        : .{ .memory = true });
     hw.isb();
     const ccsidr = asm volatile ("mrc p15, 1, %[r], c0, c0, 0"
         : [r] "=r" (-> u32),
@@ -342,8 +333,7 @@ pub fn enableSecondaryV7() void {
             asm volatile ("mcr p15, 0, %[v], c7, c6, 2"
                 :
                 : [v] "r" (val),
-                : .{ .memory = true }
-            );
+                : .{ .memory = true });
         }
     }
     // Invalidate I-cache + branch predictor + TLB
@@ -353,8 +343,7 @@ pub fn enableSecondaryV7() void {
         \\mcr p15, 0, %[z], c8, c7, 0
         :
         : [z] "r" (@as(u32, 0)),
-        : .{ .memory = true }
-    );
+        : .{ .memory = true });
     hw.dsb();
 
     // Load identical TTBR0 / TTBCR / DACR as Core 0
@@ -379,8 +368,7 @@ pub fn enableSecondaryV7() void {
     asm volatile ("mcr p15, 0, %[v], c1, c0, 0"
         :
         : [v] "r" (sctlr),
-        : .{ .memory = true }
-    );
+        : .{ .memory = true });
     hw.dsb();
     hw.isb();
 }

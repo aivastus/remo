@@ -24,7 +24,7 @@ pub const ProcState = enum(u8) {
     running = 2,
     sleeping = 3,
     zombie = 4,
-    sin_city = 5, // Permanently banished by The Matrix Judge (context + 1MB sandbox wiped!)
+    sin_city = 5, // Retired user context
 
     pub fn shortName(self: ProcState) []const u8 {
         return switch (self) {
@@ -105,7 +105,13 @@ var trace_ring: [TRACE_CAP]TraceEvent = @splat(.{});
 var trace_seq: u32 = 0;
 
 // OSDI '26 Xkernel: Live-tunable scheduling policy (0 = Priority RR, 1 = Pure Fair RR)
-pub var sched_policy: u8 = 0;
+var sched_policy: u32 = 0;
+pub fn isFair() bool {
+    return @atomicLoad(u32, &sched_policy, .acquire) != 0;
+}
+pub fn setFair(fair: bool) void {
+    @atomicStore(u32, &sched_policy, @intFromBool(fair), .release);
+}
 
 fn recordTraceLocked(t_us: u64, cid: u32, reason: u8, from_pid: u32, to_pid: u32) void {
     trace_ring[trace_seq % TRACE_CAP] = .{
@@ -211,8 +217,7 @@ inline fn svc0(nr: u32) i32 {
     return asm volatile ("svc #0"
         : [ret] "={r0}" (-> i32),
         : [n] "{r7}" (nr),
-        : .{ .r1 = true, .r2 = true, .r3 = true, .r12 = true, .lr = true, .memory = true }
-    );
+        : .{ .r1 = true, .r2 = true, .r3 = true, .r12 = true, .lr = true, .memory = true });
 }
 
 inline fn svc1(nr: u32, a0: u32) i32 {
@@ -220,8 +225,7 @@ inline fn svc1(nr: u32, a0: u32) i32 {
         : [ret] "={r0}" (-> i32),
         : [n] "{r7}" (nr),
           [p0] "{r0}" (a0),
-        : .{ .r1 = true, .r2 = true, .r3 = true, .r12 = true, .lr = true, .memory = true }
-    );
+        : .{ .r1 = true, .r2 = true, .r3 = true, .r12 = true, .lr = true, .memory = true });
 }
 
 inline fn svc3(nr: u32, a0: u32, a1: u32, a2: u32) i32 {
@@ -231,8 +235,18 @@ inline fn svc3(nr: u32, a0: u32, a1: u32, a2: u32) i32 {
           [p0] "{r0}" (a0),
           [p1] "{r1}" (a1),
           [p2] "{r2}" (a2),
-        : .{ .r3 = true, .r12 = true, .lr = true, .memory = true }
-    );
+        : .{ .r3 = true, .r12 = true, .lr = true, .memory = true });
+}
+
+/// Yield a kernel worker until its next timer tick. Save the wake deadline
+/// under the same lock as retirement so another core cannot dispatch early.
+pub fn sleepWorker() void {
+    const flags = sched_lock.lockIrqSave();
+    const slot = core_stats[smp.coreId()].cur_slot;
+    procs[slot].wake_us = hw.nowUs() + 100;
+    sched_lock.unlockIrqRestore(flags);
+    const yield_now = @extern(*const fn () callconv(.c) void, .{ .name = "remox_yield_now" });
+    yield_now();
 }
 
 /// Idle thread for secondary cores (Cores 1..3): sleeps in WFI until next 10ms timer IRQ!
@@ -257,7 +271,9 @@ fn core1ComputeMain(_: usize) callconv(.c) void {
         if (core1_geom_pump) |pump_fn| {
             pump_fn();
         }
-        hw.delayUs(400); // Sub-millisecond wakeup for 60 FPS lock-free Core 1 <-> V3D ping-pong!
+        if (@atomicLoad(u32, &@import("vchiq.zig").v3d_running, .acquire) != 0) {
+            hw.delayUs(400);
+        } else asm volatile ("wfi" ::: .{ .memory = true });
     }
 }
 
@@ -289,9 +305,10 @@ pub fn exitCurrentProcess(code: i32) noreturn {
     const flags = sched_lock.lockIrqSave();
     const slot = core_stats[cid].cur_slot;
     if (slot < MAX_PROCS and procs[slot].pid != 0) {
-        procs[slot].state = .zombie;
+        // This CPU is still executing on the task's stack. Publish the
+        // reusable slot only after saving context in retireSliceLocked.
+        procs[slot].kill_requested = true;
         procs[slot].exit_code = code;
-        procs[slot].running_core = 255;
     }
     sched_lock.unlockIrqRestore(flags);
 
@@ -337,12 +354,36 @@ pub fn spawnUserSandbox(name: []const u8, entry_addr: usize, sandbox_base: usize
     return spawnUserSandboxWithWcet(name, entry_addr, sandbox_base, domain_id, arg, 0);
 }
 
+fn sandboxBusyLocked(base: usize) bool {
+    for (&procs) |*p| {
+        if (p.is_kernel or p.sandbox_base != base) continue;
+        switch (p.state) {
+            .running, .ready, .sleeping => return true,
+            else => {},
+        }
+    }
+    return false;
+}
+
+pub fn sandboxBusy(base: usize) bool {
+    const flags = sched_lock.lockIrqSave();
+    defer sched_lock.unlockIrqRestore(flags);
+    return sandboxBusyLocked(base);
+}
+
 /// Spawn a hardware-isolated ARMv7 USR-mode process with an optional hardware CNTP WCET fuse (`wcet_budget_us`)!
 /// If it exceeds `wcet_budget_us` or hits an MMU/UNDEF trap, The Matrix Judge permanently banishes it to Sin City!
 pub fn spawnUserSandboxWithWcet(name: []const u8, entry_addr: usize, sandbox_base: usize, domain_id: u8, arg: usize, wcet_budget_us: u64) u32 {
+    return spawnBound(name, entry_addr, sandbox_base, domain_id, arg, wcet_budget_us, null);
+}
+
+/// Set up a private reply channel before another core can dispatch the PID.
+/// The callback runs under the scheduler lock and must never block.
+pub fn spawnBound(name: []const u8, entry_addr: usize, sandbox_base: usize, domain_id: u8, arg: usize, wcet_budget_us: u64, bind: ?*const fn (u32) void) u32 {
     const flags = sched_lock.lockIrqSave();
     defer sched_lock.unlockIrqRestore(flags);
 
+    if (sandboxBusyLocked(sandbox_base)) return 0;
     var slot: ?usize = null;
     var i: usize = 4;
     while (i < MAX_PROCS) : (i += 1) {
@@ -383,12 +424,13 @@ pub fn spawnUserSandboxWithWcet(name: []const u8, entry_addr: usize, sandbox_bas
         .entry_arg = arg,
     };
     procs[s].setName(name);
+    if (bind) |f| f(pid);
     return pid;
 }
 
 /// Ruthlessly banish a misbehaving USR-mode (EL0) process to SIN CITY:
 ///   1. Permanently seals PCB state as `.sin_city` (never rescheduled).
-///   2. Zeroes its entire 16 KB kernel context stack AND its entire 1 MB MMU-Domain sandbox RAM!
+///   2. Invalidates the saved stack and clears the first and last 64 KiB.
 ///   3. Records its crime into The Foundation's immutable Sin City Tribunal Ring.
 fn banishToSinCityLocked(
     slot: usize,
@@ -536,7 +578,7 @@ pub fn spawn(name: []const u8, entry: ProcFn, arg: usize, priority: u8, affinity
 /// Start built-in SMP background daemon(s) after secondary cores are awake.
 pub fn startSystemDaemons() void {
     if (!hw.IS_ARMV7) return;
-    _ = spawn("os1-3d-geom", core1ComputeMain, 0, 1, 1, true);
+    _ = spawn("os1-3d-geom", core1ComputeMain, 0, 2, 1, true);
     _ = spawn("os2-audio", kworkerMain, 0, 2, 2, true);
     // Dedicated OS-3 Immortal Debugger & Live Video Streamer pinned EXCLUSIVELY to Core 3!
     _ = spawn("os3-dbg-vid", multikernel.core3ImmortalDebuggerMain, 0, 0, 3, true);
@@ -551,9 +593,11 @@ pub fn killPid(pid: u32) bool {
     var i: usize = 4;
     while (i < MAX_PROCS) : (i += 1) {
         if (procs[i].pid == pid and procs[i].state != .unused) {
+            if (procs[i].is_kernel) return false;
             if (procs[i].state == .running) {
                 // Mark for immediate preemption death on its next 10ms tick
                 procs[i].kill_requested = true;
+                procs[i].exit_code = -9;
             } else {
                 procs[i].state = .zombie;
                 procs[i].exit_code = -9;
@@ -589,28 +633,34 @@ pub fn enterSecondaryScheduler(cid: u32) noreturn {
     remox_enter_task(first_sp);
 }
 
+const Rotation = @import("rotation.zig").Rotation;
+var rotation: [4]Rotation = @splat(.{});
+
 /// Internal helper (called with sched_lock held): pick next READY process for `cid` (1..3).
 /// Supports Xkernel live-tunable policy: 0 = Priority Round-Robin, 1 = Pure Fair Round-Robin!
-fn pickNextSlotLocked(cid: u32, prev_slot: usize) usize {
+fn pickNextSlotLocked(cid: u32) usize {
     var best_slot: usize = cid; // Default fallback: this core's idle thread (slot 1..3)
     var best_prio: u8 = 4;
+    const fair = isFair();
+    const isolated = foundation.isIsolated(cid);
 
-    var step: usize = 1;
-    while (step <= MAX_PROCS) : (step += 1) {
-        const idx = (prev_slot + step) % MAX_PROCS;
-        if (idx == 0) continue; // Slot 0 is Core 0's UI OS
+    for (1..MAX_PROCS) |idx| {
         const p = &procs[idx];
-        if (p.state != .ready) continue;
+        if (p.state != .ready or (isolated and !p.is_kernel)) continue;
         // Core 3 is reserved EXCLUSIVELY for OS-3 Immortal Debugger (affinity == 3)!
         if (cid == 3 and p.core_affinity != 3) continue;
         if (p.core_affinity >= 0 and @as(u32, @intCast(p.core_affinity)) != cid) continue;
-        const eff_prio: u8 = if (sched_policy == 1 and p.priority < 3) 1 else p.priority;
-        if (eff_prio < best_prio) {
+        // CPU 1 shares normal rotation when there is no geometry work.
+        // During V3D it must meet the deadline for the next vertex buffer.
+        const rendering = p.is_kernel and p.core_affinity == 1 and p.priority == 2 and
+            @atomicLoad(u32, &@import("vchiq.zig").v3d_running, .acquire) != 0;
+        const eff_prio = @import("foundation_policy.zig").rank(if (rendering) 1 else p.priority, fair);
+        if (rotation[cid].better(eff_prio, idx, best_prio, best_slot)) {
             best_prio = eff_prio;
             best_slot = idx;
-            if (sched_policy == 1 and eff_prio == 1) break;
         }
     }
+    rotation[cid].selected(best_prio, best_slot);
     return best_slot;
 }
 
@@ -649,6 +699,21 @@ fn accountBlinkLocked(cid: u32, now_us: u64) void {
     }
 }
 
+// Voluntary yields and timer preemption charge the same cumulative budget.
+fn retireSliceLocked(cid: u32, cur_slot: usize, cur_sp: usize) void {
+    if (!procs[cur_slot].is_kernel and procs[cur_slot].wcet_budget_us > 0 and procs[cur_slot].run_us_total >= procs[cur_slot].wcet_budget_us) {
+        const fault_pc: u32 = if (cur_sp != 0) @as([*]const u32, @ptrFromInt(cur_sp))[82] else 0;
+        banishToSinCityLocked(cur_slot, cid, .wcet_overrun, fault_pc, @truncate(procs[cur_slot].wcet_budget_us), @truncate(procs[cur_slot].run_us_total));
+    } else if (procs[cur_slot].kill_requested) {
+        procs[cur_slot].state = .zombie;
+        procs[cur_slot].running_core = 255;
+        procs[cur_slot].kill_requested = false;
+    } else if (procs[cur_slot].state == .running) {
+        procs[cur_slot].state = if (procs[cur_slot].wake_us != 0) .sleeping else .ready;
+        procs[cur_slot].running_core = 255;
+    }
+}
+
 /// Preemptive Timer IRQ Scheduler Entry (called from `remox_irq_entry` in start_v7.S!).
 export fn remoxIrqPreempt(cid: u32, cur_sp: usize) callconv(.c) usize {
     // 1. Re-arm THIS core's ARM Generic Physical Timer using Xkernel live quantum!
@@ -678,11 +743,13 @@ export fn remoxIrqPreempt(cid: u32, cur_sp: usize) callconv(.c) usize {
     defer sched_lock.unlock();
 
     // Update global jiffies & wake sleeping processes
-    if (cid == 0) {
-        total_jiffies +%= 1;
+    if (cid == 0) total_jiffies +%= 1;
+    if (cid == 0 or cid == 1) {
         var i: usize = 4;
         while (i < MAX_PROCS) : (i += 1) {
+            if (cid == 1 and procs[i].core_affinity != 1) continue;
             if (procs[i].state == .sleeping and now_us >= procs[i].wake_us) {
+                procs[i].wake_us = 0;
                 procs[i].state = .ready;
             }
         }
@@ -690,7 +757,7 @@ export fn remoxIrqPreempt(cid: u32, cur_sp: usize) callconv(.c) usize {
 
     const cs = &core_stats[cid];
     cs.ticks_total +%= 1;
-    if (cid == 1 or cid == 2) multikernel.beat(cid);
+    // The worker loop owns its heartbeat. Timer delivery alone is insufficient.
     const cur_slot = cs.cur_slot;
     if (cur_slot < MAX_PROCS) procs[cur_slot].ticks_total +%= 1;
 
@@ -703,20 +770,9 @@ export fn remoxIrqPreempt(cid: u32, cur_sp: usize) callconv(.c) usize {
     // Cores 1..3: True Preemptive Context Switch + Hardware CNTP WCET Fuse Enforcement!
     const from_pid = procs[cur_slot].pid;
     procs[cur_slot].sp = cur_sp;
-    if (!procs[cur_slot].is_kernel and procs[cur_slot].wcet_budget_us > 0 and procs[cur_slot].run_us_total >= procs[cur_slot].wcet_budget_us) {
-        const fault_pc: u32 = if (cur_sp != 0) @as([*]const u32, @ptrFromInt(cur_sp))[82] else 0;
-        banishToSinCityLocked(cur_slot, cid, .wcet_overrun, fault_pc, @truncate(procs[cur_slot].wcet_budget_us), @truncate(procs[cur_slot].run_us_total));
-    } else if (procs[cur_slot].kill_requested) {
-        procs[cur_slot].state = .zombie;
-        procs[cur_slot].exit_code = -9;
-        procs[cur_slot].running_core = 255;
-        procs[cur_slot].kill_requested = false;
-    } else if (procs[cur_slot].state == .running) {
-        procs[cur_slot].state = .ready;
-        procs[cur_slot].running_core = 255;
-    }
+    retireSliceLocked(cid, cur_slot, cur_sp);
 
-    const next_slot = pickNextSlotLocked(cid, cur_slot);
+    const next_slot = pickNextSlotLocked(cid);
     procs[next_slot].state = .running;
     procs[next_slot].running_core = @truncate(cid);
     cs.cur_slot = next_slot;
@@ -742,12 +798,9 @@ export fn remoxYieldSwitch(cid: u32, cur_sp: usize) callconv(.c) usize {
     const cur_slot = cs.cur_slot;
     const from_pid = procs[cur_slot].pid;
     procs[cur_slot].sp = cur_sp;
-    if (procs[cur_slot].state == .running) {
-        procs[cur_slot].state = .ready;
-        procs[cur_slot].running_core = 255;
-    }
+    retireSliceLocked(cid, cur_slot, cur_sp);
 
-    const next_slot = pickNextSlotLocked(cid, cur_slot);
+    const next_slot = pickNextSlotLocked(cid);
     procs[next_slot].state = .running;
     procs[next_slot].running_core = @truncate(cid);
     cs.cur_slot = next_slot;
@@ -771,6 +824,14 @@ export fn remoxSvcDispatch(nr: u32, a0: u32, a1: u32, a2: u32) callconv(.c) i32 
         },
         SYS_GETCPU => return @intCast(cid),
         SYS_CLOCK_US => return @bitCast(@as(u32, @truncate(hw.nowUs()))),
+        @import("uhd.zig").submit_call, @import("uhd.zig").sample_call, @import("uhd.zig").overlay_call => {
+            const uhd = @import("uhd.zig");
+            const slot = core_stats[cid].cur_slot;
+            if (slot < 4 or slot >= MAX_PROCS or procs[slot].is_kernel) return -1;
+            const p = &procs[slot];
+            if (nr != uhd.submit_call) return uhd.exchange(p.pid, p.sandbox_base, @import("app_loader.zig").APP_SLOT_STRIDE, a0, nr == uhd.overlay_call);
+            return uhd.submit(p.pid, p.sandbox_base, @import("app_loader.zig").APP_SLOT_STRIDE, a0, a1, a2);
+        },
         SYS_WRITE => {
             // write(fd=1|2, buf, len) -> capability + sandbox bounds validated!
             const slot = core_stats[cid].cur_slot;
@@ -781,7 +842,7 @@ export fn remoxSvcDispatch(nr: u32, a0: u32, a1: u32, a2: u32) callconv(.c) i32 
                     if ((p.caps & CAP_STDOUT) == 0) return -1; // EPERM
                     // Confused-deputy defense: user pointer MUST lie inside its own 1 MB sandbox!
                     const sb = p.sandbox_base;
-                    if (a1 < sb or (@as(usize, a1) + len) > (sb + 0x0010_0000)) {
+                    if (a1 < sb or a1 - sb > @import("app_loader.zig").APP_SLOT_STRIDE - len) {
                         const fl = sched_lock.lockIrqSave();
                         recordSecurityTrapLocked("SVC-ESC", p.pid, p.nameSlice(), p.domain_id, 0xE014, a1, 0);
                         sched_lock.unlockIrqRestore(fl);
@@ -809,7 +870,7 @@ export fn remoxSvcDispatch(nr: u32, a0: u32, a1: u32, a2: u32) callconv(.c) i32 
             const slot = core_stats[cid].cur_slot;
             if (slot >= 4 and slot < MAX_PROCS) {
                 procs[slot].wake_us = wake;
-                procs[slot].state = .sleeping;
+                // The context switch publishes .sleeping after saving SP.
             }
             sched_lock.unlockIrqRestore(flags);
             if (hw.IS_ARMV7) {
@@ -876,7 +937,7 @@ export fn remoxSecurityTrap(kind: u32, fsr: u32, far: u32, fault_pc: u32) callco
     }
 
     // Pick next healthy task on this core and switch DACR!
-    const next_slot = if (cid != 0) pickNextSlotLocked(cid, cur_slot) else 0;
+    const next_slot = if (cid != 0) pickNextSlotLocked(cid) else 0;
     procs[next_slot].state = .running;
     procs[next_slot].running_core = @truncate(cid);
     core_stats[cid].cur_slot = next_slot;
@@ -893,7 +954,7 @@ export fn remoxSecurityTrap(kind: u32, fsr: u32, far: u32, fault_pc: u32) callco
 /// Format Dinosaur-Book `ps` + OSDI '26 Blink + Hardware Isolation Domain table (`./tools/remo.py ps`).
 pub fn formatPs(out: []u8) []const u8 {
     var pos: usize = 0;
-    const pol_name: []const u8 = if (sched_policy == 1) "fair_rr" else "prio_rr";
+    const pol_name: []const u8 = if (isFair()) "fair_rr" else "prio_rr";
     const hdr = std.fmt.bufPrint(
         out[pos..],
         "REMOX SMP CORES={d}  QUANTUM={d}ms ({s})  SYSCALLS={d}  SEC_TRAPS={d}\n" ++

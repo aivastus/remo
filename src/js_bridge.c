@@ -180,10 +180,6 @@ extern const char *remox_js_asset_name(uint32_t idx, uint32_t *out_len);
 extern void remox_js_beat(void);
 extern void remox_js_gfx_blit_abgr(const uint32_t *src, uint32_t src_len, uint32_t w, uint32_t h);
 
-static void noop_ab_free(JSRuntime *rt, void *opaque, void *ptr) {
-    (void)rt; (void)opaque; (void)ptr;
-}
-
 static JSValue js_console_log(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
     (void)this_val;
     for (int i = 0; i < argc; i++) {
@@ -302,7 +298,8 @@ static JSValue js_remox_asset(JSContext *ctx, JSValueConst this_val, int argc, J
     const uint8_t *data = remox_js_find_asset(name, (uint32_t)nlen, &dlen);
     JS_FreeCString(ctx, name);
     if (!data) return JS_NULL;
-    JSValue ab = JS_NewArrayBuffer(ctx, (uint8_t *)data, (size_t)dlen, noop_ab_free, NULL, 0);
+    // Uint8Array is mutable. Keep JS writes away from the verified native pack.
+    JSValue ab = JS_NewArrayBufferCopy(ctx, data, (size_t)dlen);
     if (JS_IsException(ab)) return ab;
     JSValue global = JS_GetGlobalObject(ctx);
     JSValue u8_ctor = JS_GetPropertyStr(ctx, global, "Uint8Array");
@@ -382,10 +379,18 @@ static JSValue js_fs_rm(JSContext *ctx, JSValueConst this_val, int argc, JSValue
 static JSRuntime *g_rt = NULL;
 static JSContext *g_ctx = NULL;
 
+extern int remox_js_expired(void);
+static int interrupt_expired(JSRuntime *rt, void *opaque) {
+    (void)rt;
+    (void)opaque;
+    return remox_js_expired();
+}
+
 int remox_qjs_init(void) {
     if (g_ctx) return 1;
     g_rt = JS_NewRuntime();
     if (!g_rt) return 0;
+    JS_SetInterruptHandler(g_rt, interrupt_expired, NULL);
     JS_SetMemoryLimit(g_rt, 24 * 1024 * 1024);
     JS_SetMaxStackSize(g_rt, 256 * 1024);
 
@@ -471,7 +476,7 @@ int remox_qjs_eval(const char *code, uint32_t code_len, char *out_buf, uint32_t 
 static JSValue g_n7_frame_fn = JS_UNDEFINED;
 static int g_n7_ready = 0;
 
-/// Load & initialize the real ES2023 Nexus 7 JS DemoEngine once (zero-copy ROM assets, 16:9 widescreen)!
+/// Initialize the JavaScript player once, with its own writable asset buffers.
 int remox_qjs_n7_boot(const char *engine_src, uint32_t engine_len, char *err_buf, uint32_t err_cap) {
     if (!remox_qjs_init()) return -1;
     remox_js_beat();
@@ -539,6 +544,12 @@ int remox_qjs_n7_boot(const char *engine_src, uint32_t engine_len, char *err_buf
     } else {
         static const char *RST_JS = "if (globalThis.__n7_reset) globalThis.__n7_reset();";
         JSValue rv = JS_Eval(g_ctx, RST_JS, strlen(RST_JS), "n7_rst.js", JS_EVAL_TYPE_GLOBAL);
+        if (JS_IsException(rv)) {
+            JSValue exc = JS_GetException(g_ctx);
+            JS_FreeValue(g_ctx, exc);
+            snprintf(err_buf, err_cap, "JS engine reset failed");
+            return -1;
+        }
         JS_FreeValue(g_ctx, rv);
     }
     return 0;

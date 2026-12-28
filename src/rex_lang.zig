@@ -18,7 +18,7 @@ const hw = @import("hw.zig");
 
 // Executable 64 KB JIT/EBT native code arena in cached WBWA kernel RAM (Domain 0, executable!)
 const MAX_INSNS: usize = 16384;
-var jit_code: [MAX_INSNS]u32 align(64) = undefined;
+var jit_code: [MAX_INSNS]u32 align(64) linksection(".rex_code") = undefined;
 
 pub const CompiledFn5 = *const fn (u32, u32, u32, u32, u32) callconv(.c) i32;
 
@@ -672,20 +672,17 @@ fn flushJitCaches(insn_count: usize) void {
         asm volatile ("mcr p15, 0, %[addr], c7, c11, 1" // DCCMVAU
             :
             : [addr] "r" (@as(u32, @truncate(a))),
-            : .{ .memory = true }
-        );
+            : .{ .memory = true });
     }
     hw.dsb();
     asm volatile ("mcr p15, 0, %[z], c7, c5, 0" // ICIALLU
         :
         : [z] "r" (@as(u32, 0)),
-        : .{ .memory = true }
-    );
+        : .{ .memory = true });
     asm volatile ("mcr p15, 0, %[z], c7, c5, 6" // BPIALL
         :
         : [z] "r" (@as(u32, 0)),
-        : .{ .memory = true }
-    );
+        : .{ .memory = true });
     hw.dsb();
     hw.isb();
 }
@@ -700,6 +697,8 @@ pub fn compile(src: []const u8) CompileResult {
         return out;
     }
     const t0 = hw.nowUs();
+    const hyp = @import("hyp_el2.zig");
+    if (hyp.isActive() and !hyp.control(.jit_write)) return out;
     var c: Compiler = .{ .src = src };
     c.compileFunction();
     const dt: u32 = @intCast(hw.nowUs() -% t0);
@@ -711,52 +710,11 @@ pub fn compile(src: []const u8) CompileResult {
     }
 
     flushJitCaches(c.pc);
+    // A failed compilation leaves the arena non-executable.
+    if (hyp.isActive() and !hyp.control(.jit_execute)) return out;
     out.ok = true;
     out.entry = @ptrFromInt(@intFromPtr(&jit_code[0]));
     out.insn_count = c.pc;
     out.compile_us = dt;
     return out;
 }
-
-/// Built-in 60 FPS 16:9 Widescreen Demo Shader written 100% in REMOX `.rex` source code!
-/// Compiled live ON THE RASPBERRY PI into bare-metal ARMv7 machine code in <0.5 ms!
-pub const DEMO_SHADER_REX: []const u8 =
-    \\// REMOX Native Language (.rex) -> Compiled ON-DEVICE to ARMv7-A Machine Code!
-    \\// 16:9 Widescreen (424x256) Amiga Copper Plasma + Interference Tunnel @ 60 FPS!
-    \\fn render(fb, w, h, tick, sinlut) {
-    \\  let y = 0;
-    \\  let t1 = tick * 9;
-    \\  let t2 = tick * 13;
-    \\  let t3 = tick * 5;
-    \\  let cx = w >> 1;
-    \\  let cy = h >> 1;
-    \\  while (y < h) {
-    \\    let dy = y - cy;
-    \\    let dy2 = dy * dy;
-    \\    let sy = i16(sinlut, (y * 11 + t1) & 2047);
-    \\    let row = y * w;
-    \\    let x = 0;
-    \\    while (x < w) {
-    \\      let dx = x - cx;
-    \\      let dist = (dx * dx + dy2) >> 4;
-    \\      let s1 = i16(sinlut, (x * 7 - t2) & 2047);
-    \\      let s2 = i16(sinlut, (dist * 3 - t1 * 2) & 2047);
-    \\      let s3 = i16(sinlut, ((x + y) * 5 + t3) & 2047);
-    \\      let v = (s1 + sy + s2 + s3) >> 4;
-    \\      let r = (i16(sinlut, (v * 3 + t3) & 2047) + 256) >> 1;
-    \\      let g = (i16(sinlut, (v * 3 + 680 + t3) & 2047) + 256) >> 1;
-    \\      let b = (i16(sinlut, (v * 3 + 1360 + t3) & 2047) + 256) >> 1;
-    \\      if (r < 0) { r = 0; }
-    \\      if (r > 255) { r = 255; }
-    \\      if (g < 0) { g = 0; }
-    \\      if (g > 255) { g = 255; }
-    \\      if (b < 0) { b = 0; }
-    \\      if (b > 255) { b = 255; }
-    \\      fb[row + x] = 0xFF000000 | (r << 16) | (g << 8) | b;
-    \\      x = x + 1;
-    \\    }
-    \\    y = y + 1;
-    \\  }
-    \\  return w * h;
-    \\}
-;

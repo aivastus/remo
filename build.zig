@@ -5,21 +5,25 @@ pub fn build(b: *std.Build) void {
     const debug_mode = b.option(bool, "debug", "Build unoptimized Debug kernels") orelse false;
     const optimize: std.builtin.OptimizeMode = if (debug_mode) .Debug else .ReleaseFast;
 
-    // kernel.img — Raspberry Pi 1 (A/B/A+/B+) & Pi Zero / Zero W (BCM2835, ARM1176JZF-S ARMv6 + VFPv2)
-    const rpi1_target = b.resolveTargetQuery(.{
-        .cpu_arch = .arm,
-        .os_tag = .freestanding,
-        .abi = .eabihf,
-        .cpu_model = .{ .explicit = &std.Target.arm.cpu.arm1176jzf_s },
-    });
-    const rpi1_bin = addRpiKernel(b, .{
-        .name = "kernel",
-        .target = rpi1_target,
-        .optimize = optimize,
-        .start_asm = "src/start_v6.S",
-        .is_armv7 = false,
-        .periph_base = 0x2000_0000,
-    });
+    if (!(b.option(bool, "pi2-only", "Skip the legacy ARMv6 image and its embedded assets") orelse false)) {
+        // kernel.img — Raspberry Pi 1 (A/B/A+/B+) & Pi Zero / Zero W (BCM2835, ARM1176JZF-S ARMv6 + VFPv2)
+        const rpi1_target = b.resolveTargetQuery(.{
+            .cpu_arch = .arm,
+            .os_tag = .freestanding,
+            .abi = .eabihf,
+            .cpu_model = .{ .explicit = &std.Target.arm.cpu.arm1176jzf_s },
+        });
+        const rpi1_bin = addRpiKernel(b, .{
+            .name = "kernel",
+            .target = rpi1_target,
+            .optimize = optimize,
+            .start_asm = "src/start_v6.S",
+            .is_armv7 = false,
+            .periph_base = 0x2000_0000,
+        });
+
+        b.getInstallStep().dependOn(&b.addInstallBinFile(rpi1_bin, "kernel.img").step);
+    }
 
     // kernel7.img — Raspberry Pi 2B & Pi 3B/3B+/3A+ (BCM2836/BCM2837, Cortex-A7 ARMv7-A + VFPv4 + NEON)
     const rpi2_target = b.resolveTargetQuery(.{
@@ -37,10 +41,16 @@ pub fn build(b: *std.Build) void {
         .periph_base = 0x3F00_0000,
     });
 
-    b.getInstallStep().dependOn(&b.addInstallBinFile(rpi1_bin, "kernel.img").step);
     b.getInstallStep().dependOn(&b.addInstallBinFile(rpi2_bin, "kernel7.img").step);
 
     // Standalone independently hot-updatable REMOX `.rapp` applications (ARMv7 PIC)
+    const torus = addRappApp(b, rpi2_target, .ReleaseFast, "torus4k", "apps/torus4k.zig");
+    const install_torus = b.addInstallBinFile(torus, "torus4k.rapp");
+    b.getInstallStep().dependOn(&install_torus.step);
+    b.step("torus", "Build the independent UHD torus process").dependOn(&install_torus.step);
+    b.getInstallStep().dependOn(&b.addInstallBinFile(b.path("apps/nexus_wide.rex"), "nexus_wide.rex").step);
+    const wcet = addRappApp(b, rpi2_target, optimize, "wcet_hog", "apps/wcet_hog.zig");
+    b.getInstallStep().dependOn(&b.addInstallBinFile(wcet, "wcet_hog.rapp").step);
     const hello_rapp = addRappApp(b, rpi2_target, optimize, "posix_hello", "apps/posix_hello.zig");
     const stress_rapp = addRappApp(b, rpi2_target, optimize, "smp_stress", "apps/smp_stress.zig");
     const exploit_rapp = addRappApp(b, rpi2_target, optimize, "rogue_exploit", "apps/rogue_exploit.zig");
@@ -66,6 +76,14 @@ fn addRappApp(
         .stack_protector = false,
         .sanitize_c = .off,
     });
+    if (std.mem.eql(u8, name, "torus4k")) {
+        mod.addImport("geometry", b.createModule(.{
+            .root_source_file = b.path("src/torus_scene.zig"),
+            .target = target,
+            .optimize = optimize,
+            .pic = true,
+        }));
+    }
     const elf = b.addExecutable(.{
         .name = b.fmt("{s}.rapp.elf", .{name}),
         .root_module = mod,
@@ -94,21 +112,24 @@ fn addRpiKernel(b: *std.Build, spec: KernelSpec) std.Build.LazyPath {
     cfg_opts.addOption(bool, "is_armv7", spec.is_armv7);
     cfg_opts.addOption(u32, "periph_base", spec.periph_base);
 
-    const engine_mod = createNexus7EngineModule(b, spec.target, spec.optimize);
+    const engine_mod = createNexus7EngineModule(b, spec);
 
+    const compact = spec.is_armv7 and spec.optimize != .debug and (b.option(bool, "compact", "Optimize the Pi 2 resident image for size") orelse true);
     const kernel_mod = b.createModule(.{
         .root_source_file = b.path("src/main.zig"),
         .target = spec.target,
-        .optimize = spec.optimize,
+        .optimize = if (compact) .ReleaseSmall else spec.optimize,
+        .strip = false,
         .imports = &.{
             .{ .name = "build_config", .module = cfg_opts.createModule() },
-            .{ .name = "engine", .module = engine_mod },
         },
         .single_threaded = false,
         .stack_check = false,
         .stack_protector = false,
         .sanitize_c = .off,
     });
+    if (!spec.is_armv7) kernel_mod.addImport("engine", engine_mod);
+    var corridor_module: ?*std.Build.Module = null;
     if (corridor) {
         const root = b.option([]const u8, "p2d3", "Path to the P2D3 working tree") orelse "../p2d3";
         const scene = b.createModule(.{
@@ -116,41 +137,47 @@ fn addRpiKernel(b: *std.Build, spec: KernelSpec) std.Build.LazyPath {
             .target = spec.target,
             .optimize = spec.optimize,
         });
-        scene.addAnonymousImport("corridor.bin", .{
-            .root_source_file = .{ .cwd_relative = b.pathJoin(&.{ root, "zig-out/corridor.bin" }) },
-        });
-        kernel_mod.addImport("p2d3", scene);
+        corridor_module = scene;
     }
     kernel_mod.addAssemblyFile(b.path(spec.start_asm));
 
-    // Embed Fabrice Bellard's QuickJS ES2023 engine into ARMv7 REMOX (zero Linux, zero glibc!)
     if (spec.is_armv7) {
-        kernel_mod.addIncludePath(b.path("src/js_libc"));
-        kernel_mod.addIncludePath(b.path("third_party/quickjs"));
-        kernel_mod.addCSourceFiles(.{
-            .files = &.{
-                "third_party/quickjs/quickjs.c",
-                "third_party/quickjs/cutils.c",
-                "third_party/quickjs/dtoa.c",
-                "third_party/quickjs/libregexp.c",
-                "third_party/quickjs/libunicode.c",
-                "src/js_bridge.c",
-            },
-            .flags = &.{
-                "-std=gnu11",
-                "-O2",
-                "-DCONFIG_VERSION=\"2025-REMOX\"",
-                "-D_GNU_SOURCE",
-                "-DCONFIG_BIGNUM=0",
-                "-DNDEBUG",
-                "-fno-stack-protector",
-                "-Wno-unused-parameter",
-                "-Wno-sign-compare",
-                "-Wno-implicit-fallthrough",
-                "-Wno-array-bounds",
-                "-Wno-format-truncation",
-            },
-        });
+        const tool = b.path("tools/services.py");
+        const identity = b.addSystemCommand(&.{"python3"});
+        identity.addFileArg(tool);
+        identity.addArg("public");
+        identity.has_side_effects = true;
+        const key = identity.addOutputFileArg("service.pub");
+        kernel_mod.addAnonymousImport("service.pub", .{ .root_source_file = key });
+        const services = b.step("services", "Build signed Matrix disk services");
+        inline for (.{ "quickjs", "nexus7", "tvcal", "desktop", "scenes" }) |name| {
+            const js = comptime std.mem.eql(u8, name, "quickjs");
+            const module = b.createModule(.{
+                .root_source_file = b.path(if (js) "src/js_service.zig" else if (comptime std.mem.eql(u8, name, "nexus7")) "src/player_service.zig" else "src/" ++ name ++ "_service.zig"),
+                .target = spec.target,
+                .optimize = spec.optimize,
+                .single_threaded = false,
+                .stack_check = false,
+                .stack_protector = false,
+                .sanitize_c = .off,
+            });
+            module.addImport("build_config", cfg_opts.createModule());
+            if (comptime std.mem.eql(u8, name, "scenes")) {
+                if (corridor_module) |scene| module.addImport("p2d3", scene);
+            }
+            if (js) addQuickJs(b, module) else if (comptime std.mem.eql(u8, name, "nexus7")) module.addImport("engine", engine_mod);
+            const service = b.addExecutable(.{ .name = name ++ ".elf", .root_module = module, .linkage = .static });
+            service.entry = .{ .symbol_name = "service_api" };
+            service.setLinkerScript(b.path("services/" ++ name ++ ".ld"));
+            const sign = b.addSystemCommand(&.{"python3"});
+            sign.addFileArg(tool);
+            sign.addArgs(&.{ "sign", name });
+            sign.addFileArg(service.getEmittedBin());
+            sign.addFileArg(key);
+            const install = b.addInstallBinFile(sign.addOutputFileArg(name ++ ".rms"), name ++ ".rms");
+            services.dependOn(&install.step);
+            b.getInstallStep().dependOn(&install.step);
+        }
     }
 
     const elf = b.addExecutable(.{
@@ -170,81 +197,54 @@ fn addRpiKernel(b: *std.Build, spec: KernelSpec) std.Build.LazyPath {
 
 fn createNexus7EngineModule(
     b: *std.Build,
-    target: std.Build.ResolvedTarget,
-    optimize: std.builtin.OptimizeMode,
+    spec: KernelSpec,
 ) *std.Build.Module {
     const mod = b.createModule(.{
         .root_source_file = b.path("../nexus7/src/engine/root.zig"),
-        .target = target,
-        .optimize = optimize,
+        .target = spec.target,
+        .optimize = spec.optimize,
         .single_threaded = false,
         .stack_check = false,
         .stack_protector = false,
     });
 
-    const asset_files = .{
-        .{ "nexus7.mod", "../nexus7/assets/nexus7.mod" },
-        .{ "sin_lut.bin", "../nexus7/assets/sin_lut.bin" },
-        .{ "part01_init.bin", "../nexus7/assets/part01_init.bin" },
-        .{ "part01_dlta.bin", "../nexus7/assets/part01_dlta.bin" },
-        .{ "part01_font.bin", "../nexus7/assets/part01_font.bin" },
-        .{ "part01_fade_curve.bin", "../nexus7/assets/part01_fade_curve.bin" },
-        .{ "part01_palettes.bin", "../nexus7/assets/part01_palettes.bin" },
-        .{ "part02_voxel_map.bin", "../nexus7/assets/part02_voxel_map.bin" },
-        .{ "part02_logo.bin", "../nexus7/assets/part02_logo.bin" },
-        .{ "part02_sin4k.bin", "../nexus7/assets/part02_sin4k.bin" },
-        .{ "part02_palette.bin", "../nexus7/assets/part02_palette.bin" },
-        .{ "part03_title_pixels.bin", "../nexus7/assets/part03_title_pixels.bin" },
-        .{ "part03_palette.bin", "../nexus7/assets/part03_palette.bin" },
-        .{ "part04_bg.bin", "../nexus7/assets/part04_bg.bin" },
-        .{ "part04_sphere_shade.bin", "../nexus7/assets/part04_sphere_shade.bin" },
-        .{ "part04_palette.bin", "../nexus7/assets/part04_palette.bin" },
-        .{ "part05_mesh1_verts.bin", "../nexus7/assets/part05_mesh1_verts.bin" },
-        .{ "part05_mesh1_faces.bin", "../nexus7/assets/part05_mesh1_faces.bin" },
-        .{ "part05_mesh2_verts.bin", "../nexus7/assets/part05_mesh2_verts.bin" },
-        .{ "part05_mesh2_faces.bin", "../nexus7/assets/part05_mesh2_faces.bin" },
-        .{ "part05_palette.bin", "../nexus7/assets/part05_palette.bin" },
-        .{ "part05_sprites.bin", "../nexus7/assets/part05_sprites.bin" },
-        .{ "part06_palette.bin", "../nexus7/assets/part06_palette.bin" },
-        .{ "part07_palette.bin", "../nexus7/assets/part07_palette.bin" },
-        .{ "part08_palettes.bin", "../nexus7/assets/part08_palettes.bin" },
-        .{ "part08_bg.bin", "../nexus7/assets/part08_bg.bin" },
-        .{ "part08_caption.bin", "../nexus7/assets/part08_caption.bin" },
-        .{ "part08_phaseb_font.bin", "../nexus7/assets/part08_phaseb_font.bin" },
-        .{ "part08_phaseb_widths.bin", "../nexus7/assets/part08_phaseb_widths.bin" },
-        .{ "part09_texture.bin", "../nexus7/assets/part09_texture.bin" },
-        .{ "part09_sprites.bin", "../nexus7/assets/part09_sprites.bin" },
-        .{ "part10_center.bin", "../nexus7/assets/part10_center.bin" },
-        .{ "part10_top.bin", "../nexus7/assets/part10_top.bin" },
-        .{ "part10_bot.bin", "../nexus7/assets/part10_bot.bin" },
-        .{ "part10_palettes.bin", "../nexus7/assets/part10_palettes.bin" },
-        .{ "part11a_palette.bin", "../nexus7/assets/part11a_palette.bin" },
-        .{ "part11a_data.bin", "../nexus7/assets/part11a_data.bin" },
-        .{ "part11b_texture.bin", "../nexus7/assets/part11b_texture.bin" },
-        .{ "part11b_bg.bin", "../nexus7/assets/part11b_bg.bin" },
-        .{ "part11b_palettes.bin", "../nexus7/assets/part11b_palettes.bin" },
-        .{ "part11b_sphere.bin", "../nexus7/assets/part11b_sphere.bin" },
-        .{ "part11b_uv.bin", "../nexus7/assets/part11b_uv.bin" },
-        .{ "part11b_env.bin", "../nexus7/assets/part11b_env.bin" },
-        .{ "part12_ramps.bin", "../nexus7/assets/part12_ramps.bin" },
-        .{ "part12_sprites.bin", "../nexus7/assets/part12_sprites.bin" },
-        .{ "part13_palette.bin", "../nexus7/assets/part13_palette.bin" },
-        .{ "part13_frames.bin", "../nexus7/assets/part13_frames.bin" },
-        .{ "part13_vfont.bin", "../nexus7/assets/part13_vfont.bin" },
-        .{ "part13_widths.bin", "../nexus7/assets/part13_widths.bin" },
-        .{ "part13_scrolltext.bin", "../nexus7/assets/part13_scrolltext.bin" },
-        .{ "part14_font.bin", "../nexus7/assets/part14_font.bin" },
-        .{ "part14_widths.bin", "../nexus7/assets/part14_widths.bin" },
-        .{ "part14_palette.bin", "../nexus7/assets/part14_palette.bin" },
-        .{ "part14_triangle.bin", "../nexus7/assets/part14_triangle.bin" },
-        .{ "part14_fly_ramp.bin", "../nexus7/assets/part14_fly_ramp.bin" },
-        .{ "part14_fly_verts.bin", "../nexus7/assets/part14_fly_verts.bin" },
-    };
-
-    inline for (asset_files) |entry| {
-        mod.addAnonymousImport(entry[0], .{
-            .root_source_file = b.path(entry[1]),
-        });
+    // Pi 2 reads the migrated pack at launch. Only the legacy Pi 1 needs
+    // asset imports at compile time.
+    if (!spec.is_armv7) {
+        for (@import("src/nexus7_layout.zig").files) |entry| {
+            mod.addAnonymousImport(entry.name, .{
+                .root_source_file = b.path(b.pathJoin(&.{ "../nexus7/assets", entry.name })),
+            });
+        }
     }
     return mod;
+}
+
+fn addQuickJs(b: *std.Build, module: *std.Build.Module) void {
+    module.addIncludePath(b.path("src/js_libc"));
+    module.addIncludePath(b.path("third_party/quickjs"));
+    module.addCSourceFiles(.{
+        .files = &.{
+            "third_party/quickjs/quickjs.c",
+            "third_party/quickjs/cutils.c",
+            "third_party/quickjs/dtoa.c",
+            "third_party/quickjs/libregexp.c",
+            "third_party/quickjs/libunicode.c",
+            "src/js_bridge.c",
+        },
+        .flags = &.{
+            "-std=gnu11",
+            "-O2",
+            "-DCONFIG_VERSION=\"2025-REMOX\"",
+            "-D_GNU_SOURCE",
+            "-DCONFIG_BIGNUM=0",
+            "-DNDEBUG",
+            "-fno-stack-protector",
+            "-Wno-unused-parameter",
+            "-Wno-sign-compare",
+            "-Wno-implicit-fallthrough",
+            "-Wno-array-bounds",
+            "-Wno-format-truncation",
+        },
+    });
 }

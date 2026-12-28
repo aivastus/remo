@@ -113,7 +113,7 @@ pub const HidEndpoint = struct {
     vid_pid: u32 = 0,
 };
 
-pub const HidEvent = struct {
+pub const HidEvent = extern struct {
     has_event: bool = false,
     key_pressed: u8 = 0, // USB HID usage code on key-down or repeat (0x2C = Space)
     key_repeat: bool = false,
@@ -172,6 +172,8 @@ pub const UsbEth = struct {
     hid_mouse_events: u32 = 0,
 
     pub fn shutdown(_: *UsbEth) void {
+        if (hw.IS_ARMV7) stopWorkers();
+        hw.write32(hcReg(2, HC_CHAR), HCCHAR_CHENA | HCCHAR_CHDIS);
         hw.write32(hcReg(0, HC_CHAR), HCCHAR_CHENA | HCCHAR_CHDIS);
         hw.write32(hcReg(1, HC_CHAR), HCCHAR_CHENA | HCCHAR_CHDIS);
         hw.delayMs(2);
@@ -292,9 +294,9 @@ pub const UsbEth = struct {
 
     const XferResult = enum { ok, nak, stall, err, timeout };
 
-    /// Execute one low-level DWC2 chunk on Channel 0 (supports both High-Speed direct
+    /// Execute one low-level DWC2 chunk on a dedicated host channel (supports both High-Speed direct
     /// and Full/Low-Speed behind LAN9514 Hub via SSPLIT + CSPLIT!).
-    fn ch0Chunk(
+    fn channelChunk(
         self: *UsbEth,
         dev_addr: u8,
         ep: u8,
@@ -309,6 +311,7 @@ pub const UsbEth = struct {
         retry_nak: bool,
         timeout_ms: u32,
     ) struct { res: XferResult, actual: u32 } {
+        const channel: u32 = if (ep_type == EPTYPE_INTR) 2 else 0;
         const do_split = (speed != .high and hub_port != 0);
         const start_us = hw.nowUs();
         const limit_us: u64 = @as(u64, timeout_ms) * 1000;
@@ -341,28 +344,28 @@ pub const UsbEth = struct {
             else
                 0;
 
-            hw.write32(hcReg(0, HC_SPLT), hcsplt);
-            hw.write32(hcReg(0, HC_INT), 0x3FFF);
-            hw.write32(hcReg(0, HC_INTMSK), 0x3FFF);
-            hw.write32(hcReg(0, HC_TSIZ), (pid_in_out.* << 29) | (pkts << 19) | len);
-            hw.write32(hcReg(0, HC_DMA), hw.toBusUncached(dma_ptr));
+            hw.write32(hcReg(channel, HC_SPLT), hcsplt);
+            hw.write32(hcReg(channel, HC_INT), 0x3FFF);
+            hw.write32(hcReg(channel, HC_INTMSK), 0x3FFF);
+            hw.write32(hcReg(channel, HC_TSIZ), (pid_in_out.* << 29) | (pkts << 19) | len);
+            hw.write32(hcReg(channel, HC_DMA), hw.toBusUncached(dma_ptr));
             hw.dsb();
-            hw.write32(hcReg(0, HC_CHAR), hcchar | HCCHAR_CHENA);
+            hw.write32(hcReg(channel, HC_CHAR), hcchar | HCCHAR_CHENA);
 
             var hcint: u32 = 0;
             while (true) {
-                hcint = hw.read32(hcReg(0, HC_INT));
+                hcint = hw.read32(hcReg(channel, HC_INT));
                 if ((hcint & HCINT_CHHLTD) != 0) break;
                 if (hw.nowUs() -% start_us > limit_us) {
-                    hw.write32(hcReg(0, HC_CHAR), hcchar | HCCHAR_CHENA | HCCHAR_CHDIS);
+                    hw.write32(hcReg(channel, HC_CHAR), hcchar | HCCHAR_CHENA | HCCHAR_CHDIS);
                     hw.delayUs(50);
                     return .{ .res = .timeout, .actual = 0 };
                 }
             }
 
-            const hctsiz = hw.read32(hcReg(0, HC_TSIZ));
+            const hctsiz = hw.read32(hcReg(channel, HC_TSIZ));
             const rem = hctsiz & 0x7FFFF;
-            self.last_hcint = hcint;
+            if (channel == 0) self.last_hcint = hcint;
 
             if (do_split) {
                 if (!comp_split) {
@@ -457,7 +460,7 @@ pub const UsbEth = struct {
 
         // 1. SETUP stage
         var pid: u32 = PID_SETUP;
-        const s_res = self.ch0Chunk(dev_addr, 0, EPTYPE_CONTROL, false, mps, speed, hub_port, &pid, @intFromPtr(&usb_setup_buf), 8, true, 400);
+        const s_res = self.channelChunk(dev_addr, 0, EPTYPE_CONTROL, false, mps, speed, hub_port, &pid, @intFromPtr(&usb_setup_buf), 8, true, 400);
         if (s_res.res != .ok) return null;
 
         // 2. DATA stage (packetized by mps for LS/FS split transfers!)
@@ -472,7 +475,7 @@ pub const UsbEth = struct {
                 const max_chunk: usize = if (speed == .high) buf.len else @as(usize, mps);
                 while (total_done < buf.len) {
                     const chunk_len = @min(buf.len - total_done, max_chunk);
-                    const d_res = self.ch0Chunk(
+                    const d_res = self.channelChunk(
                         dev_addr,
                         0,
                         EPTYPE_CONTROL,
@@ -499,7 +502,7 @@ pub const UsbEth = struct {
         // 3. STATUS stage
         const status_in = if (w_len == 0) true else !is_in;
         pid = PID_DATA1;
-        const st_res = self.ch0Chunk(dev_addr, 0, EPTYPE_CONTROL, status_in, mps, speed, hub_port, &pid, @intFromPtr(&usb_ctrl_buf), 0, true, 400);
+        const st_res = self.channelChunk(dev_addr, 0, EPTYPE_CONTROL, status_in, mps, speed, hub_port, &pid, @intFromPtr(&usb_ctrl_buf), 0, true, 400);
         if (st_res.res != .ok) return null;
         return total_done;
     }
@@ -688,6 +691,14 @@ pub const UsbEth = struct {
 
     /// Non-blocking high-rate poll of USB HID Mouse (500 Hz) & Keyboard (~83 Hz)!
     pub fn pollHid(self: *UsbEth) HidEvent {
+        if (!hw.IS_ARMV7 or !hid_online) return self.readHid();
+        const item = hid_queue.peek() orelse return .{};
+        const ev = item.*;
+        hid_queue.consume();
+        return ev;
+    }
+
+    fn readHid(self: *UsbEth) HidEvent {
         var ev: HidEvent = .{
             .modifiers = self.prev_modifiers,
             .mouse_buttons = self.prev_mouse_btns,
@@ -703,7 +714,7 @@ pub const UsbEth = struct {
         if (poll_mouse) {
             self.last_hid_poll_us = now;
             const len: u32 = @min(self.mouse.mps, 8);
-            const r = self.ch0Chunk(
+            const r = self.channelChunk(
                 self.mouse.dev_addr,
                 self.mouse.ep_in,
                 EPTYPE_INTR,
@@ -739,7 +750,7 @@ pub const UsbEth = struct {
         if (poll_kbd) {
             self.last_kbd_poll_us = now;
             const len: u32 = @min(self.kbd.mps, 8);
-            const r = self.ch0Chunk(
+            const r = self.channelChunk(
                 self.kbd.dev_addr,
                 self.kbd.ep_in,
                 EPTYPE_INTR,
@@ -983,6 +994,16 @@ pub const UsbEth = struct {
     }
 
     pub fn pollRx(self: *UsbEth, out_buf: []u8) ?[]const u8 {
+        if (!hw.IS_ARMV7 or !lan_online) return self.readRx(out_buf);
+        const packet = rx_queue.peek() orelse return null;
+        const n = @min(out_buf.len, packet.len);
+        @memcpy(out_buf[0..n], packet.bytes[0..n]);
+        rx_queue.consume();
+        self.rx_packets +%= 1;
+        return out_buf[0..n];
+    }
+
+    fn readRx(self: *UsbEth, out_buf: []u8) ?[]const u8 {
         if (self.stage != .ready or !self.rx_armed) return null;
 
         const hcint = hw.read32(hcReg(1, HC_INT));
@@ -991,7 +1012,6 @@ pub const UsbEth = struct {
         const hctsiz = hw.read32(hcReg(1, HC_TSIZ));
         self.rx_pid = (hctsiz >> 29) & 3;
         const rem = hctsiz & 0x7FFFF;
-        self.last_hcint = hcint;
 
         var frame_len: usize = 0;
         if ((hcint & HCINT_XFERCOMPL) != 0 and RX_URB_LEN >= rem) {
@@ -1006,7 +1026,7 @@ pub const UsbEth = struct {
                     const copy_len = @min(payload_len, out_buf.len);
                     @memcpy(out_buf[0..copy_len], usb_rx_buf[4 .. 4 + copy_len]);
                     frame_len = copy_len;
-                    self.rx_packets +%= 1;
+                    if (!lan_online) self.rx_packets +%= 1;
                 } else {
                     self.rx_errors +%= 1;
                 }
@@ -1032,7 +1052,7 @@ pub const UsbEth = struct {
         hw.dsb();
 
         const total_len: u32 = @intCast(8 + frame.len);
-        const res = self.ch0Chunk(2, self.ep_out, EPTYPE_BULK, false, 512, .high, 0, &self.tx_pid, @intFromPtr(&usb_tx_buf), total_len, true, 100);
+        const res = self.channelChunk(2, self.ep_out, EPTYPE_BULK, false, 512, .high, 0, &self.tx_pid, @intFromPtr(&usb_tx_buf), total_len, true, 100);
         if (res.res == .ok) {
             self.tx_packets +%= 1;
             return true;
@@ -1040,3 +1060,81 @@ pub const UsbEth = struct {
         return false;
     }
 };
+
+// Host channels are programmed by one owner each. Control/TX remain on
+// core 0 (channel 0), RX uses 1 and both HID interrupt endpoints use 2.
+const sched = @import("sched.zig");
+const smp = @import("smp.zig");
+const Queue = @import("io_queue.zig").Queue;
+const Packet = struct { len: usize, bytes: [1536]u8 };
+var rx_queue: Queue(Packet, 64) = .{};
+var hid_queue: Queue(HidEvent, 512) = .{};
+var hid_online = false;
+var lan_online = false;
+var stopping: u32 = 0;
+var stopped: u32 = 0;
+pub var hid_ticks: u32 = 0;
+pub var hid_peak_us: u32 = 0;
+pub var rx_ticks: u32 = 0;
+pub var hid_events: u32 = 0;
+
+pub fn startWorkers(dev: *UsbEth) void {
+    if (!hw.IS_ARMV7 or !smp.isCoreOnline(1)) return;
+    if (dev.mouse.present or dev.kbd.present) {
+        @atomicStore(u32, &smp.input_period, smp.timer_freq_hz / 500, .release);
+        hid_online = sched.spawn("usb-hid", hidWorker, @intFromPtr(dev), 0, 1, true) != 0;
+    }
+    if (dev.stage == .ready) {
+        lan_online = true;
+        if (sched.spawn("lan9514-rx", lanWorker, @intFromPtr(dev), 2, 1, true) == 0) lan_online = false;
+    }
+}
+
+fn stopWorkers() void {
+    @atomicStore(u32, &stopping, 1, .release);
+    const mask = @as(u32, @intFromBool(hid_online)) | (@as(u32, @intFromBool(lan_online)) << 1);
+    const start = hw.nowUs();
+    while (@atomicLoad(u32, &stopped, .acquire) != mask and hw.nowUs() -% start < 150_000) hw.delayUs(100);
+}
+
+fn hidWorker(arg: usize) callconv(.c) void {
+    const dev: *UsbEth = @ptrFromInt(arg);
+    var last = hw.nowUs();
+    while (@atomicLoad(u32, &stopping, .acquire) == 0) {
+        if (smp.isParkRequested()) smp.enterParkStub(1);
+        const now = hw.nowUs();
+        const dt: u32 = @truncate(now -% last);
+        last = now;
+        _ = @atomicRmw(u32, &hid_peak_us, .Max, dt, .monotonic);
+        _ = @atomicRmw(u32, &hid_ticks, .Add, 1, .monotonic);
+        if (hid_queue.reserve()) |slot| {
+            const ev = dev.readHid();
+            if (ev.has_event) {
+                @import("pointer.zig").move(ev.mouse_dx, ev.mouse_dy, ev.mouse_buttons);
+                slot.* = ev;
+                hid_queue.commit();
+                _ = @atomicRmw(u32, &hid_events, .Add, 1, .monotonic);
+            }
+        }
+        @import("pointer.zig").pump();
+        sched.sleepWorker();
+    }
+    _ = @atomicRmw(u32, &stopped, .Or, 1, .release);
+}
+
+fn lanWorker(arg: usize) callconv(.c) void {
+    const dev: *UsbEth = @ptrFromInt(arg);
+    while (@atomicLoad(u32, &stopping, .acquire) == 0) {
+        if (smp.isParkRequested()) smp.enterParkStub(1);
+        if (rx_queue.reserve()) |slot| {
+            if (dev.readRx(&slot.bytes)) |bytes| {
+                slot.len = bytes.len;
+                rx_queue.commit();
+                _ = @atomicRmw(u32, &rx_ticks, .Add, 1, .monotonic);
+                continue;
+            }
+        }
+        hw.delayUs(15);
+    }
+    _ = @atomicRmw(u32, &stopped, .Or, 2, .release);
+}

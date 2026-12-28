@@ -1,7 +1,7 @@
 //! Bare-Metal OpenSSH-Compatible SSH-2 Server (`SSH-2.0-REMOX_1.5`)!
 //! Uses 100% pure freestanding Zig `std.crypto` (zero Linux, zero OpenSSL, zero libc):
 //!   - Key Exchange : curve25519-sha256 (X25519 + SHA-256)
-//!   - Host Key     : ssh-ed25519 (deterministic per-Pi MAC so known_hosts stays stable!)
+//!   - Host Key     : ssh-ed25519 (hardware entropy, retained on a v3 volume)
 //!   - Transport    : chacha20-poly1305@openssh.com (OpenSSH's #1 preferred AEAD cipher!)
 //!   - Auth & Shell : seamless LAN login -> interactive ANSI `remox> ` shell & `exec` one-liners!
 
@@ -266,11 +266,11 @@ pub const SshSession = struct {
     fn sendKexInit(self: *SshSession, conn: *tcp.TcpConn) void {
         var w: BufWriter = .{ .buf = &self.i_s };
         w.putU8(MSG_KEXINIT);
-        // 16-byte cookie derived from hardware timer
-        const now = hw.nowUs();
         var cookie: [16]u8 = undefined;
-        std.mem.writeInt(u64, cookie[0..8], now ^ 0x5245_4D4F_5853_5348, .little);
-        std.mem.writeInt(u64, cookie[8..16], now *% 0x9E37_79B9_7F4A_7C15, .little);
+        if (!@import("entropy.zig").fill(&cookie)) {
+            conn.close();
+            return;
+        }
         w.putBytes(&cookie);
 
         w.putStr("curve25519-sha256,curve25519-sha256@libssh.org"); // kex_algorithms
@@ -367,15 +367,9 @@ pub const SshSession = struct {
         const q_c = r.readStr() orelse return false;
         if (q_c.len != 32) return false;
 
-        // Generate fresh ephemeral X25519 keypair seeded by hardware timer + seq + client pubkey
         var seed: [32]u8 = undefined;
-        var sh = Sha256.init(.{});
-        var t_buf: [8]u8 = undefined;
-        std.mem.writeInt(u64, &t_buf, hw.nowUs(), .little);
-        sh.update(&t_buf);
-        sh.update(q_c);
-        sh.update(&host_kp.public_key.bytes);
-        sh.final(&seed);
+        if (!@import("entropy.zig").fill(&seed)) return false;
+        defer std.crypto.secureZero(u8, &seed);
         const eph = X25519.KeyPair.generateDeterministic(seed);
 
         const shared = X25519.scalarmult(eph.secret_key, q_c[0..32].*) catch return false;
@@ -733,14 +727,31 @@ pub const SshServer = struct {
     ready: bool = false,
     sessions: [tcp.MAX_CONNS]SshSession = @splat(.{}),
 
-    /// Initialize deterministic per-Pi Ed25519 host key so macOS `known_hosts` stays stable across reboots!
-    pub fn init(self: *SshServer, mac: [6]u8) void {
+    pub fn init(self: *SshServer) !void {
+        const entropy = @import("entropy.zig");
+        const storage = @import("remoxfs.zig");
         var seed: [32]u8 = undefined;
-        var h = Sha256.init(.{});
-        h.update("REMOX-SSH-ED25519-HOSTKEY-V1:");
-        h.update(&mac);
-        h.final(&seed);
-        self.host_kp = Ed25519.KeyPair.generateDeterministic(seed) catch unreachable;
+        defer std.crypto.secureZero(u8, &seed);
+        if (!entropy.probe()) return error.EntropyUnavailable;
+        const volume = if (storage.live) |*v| v else null;
+        const provisioned = if (volume) |v| try v.loadIdentity(&seed) else false;
+        if (!provisioned) {
+            var input: [64]u8 = undefined;
+            defer std.crypto.secureZero(u8, &input);
+            if (!entropy.fill(&input)) return error.EntropyUnavailable;
+            Sha256.hash(&input, &seed, .{});
+            if (volume) |v| try v.installIdentity(&seed);
+        }
+        self.host_kp = try Ed25519.KeyPair.generateDeterministic(seed);
+        var blob: [51]u8 = undefined;
+        var writer: BufWriter = .{ .buf = &blob };
+        writer.putStr("ssh-ed25519");
+        writer.putStr(&self.host_kp.public_key.bytes);
+        var digest: [32]u8 = undefined;
+        Sha256.hash(writer.slice(), &digest, .{});
+        var fingerprint: [43]u8 = undefined;
+        _ = std.base64.standard_no_pad.Encoder.encode(&fingerprint, &digest);
+        log_mod.logFmt("SSH Ed25519 SHA256:{s} ({s})", .{ &fingerprint, if (volume != null) @as([]const u8, "REMOXFS v3") else "temporary" });
         self.ready = true;
     }
 

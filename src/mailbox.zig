@@ -286,7 +286,7 @@ pub fn decodeSocName(rev: u32) []const u8 {
     return "BCM2835";
 }
 
-pub const Framebuffer = struct {
+pub const Framebuffer = extern struct {
     width: u32,
     height: u32,
     virt_height: u32,
@@ -602,23 +602,30 @@ pub fn formatDisplayRegs(out: []u8) []const u8 {
     const hbp = (pv_ha >> 16) & 0xFFFF;
     const htotal = hact + hfp + hsync + hbp;
 
-    return std.fmt.bufPrint(
+    const info = std.fmt.bufPrint(
         out,
         "HVS  : ch0=0x{X:0>8}(line={d},f={d}) ch1=0x{X:0>8}(line={d},f={d}) ch2=0x{X:0>8} vsyncs={d}\n" ++
             "PV2  : CTL=0x{X:0>8} H={d} (sync={d} bp={d} fp={d} tot={d}) V={d} (sync={d} bp={d} fp={d} tot={d})\n" ++
             "HDMI : PKT_CFG=0x{X:0>8} PKT_STS=0x{X:0>8} FreeSync={s} (+VFP={d})\n",
         .{
-            d0, d0 & 0xFFF, (d0 >> 12) & 0x3F,
-            d1, d1 & 0xFFF, (d1 >> 12) & 0x3F,
-            d2, vsync_hw_count,
-            pv_ctl,
-            hact, hsync, hbp, hfp, htotal,
-            vact, vsync, vbp, vfp, vtotal,
-            pkt_cfg, pkt_sts,
-            if (freesync_enabled) "ON" else "OFF",
-            freesync_vfp_extra,
+            d0,                                    d0 & 0xFFF,         (d0 >> 12) & 0x3F,
+            d1,                                    d1 & 0xFFF,         (d1 >> 12) & 0x3F,
+            d2,                                    vsync_hw_count,     pv_ctl,
+            hact,                                  hsync,              hbp,
+            hfp,                                   htotal,             vact,
+            vsync,                                 vbp,                vfp,
+            vtotal,                                pkt_cfg,            pkt_sts,
+            if (freesync_enabled) "ON" else "OFF", freesync_vfp_extra,
         },
-    ) catch out[0..0];
+    ) catch return out[0..0];
+    const size = scanoutSize();
+    const caps = displayCaps();
+    const extra = std.fmt.bufPrint(out[info.len..], "HDMI0: HVS1={d}x{d} UHD plane={d} limit Hz={d} EDID VIC93..97=0x{X}\n" ++
+        "EDID : CTA1 ALLM={d} VRR={d}-{d} Hz AMD={d}-{d} Hz (0=unreported)\n", .{
+        size[0], size[1], @intFromBool(uhdActive()), queryPairU32(0x00040018)[0], caps.uhd_modes,
+        @intFromBool(caps.allm), caps.vrr_min, caps.vrr_max, caps.amd_min, caps.amd_max,
+    }) catch return info;
+    return out[0 .. info.len + extra.len];
 }
 
 /// Experimental AMD FreeSync over HDMI 1.4!
@@ -681,4 +688,121 @@ pub fn setFreeSync(enable: bool, vfp_extra: u16, min_hz: u8, max_hz: u8) bool {
         freesync_vfp_extra = 0;
     }
     return true;
+}
+
+const uhd = @import("uhd.zig");
+
+// HDMI0 is firmware display 2 on BCM2836. The timing ABI uses kHz.
+fn timingRequest(tag: u32, mode: *uhd.Timing) bool {
+    lockMbox();
+    defer unlockMbox();
+    const n = @sizeOf(uhd.Timing);
+    mbox_buf[2] = tag;
+    mbox_buf[3] = n;
+    mbox_buf[4] = n;
+    const payload = std.mem.sliceAsBytes(mbox_buf[5..][0 .. n / 4]);
+    @memcpy(payload, std.mem.asBytes(mode));
+    mbox_buf[5 + n / 4] = 0;
+    if (!callProp(6 + n / 4) or mbox_buf[4] & 0x80000000 == 0) return false;
+    @memcpy(std.mem.asBytes(mode), payload);
+    return true;
+}
+
+pub fn readTiming() ?uhd.Timing {
+    var mode: uhd.Timing = std.mem.zeroes(uhd.Timing);
+    mode.display = 2;
+    if (!timingRequest(0x00040017, &mode) or mode.khz == 0 or mode.w == 0 or mode.h == 0) return null;
+    return mode;
+}
+
+pub fn matchesTiming(mode: uhd.Timing) bool {
+    const ha = hw.read32(PV_HORZA);
+    const hb = hw.read32(PV_HORZB);
+    const va = hw.read32(PV_VERTA);
+    const vb = hw.read32(PV_VERTB);
+    return hb & 0xffff == mode.w and vb & 0xffff == mode.h and
+        (hb & 0xffff) + (hb >> 16) + (ha & 0xffff) + (ha >> 16) == mode.ht and
+        (vb & 0xffff) + (vb >> 16) + (va & 0xffff) + (va >> 16) == mode.vt;
+}
+
+pub fn applyTiming(mode: uhd.Timing) bool {
+    var request = mode;
+    _ = timingRequest(0x00048017, &request);
+    const start = hw.nowUs();
+    while (hw.nowUs() -% start < 300_000) {
+        if (matchesTiming(mode)) return true;
+        hw.delayUs(1000);
+    }
+    return false;
+}
+
+// Supply an independent scanout layer when the legacy firmware refuses
+// framebuffer allocations above its configured maximum. A zero plane
+// count detaches this layer. All memory and dimensions are fixed.
+pub fn uhdPlane(visible: bool) bool {
+    lockMbox();
+    defer unlockMbox();
+    const plane = mbox_buf[5..20];
+    @memset(plane, 0);
+    mbox_buf[2] = 0x00048015;
+    mbox_buf[3] = 60;
+    mbox_buf[4] = 60;
+    plane[0] = 2 | (1 << 8); // HDMI0, overlay 1
+    if (visible) {
+        plane[0] |= (44 << 16) | (64 << 24); // VC_IMAGE_XRGB8888, layer 64
+        plane[1] = uhd.width | (uhd.height << 16);
+        plane[2] = uhd.pitch;
+        plane[5] = uhd.width << 16;
+        plane[6] = uhd.height << 16;
+        plane[8] = plane[1];
+        plane[9] = 255 | (1 << 8);
+        plane[10] = hw.toBusUncached(uhd.base);
+    }
+    mbox_buf[20] = 0;
+    return callProp(21) and mbox_buf[4] & 0x80000000 != 0;
+}
+
+fn readEdid(index: u32) ?[128]u8 {
+    lockMbox();
+    defer unlockMbox();
+    mbox_buf[2] = 0x00030020;
+    mbox_buf[3] = 136;
+    mbox_buf[4] = 4;
+    mbox_buf[5] = index;
+    @memset(mbox_buf[6..40], 0);
+    if (!callProp(40) or mbox_buf[4] != 0x80000088 or mbox_buf[6] != 0) return null;
+    const data = std.mem.sliceAsBytes(mbox_buf[7..39]);
+    var sum: u8 = 0;
+    for (data) |v| sum +%= v;
+    return if (sum == 0) data[0..128].* else null;
+}
+
+const cta = @import("cta.zig");
+fn displayCaps() cta.Caps {
+    const block = readEdid(1) orelse return .{};
+    return cta.parse(&block);
+}
+
+pub fn edidModes() u32 {
+    return displayCaps().uhd_modes;
+}
+
+pub fn scanoutSize() [2]u32 {
+    const ctrl = hw.read32(HVS_BASE + 0x50);
+    return .{ (ctrl >> 12) & 4095, ctrl & 4095 };
+}
+
+// Verify actual 1:1 scanout. Some firmware applies the plane without
+// returning a successful property response.
+pub fn uhdActive() bool {
+    const at = hw.read32(HVS_BASE + 0x24) & 0xfff;
+    if (at > 4096 - 7) return false;
+    const list = HVS_BASE + 0x2000 + at * 4;
+    return hw.read32(list) & 0x40000010 == 0x40000010 and
+        hw.read32(list + 8) & 0x0fff0fff == ((uhd.height << 16) | uhd.width) and
+        hw.read32(list + 16) == hw.toBusUncached(uhd.base) and hw.read32(list + 24) == uhd.pitch;
+}
+
+pub fn nativeFramebuffer() Framebuffer {
+    return .{ .width = uhd.width, .height = uhd.height, .virt_height = uhd.height, .pitch = uhd.pitch, .depth = 32, .pixel_order = 1, .bus_addr = hw.toBusUncached(uhd.base), .arm_addr = uhd.base, .size = uhd.page_bytes, .ok = true };
 }

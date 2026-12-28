@@ -2,7 +2,7 @@
 """
 Bundle the 17 pure-ES2023 Nexus 7 engine modules from `../nexus7/web/js/engine/`
 into a single self-contained JS file (`assets/nexus7_engine.js`) for REMOX QuickJS!
-Zero duplicate assets (REMOX exposes all 56 ROM assets zero-copy via `remox.asset(name)`).
+The bundle uses `remox.asset(name)` to read the shared REMOXFS pack at launch.
 """
 
 import importlib.util

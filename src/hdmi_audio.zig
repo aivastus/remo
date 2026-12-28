@@ -84,16 +84,27 @@ var tap_r: [TAP_FRAMES]i16 align(32) = @splat(0);
 var tap_wr: u32 align(32) = 0;
 var tap_rd: u32 align(32) = 0;
 
+// Begin close to the samples playing over HDMI. Allow one DMA ring
+// of headroom for chunks arriving in bursts between video frames.
+const tap_preroll = NUM_CHUNKS * FRAMES_PER_CHUNK;
+pub var tap_overruns: u32 = 0;
+pub fn primeTap() void {
+    const wr = @atomicLoad(u32, &tap_wr, .acquire);
+    const rd = @atomicLoad(u32, &tap_rd, .monotonic);
+    @atomicStore(u32, &tap_rd, wr -% @min(wr -% rd, tap_preroll), .release);
+}
+
 /// Pop 1024 stereo 44.1 kHz PCM frames from the live HDMI audio tap (Core 3 consumer).
 /// Returns true if real audio samples were available; fills clean silence if HDMI audio is paused/idle.
 pub fn popTapStereo1024(out_l: *[1024]i16, out_r: *[1024]i16) bool {
     const wr = @atomicLoad(u32, &tap_wr, .acquire);
     var rd = @atomicLoad(u32, &tap_rd, .monotonic);
     var avail = wr -% rd;
-    // Only trim tap if genuinely >300ms behind (13312 frames) so encode bursts never cause audio skips!
-    if (avail > 13312) {
-        rd = wr -% 4096;
-        avail = 4096;
+    // Leave room for an in-flight DMA refill and its successor.
+    if (avail > TAP_FRAMES - 2 * FRAMES_PER_CHUNK) {
+        _ = @atomicRmw(u32, &tap_overruns, .Add, 1, .monotonic);
+        rd = wr -% tap_preroll;
+        avail = tap_preroll;
     }
     if (avail < 1024) {
         @memset(out_l, 0);
@@ -150,7 +161,7 @@ pub const HdmiAudio = struct {
     active: bool = false,
     tone_phase: u32 = 0,
 
-    fn computeHsmClockHz() u32 {
+    pub fn computeHsmClockHz() u32 {
         // Parent of HSM on BCM2835/2836/2837 is PLLD = 500 MHz
         const plld_hz: u64 = 500_000_000;
         const raw_div = hw.read32(CM_HSMDIV);
@@ -159,7 +170,7 @@ pub const HdmiAudio = struct {
         return @intCast((plld_hz << 8) / div);
     }
 
-    fn computePixelClockHz(mbox_pixel_hz: u32) u32 {
+    pub fn computePixelClockHz(mbox_pixel_hz: u32) u32 {
         // Prefer direct PLLH calculation from A2W registers (oscillator = 19.2 MHz)
         const osc_hz: u64 = 19_200_000;
         const a2wctrl = hw.read32(A2W_PLLH_CTRLR);
@@ -486,4 +497,51 @@ pub fn emergencyMute() void {
     hw.write32(DMA_CS, 1 << 31);
     hw.write32(HD_MAI_CTL, MAI_CTL_RESET | MAI_CTL_FLUSH | MAI_CTL_DLATE | MAI_CTL_ERRORE | MAI_CTL_ERRORF);
     hw.dsb();
+}
+
+// BCM2836 HDMI state machine. Only adjust the existing PLLD peripheral
+// divider while audio is stopped. Keep the 500 MHz parent and PLLs intact.
+const cm_key = 0x5a000000;
+const cm_enabled = 1 << 4;
+const cm_busy = 1 << 7;
+const cm_fractional = 1 << 9;
+const plld_per = 6;
+const hsm_mask = 0xfff0;
+var saved_hsm: u32 = 0;
+
+fn writeHsmDivider(div: u32) bool {
+    const ctl = hw.read32(CM_HSMCTL) & 0x00ffffff;
+    if (ctl & 15 != plld_per or ctl & cm_enabled == 0) return false;
+    hw.write32(CM_HSMCTL, cm_key | (ctl & ~@as(u32, cm_enabled)));
+    const start = hw.nowUs();
+    while (hw.read32(CM_HSMCTL) & cm_busy != 0) {
+        if (hw.nowUs() -% start > 1000) {
+            hw.write32(CM_HSMCTL, cm_key | ctl);
+            return false;
+        }
+    }
+    const frac: u32 = if (div & 0xff0 != 0) cm_fractional else 0;
+    hw.write32(CM_HSMDIV, cm_key | div);
+    hw.write32(CM_HSMCTL, cm_key | (ctl & ~@as(u32, cm_fractional)) | frac);
+    hw.dsb();
+    hw.delayUs(10);
+    return hw.read32(CM_HSMDIV) & hsm_mask == div and hw.read32(CM_HSMCTL) & cm_busy != 0;
+}
+
+pub fn saveHsm() void {
+    saved_hsm = hw.read32(CM_HSMDIV) & hsm_mask;
+}
+pub fn restoreHsm() bool {
+    if (saved_hsm == 0) return true;
+    if (hw.read32(CM_HSMDIV) & hsm_mask != saved_hsm and !writeHsmDivider(saved_hsm)) return false;
+    saved_hsm = 0;
+    return true;
+}
+pub fn prepareHsm(pixel_khz: u32) bool {
+    if (saved_hsm == 0 or pixel_khz < 148500 or pixel_khz > 266750) return false;
+    // Maintain at least 1% headroom for the HDMI state machine.
+    const min_khz = pixel_khz * 101 / 100;
+    if (HdmiAudio.computeHsmClockHz() / 1000 >= min_khz) return true;
+    const div = (500000 * 256 / min_khz) << 4;
+    return writeHsmDivider(div) and HdmiAudio.computeHsmClockHz() / 1000 >= min_khz;
 }

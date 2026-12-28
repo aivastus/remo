@@ -40,6 +40,7 @@ const INDEX_HTML =
     "<div class=row>" ++
     "<button class=hi onclick=setHls(1)>APPLE HLS 1080p (M1 HW)</button>" ++
     "<button onclick=setHls(0)>APPLE HLS 720p</button>" ++
+    "<button onclick=setHls(2)>NEXUS 7 HLS 360p50</button>" ++
     "<button onclick=setH264(1)>WEBCODECS 1080p</button>" ++
     "<button onclick=setRle(1)>960x540 RLE</button>" ++
     "<button onclick=setRle(0)>640x360 RLE</button>" ++
@@ -80,7 +81,7 @@ const INDEX_HTML =
     "while(i<n&&o<m){const h=w[i++],cnt=(h&32767)+1;if(h&32768){const v=w[i++],col=0xFF000000|R5[v>>>11]|G6[(v>>>5)&63]|B5[v&31],e=Math.min(o+cnt,m);p32.fill(col,o,e);o=e;}" ++
     "else{const e=Math.min(o+cnt,m);while(o<e){const v=w[i++];p32[o++]=0xFF000000|R5[v>>>11]|G6[(v>>>5)&63]|B5[v&31];}}}x.putImageData(img,0,0);}" ++
     "async function runHls(sig){c.style.display='none';v.style.display='block';v.src='/live.m3u8?t='+Date.now();v.play().catch(()=>{});" ++
-    "bar.textContent='REMOX APPLE HLS -> NATIVE M1 HARDWARE DECODER (1080p H.264 MPEG-TS)';" ++
+    "bar.textContent='REMOX APPLE HLS -> NATIVE M1 HARDWARE DECODER (H.264 MPEG-TS)';" ++
     "const iv=setInterval(()=>{if(v.videoWidth)bar.textContent=`REMOX APPLE HLS (M1 SILICON)  |  ${v.videoWidth}x${v.videoHeight} H.264  |  t=${v.currentTime.toFixed(1)}s`;},500);" ++
     "await new Promise(res=>{sig.addEventListener('abort',res,{once:true});});clearInterval(iv);v.pause();v.removeAttribute('src');v.load();v.style.display='none';c.style.display='block';}" ++
     "async function runH264(sig){let f=0,t0=performance.now(),fps=0,ts=0,sps=null,pps=null,cfg=false;" ++
@@ -98,7 +99,7 @@ const INDEX_HTML =
     "for(const nl of nals){const t=nl[0]&31;if(t===7)sps=nl;else if(t===8)pps=nl;else{if(t===5)isKey=true;slices.push(nl);}}" ++
     "if(!cfg&&sps&&pps){const hex=v=>v.toString(16).padStart(2,'0');const codec=`avc1.${hex(sps[1])}${hex(sps[2])}${hex(sps[3])}`;" ++
     "vd.configure({codec,description:makeAvcC(sps,pps),codedWidth:fw,codedHeight:fh,hardwareAcceleration:'prefer-hardware',optimizeForLatency:true});cfg=true;}" ++
-    "if(cfg&&slices.length>0&&(isKey||ts>0)){vd.decode(new EncodedVideoChunk({type:isKey?'key':'delta',timestamp:ts,data:packAvcc(slices)}));ts+=33333;}" ++
+    "if(cfg&&slices.length>0&&(isKey||ts>0)){vd.decode(new EncodedVideoChunk({type:isKey?'key':'delta',timestamp:ts,data:packAvcc(slices)}));ts+=(fw===640&&fh===360)?20000:33333;}" ++
     "f++;const now=performance.now();if(now-t0>=750){fps=f*1000/(now-t0);f=0;t0=now;}" ++
     "bar.textContent=`REMOX VC4 H.264 SILICON -> M1 HARDWARE  |  ${fw}x${fh}  |  ${fps.toFixed(1)} FPS  |  ${(blen/1024).toFixed(1)} KB ${isKey?'[IDR]':'[P]'}  |  #${seq}`;}}" ++
     "}finally{try{vd.close();}catch(_){}}}" ++
@@ -418,7 +419,7 @@ const HttpSession = struct {
                 }
 
                 // 3. Control endpoints & Direct Streams
-                if (h264_res_ch == '0' or h264_res_ch == '1') {
+                if (h264_res_ch >= '0' and h264_res_ch <= '2') {
                     multikernel.setH264ResMode(h264_res_ch - '0');
                     _ = conn.writeTx(OK_HDR);
                     conn.close();

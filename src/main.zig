@@ -1,5 +1,5 @@
 const std = @import("std");
-const engine = @import("engine");
+const engine = if (hw.IS_ARMV7) @import("player_client.zig") else @import("engine");
 const hw = @import("hw.zig");
 const mmu = @import("mmu.zig");
 const mailbox = @import("mailbox.zig");
@@ -20,6 +20,7 @@ const rex_lang = @import("rex_lang.zig");
 const v3d = @import("v3d.zig");
 const vchiq = @import("vchiq.zig");
 const n7_assets = @import("nexus7_assets.zig");
+const services = @import("matrix_services.zig");
 const emmc = @import("emmc.zig");
 const fat32 = @import("fat32.zig");
 const remoxfs = @import("remoxfs.zig");
@@ -27,10 +28,11 @@ const multikernel = @import("multikernel.zig");
 const hyp_el2 = @import("hyp_el2.zig");
 const hls = @import("hls.zig");
 
-const OsMode = enum { desktop, nexus7, js_nexus7, rex_demo, v3d_demo, testcard };
+const OsMode = enum { desktop, nexus7, js_nexus7, rex_demo, v3d_demo, testcard, still_uhd, still_preview, still_test };
 
 // Static in-place Nexus 7 engine & 4:3 480x360 render buffer (zero heap!)
 var demo_engine: engine.DemoEngine = undefined;
+var pending_stage: ?u8 = null;
 const FB_W: u32 = 640;
 const FB_H: u32 = 360;
 const RENDER_W: usize = 480;
@@ -43,14 +45,18 @@ var silent_audio_step_buf: [engine.AUDIO_SAMPLES_PER_VBL * 2]i16 = undefined;
 var audio_dev: hdmi_audio.HdmiAudio = .{};
 var net_stack: net_mod.NetStack = .{};
 var tc_state: testcard.TestCardState = .{};
-var desk: desktop_mod.Desktop = .{};
+var desk: if (hw.IS_ARMV7) @import("desktop_client.zig").Client else desktop_mod.Desktop = .{};
 
 var g_cal: testcard.CalibRect = .{};
+// TV overscan is a property of the output mode. Keep HD and 4K edits
+// independent, including when a display lease falls back to HD.
+const profiles = @import("display_profile.zig");
+var display_profiles: profiles.Profiles = .{};
+fn selectCalibration(cal: *testcard.CalibRect, native: bool, stats: *net_mod.LiveStats) void {
+    cal.* = display_profiles.select(cal.*, native);
+    syncCalStats(stats, cal);
+}
 var g_stats: net_mod.LiveStats = .{};
-var g_board_name: []const u8 = "Raspberry Pi";
-var g_cpu_name: []const u8 = "ARM";
-var g_core_mhz: u32 = 500;
-var g_ram_mb: u32 = 1024;
 var g_clk_pixel: u32 = 148_500_000;
 
 pub fn panic(msg: []const u8, _: ?*std.builtin.StackTrace, ret_addr: ?usize) noreturn {
@@ -88,19 +94,28 @@ pub fn panic(msg: []const u8, _: ?*std.builtin.StackTrace, ret_addr: ?usize) nor
 export fn remoxCore0RecoverMain() callconv(.c) noreturn {
     hdmi_audio.emergencyMute();
     audio_dev.active = false;
-    @atomicStore(u32, &multikernel.core0_reincarnate_req, 0, .release);
-    multikernel.beat(0);
+    @atomicStore(u32, &multikernel.core0_reincarnate_req, multikernel.recovering, .release);
     hw.dsb();
 
     // Re-arm Core 0 timer + IRQs cleanly
     smp.initCoreTimer(0);
     smp.enableIrq();
 
-    // Re-arm quiet HDMI audio so Nexus 7 works again later (stays silent on Desktop!)
-    _ = audio_dev.init(g_clk_pixel);
-    desk.dragging_win = null;
-    desk.win_sys.visible = true;
-    desk.openCrashdumpNotepad();
+    uhd.active = false;
+    if (hw.IS_ARMV7) @import("pointer.zig").stop();
+    uhd.close();
+    if (hw.IS_ARMV7 and restore_timing != null) {
+        restoreDisplay();
+    } else {
+        _ = audio_dev.init(g_clk_pixel);
+    }
+    if (hw.IS_ARMV7) {
+        desk.recovered = true;
+    } else {
+        desk.dragging_win = null;
+        desk.win_sys.visible = true;
+        desk.openCrashdumpNotepad();
+    }
 
     runOsModeLoop(.desktop);
 }
@@ -108,7 +123,7 @@ export fn remoxCore0RecoverMain() callconv(.c) noreturn {
 var g_core2_audio_mode: u32 align(32) = 0; // 0 = silence, 1 = Nexus 7 MOD music, 2 = paused (Core 0 mutating engine!)
 var g_core2_in_pump: u32 align(32) = 0;
 
-/// Runs on Physical Core 2 (OS-2: REAL-TIME AUDIO DSP) every 4ms -> ZERO audio jamming even at 10 FPS JS!
+/// Core 2 services the HDMI ring every 4 ms independently of rendering.
 fn core2AudioPump() callconv(.c) void {
     const mode = @atomicLoad(u32, &g_core2_audio_mode, .acquire);
     if (mode == 2 or !audio_dev.active) return;
@@ -137,40 +152,19 @@ noinline fn runOsModeLoop(initial: OsMode) noreturn {
     var mode: OsMode = initial;
     while (true) {
         mode = switch (mode) {
-            .desktop => runDesktopLoop(&g_cal, &g_stats, g_board_name, g_cpu_name, g_core_mhz, g_ram_mb),
+            .desktop => runDesktopLoop(&g_cal, &g_stats),
             .testcard => runTestCardLoop(&g_cal, &g_stats),
             .nexus7 => runNexus7Loop(&g_cal, &g_stats),
             .js_nexus7 => runJsNexus7Loop(&g_cal, &g_stats),
             .rex_demo => runRexDemoLoop(&g_cal, &g_stats),
+            .still_uhd, .still_preview, .still_test => runUhdStill(&g_cal, &g_stats, mode),
             .v3d_demo => runV3dDemoLoop(&g_cal, &g_stats),
         };
-    }
-}
-
-/// Runs on Physical Core 3 (OS-3 Immortal Debugger) after Core 0 crashes or hangs!
-/// Seizes LAN9514 Ethernet so SSH (`crashdump`, `log`, `reboot`) & `remo.py` stay 100% online!
-fn core3RescueNetLoop() callconv(.c) noreturn {
-    hdmi_audio.emergencyMute();
-    audio_dev.active = false;
-    smp.disableCoreTimer(0);
-    var rescue_stats: net_mod.LiveStats = .{
-        .arm_mhz = 1000,
-        .fps_x10 = 0,
-        .hdmi_status = "core3-rescue",
-        .stage_label = "OS-3 IMMORTAL DEBUGGER (Core 0 Halted)",
-        .fb_base_addr = multikernel.rescue_fb_addr,
-        .fb_arm_addr = multikernel.rescue_fb_addr,
-        .fb_width = multikernel.rescue_fb_w,
-        .fb_height = multikernel.rescue_fb_h,
-        .fb_virt_height = multikernel.rescue_fb_h,
-        .fb_pitch = multikernel.rescue_fb_pitch,
-    };
-    while (true) {
-        multikernel.beat(3);
-        hotload.feedWatchdog(12);
-        const act = net_stack.poll(&rescue_stats);
-        if (act == .reboot) doReboot();
-        hw.delayUs(500);
+        if (hw.IS_ARMV7 and (force_hd or (mode != .desktop and mode != .testcard))) {
+            restoreDisplay();
+            // The demos share the HD output, even when their render buffers are smaller.
+            selectCalibration(&g_cal, false, &g_stats);
+        }
     }
 }
 
@@ -183,8 +177,8 @@ fn mixSilence(_: *engine.DemoEngine, out: []i16) void {
 }
 
 fn doHotload(sz: usize) noreturn {
+    if (hw.IS_ARMV7) restoreDisplay();
     setCore2AudioMode(2);
-    multikernel.disarmCore0Watchdog();
     vchiq.quiesceEncoder();
     hw.delayMs(25);
     audio_dev.stop();
@@ -193,8 +187,8 @@ fn doHotload(sz: usize) noreturn {
 }
 
 fn doReboot() noreturn {
+    if (hw.IS_ARMV7) restoreDisplay();
     setCore2AudioMode(2);
-    multikernel.disarmCore0Watchdog();
     vchiq.quiesceEncoder();
     hw.delayMs(25);
     audio_dev.stop();
@@ -359,19 +353,25 @@ fn drawUploadOverlay(fb: mailbox.Framebuffer, page_ptr: *u32, up: *const net_mod
     if (!fb.ok) return;
     const fw: usize = fb.width;
     const fh: usize = fb.height;
+    // A single UHD surface is visible throughout the transfer. Repeated
+    // full-screen clears here would starve the network receive loop.
+    if (fw == uhd.width) return;
     const hd: usize = if (fw >= 1600) 2 else 1;
     const fhd: f32 = @floatFromInt(hd);
 
     const pct: u32 = if (up.total_size > 0) @intCast((@as(u64, up.bytes_written) * 100) / up.total_size) else 0;
     var msg1: [96]u8 = undefined;
     var msg2: [96]u8 = undefined;
-    const stats_line = std.fmt.bufPrint(&msg1, "STAGED {d:>5} / {d:>5} KB   |   {d:>3}%   |   CHUNKS {d:>5}   |   WDOG 15s", .{
+    const stats_line = std.fmt.bufPrint(&msg1, "STAGED {d:>5} / {d:>5} KiB   |   {d:>3}%   |   CHUNKS {d:>5}   |   WDOG {d}s", .{
         up.bytes_written / 1024,
         up.total_size / 1024,
         pct,
         up.chunks_rx,
+        @import("foundation_policy.zig").hotload_watchdog_seconds,
     }) catch msg1[0..0];
-    const sub_line = std.fmt.bufPrint(&msg2, "THE FOUNDATION QUORUM: ARMED   |   CRC32C VERIFY -> CHAINLOAD 0x00008000", .{}) catch msg2[0..0];
+    const sub_line = std.fmt.bufPrint(&msg2, "KERNEL UPDATE   |   {s}   |   {d} KiB UNPACKED   |   CRC32 VERIFY", .{
+        if (up.base_size != 0) "DELTA LZ4" else if (up.is_lz4) "LZ4" else "RAW", up.raw_size / 1024,
+    }) catch msg2[0..0];
 
     const num_pages: u32 = if (fb.virt_height >= fb.height * 3) 3 else if (fb.virt_height >= fb.height * 2) 2 else 1;
     const next_page: u32 = if (num_pages > 1) (page_ptr.* + 1) % num_pages else page_ptr.*;
@@ -419,7 +419,27 @@ fn drawUploadOverlay(fb: mailbox.Framebuffer, page_ptr: *u32, up: *const net_mod
     }
 }
 
+fn quiesceMixer() bool {
+    setCore2AudioMode(2);
+    return @atomicLoad(u32, &g_core2_in_pump, .acquire) == 0;
+}
+
+fn playerReady() bool {
+    if (!hw.IS_ARMV7) return true;
+    if (!quiesceMixer()) return false;
+    // Keep the HDMI clock and tap fed through slow SD reads. The silence
+    // callback never touches the player or its service memory.
+    setCore2AudioMode(0);
+    defer setCore2AudioMode(2);
+    return n7_assets.ensurePakLoaded() and services.acquire(.nexus7);
+}
+
+fn setPlayerPaused(paused: bool) void {
+    if (hw.IS_ARMV7) demo_engine.setPaused(paused) else demo_engine.paused = paused;
+}
+
 fn jumpStageByNumber(eng: *engine.DemoEngine, stage_num: u8) void {
+    if (hw.IS_ARMV7) return eng.jumpSelection(stage_num);
     switch (stage_num) {
         1 => eng.jumpToStage(.part1_intro),
         2 => eng.jumpToStage(.part2_glitch),
@@ -463,23 +483,66 @@ fn syncFbStats(stats: *net_mod.LiveStats, fb: mailbox.Framebuffer, page: u32) vo
     multikernel.publishFb(stats.fb_arm_addr, fb.width, fb.height, fb.pitch);
 }
 
-/// Mode 1: Xerox-inspired REMO Desktop Windowing GUI (960x540, 2x2 integer scale -> 1080p)
+var desktop_uhd = false;
+var force_hd = false;
+fn nativeDesktop() bool {
+    if (!hw.IS_ARMV7 or !desktop_uhd or force_hd) return false;
+    if (showing_plane and mailbox.uhdActive() and mailbox.matchesTiming(uhd.desktop)) return true;
+    restoreDisplay();
+    if (presentUhd(uhd.desktop, false)) return true;
+    restoreDisplay();
+    log_mod.appendLine("Display: falling back to HD desktop");
+    return false;
+}
+
 noinline fn runDesktopLoop(
     cal: *testcard.CalibRect,
     stats: *net_mod.LiveStats,
-    board_name: []const u8,
-    cpu_name: []const u8,
-    core_mhz: u32,
-    ram_mb: u32,
 ) OsMode {
     multikernel.publishFb(0, 0, 0, 0);
     vchiq.quiesceEncoder();
-    if (!desk.enter(cal)) return .nexus7;
+    const native = nativeDesktop();
+    selectCalibration(cal, native, stats);
+    if (hw.IS_ARMV7 and !services.acquire(.desktop)) {
+        // Keep the provisioning channel usable on a blank or damaged disk.
+        const txg = remoxfs.currentTxg();
+        stats.desktop = true;
+        defer stats.desktop = false;
+        stats.stage_label = "Matrix recovery / install sys/services/desktop.rms";
+        log_mod.appendLine(stats.stage_label);
+        multikernel.desktopReady();
+        const fb = desktop_mod.allocate(native);
+        if (fb.ok) {
+            var console = console_mod.Console.initCalibrated(fb, 0, 0, 0, 0);
+            console.printLine(0xfffbc78a, 1, "Matrix recovery / install sys/services/desktop.rms", .{});
+            syncFbStats(stats, fb, 0);
+        }
+        while (txg == remoxfs.currentTxg()) {
+            multikernel.beat(0);
+            switch (net_stack.poll(stats)) {
+                .exec_hotload => |sz| doHotload(sz),
+                .reboot => doReboot(),
+                .set_app => |m| if (m == 2) return .testcard,
+                else => {},
+            }
+        }
+        return .desktop;
+    }
+    if (!desk.enter(cal, native)) {
+        if (native) force_hd = true;
+        return .desktop;
+    }
+    defer if (native) @import("pointer.zig").stop();
+    multikernel.desktopReady();
     syncFbStats(stats, desk.fb, desk.page);
     setCore2AudioMode(0);
     stats.testcard_on = false;
-    stats.stage_label = "REMOX 2.0 Vector Desktop (1920x1080 SVG)";
-    log_mod.logFmt("Entered REMO Desktop GUI (1920x1080 SVG Vector)", .{});
+    stats.desktop = true;
+    defer stats.desktop = false;
+    stats.stage_label = if (native) "REMOX Vector Desktop (4K 3840x2160 30Hz)" else "REMOX Vector Desktop (HD)";
+    stats.hdmi_status = @tagName(audio_dev.diag.status);
+    stats.fps_x10 = 0;
+    log_mod.logFmt("Entered REMO Desktop GUI ({d}x{d} SVG Vector)", .{ desk.fb.width, desk.fb.height });
 
     var last_refresh_us: u64 = 0;
     var last_upload_ui_us: u64 = 0;
@@ -502,6 +565,12 @@ noinline fn runDesktopLoop(
             continue;
         }
 
+        if (@import("fs_transfer.zig").busy()) {
+            // Keep the Ethernet receive FIFO draining during large transfers.
+            _ = net_stack.poll(stats);
+            continue;
+        }
+        remoxfs.scrubPump();
         const hid = net_stack.eth.pollHid();
         if (hid.has_event) {
             switch (desk.handleHid(hid, cal)) {
@@ -513,7 +582,7 @@ noinline fn runDesktopLoop(
                 .launch_testcard => return .testcard,
                 .reboot_rover => doReboot(),
             }
-            if (desk.cursor_dirty and !desk.dirty) {
+            if (!hw.IS_ARMV7 and desk.cursor_dirty and !desk.dirty) {
                 desk.fastUpdateCursor();
             }
         }
@@ -540,11 +609,19 @@ noinline fn runDesktopLoop(
         switch (act) {
             .none => {},
             .set_app => |m| switch (m) {
+                0, 11 => {
+                    force_hd = m == 11;
+                    // Re-enter at a safe boundary to acquire any new signed desktop.
+                    return .desktop;
+                },
                 1 => return .nexus7,
                 2 => return .testcard,
                 3 => return .js_nexus7,
                 4 => return .rex_demo,
                 5 => return .v3d_demo,
+                8 => return .still_uhd,
+                9 => return .still_preview,
+                10 => return .still_test,
                 6, 7 => if (v3d.has_corridor) {
                     @atomicStore(u32, &v3d.corridor_mode, m, .release);
                     return .v3d_demo;
@@ -553,7 +630,7 @@ noinline fn runDesktopLoop(
             },
             .set_testcard => |on| if (on) return .testcard,
             .jump_stage => |st| {
-                jumpStageByNumber(&demo_engine, st);
+                pending_stage = st;
                 return .nexus7;
             },
             .set_calib => |c| {
@@ -572,45 +649,41 @@ noinline fn runDesktopLoop(
         }
 
         const now = hw.nowUs();
-        // Refresh SMP 4-Core CPU Bars & Process Table twice per second even when idle
-        if (desk.dirty or (now -% last_refresh_us >= 500_000)) {
-            last_refresh_us = now;
-            const dinfo: desktop_mod.DesktopInfo = .{
-                .board_name = board_name,
-                .cpu_name = cpu_name,
-                .arm_mhz = stats.arm_mhz,
-                .core_mhz = core_mhz,
-                .ram_mb = ram_mb,
-                .hdmi_status = stats.hdmi_status,
-                .ip = net_stack.ip,
-                .mac = net_stack.eth.mac,
-                .rx_pkts = net_stack.eth.rx_packets,
-                .tx_pkts = net_stack.eth.tx_packets,
-                .kbd_ok = net_stack.eth.kbd.present,
-                .mouse_ok = net_stack.eth.mouse.present,
-                .cal = cal.*,
-            };
+        // Avoid all full-frame rendering during an outline drag.
+        const dragging = if (hw.IS_ARMV7) desk.view.dragging else false;
+        if (!dragging and (desk.dirty or (now -% last_refresh_us >= 500_000))) {
+            const dinfo: desktop_mod.DesktopInfo = .{ .ip = net_stack.ip, .cal = cal.* };
             desk.render(&dinfo, stats);
+            last_refresh_us = hw.nowUs();
             multikernel.publishFb(stats.fb_arm_addr, stats.fb_width, stats.fb_height, stats.fb_pitch);
         }
     }
 }
 
-/// Mode 2: Interactive 1920x1080 Classic Broadcast TV Calibration Test Card
+/// TV calibration edits margins in the current physical pixel grid.
 noinline fn runTestCardLoop(cal: *testcard.CalibRect, stats: *net_mod.LiveStats) OsMode {
-    if (!tc_state.enter(cal.*)) return .desktop;
+    const native = nativeDesktop();
+    selectCalibration(cal, native, stats);
+    const abi = @import("service_abi.zig");
+    if (hw.IS_ARMV7 and !services.acquire(.tvcal)) return .desktop;
+    const api: *const abi.TvCal = @ptrFromInt(abi.Role.tvcal.constants());
+    if (!tc_state.enter(cal.*, native)) return .desktop;
+    if (native) @import("pointer.zig").start(tc_state.cursor_x, tc_state.cursor_y, .{ 0, uhd.width - 1, 0, uhd.height - 1 }, true, desktop_mod.Desktop.drawCursorAt);
+    defer if (native) @import("pointer.zig").stop();
     stats.testcard_on = true;
-    stats.stage_label = "TV Calibration Test Card (1920x1080)";
+    stats.stage_label = if (native) "TV Calibration (4K 3840x2160 30Hz)" else "TV Calibration (HD)";
     syncFbStats(stats, tc_state.fb, 0);
-    log_mod.logFmt("Entered 1920x1080 TV Test Card (L={d} R={d} T={d} B={d})", .{
-        cal.left, cal.right, cal.top, cal.bottom,
+    log_mod.logFmt("TV calibration: {d}x{d} L={d} R={d} T={d} B={d}", .{
+        tc_state.fb.width, tc_state.fb.height,
+        tc_state.cal.left, tc_state.cal.right,
+        tc_state.cal.top,  tc_state.cal.bottom,
     });
 
     var last_upload_ui_us: u64 = 0;
 
     while (true) {
         multikernel.beat(0);
-        audio_dev.pumpEngine(&demo_engine, mixSilence);
+        if (!hw.IS_ARMV7) audio_dev.pumpEngine(&demo_engine, mixSilence);
 
         if (net_stack.upload.active) {
             const act = net_stack.poll(stats);
@@ -629,18 +702,28 @@ noinline fn runTestCardLoop(cal: *testcard.CalibRect, stats: *net_mod.LiveStats)
         if (tc_state.dirty) {
             cal.* = tc_state.cal;
             syncCalStats(stats, cal);
-            tc_state.render(net_stack.ip, stats.arm_mhz);
+            if (hw.IS_ARMV7) api.render(&tc_state, @bitCast(net_stack.ip), stats.arm_mhz) else tc_state.render(net_stack.ip, stats.arm_mhz);
+            tc_state.present();
             syncFbStats(stats, tc_state.fb, tc_state.page);
         }
 
-        const hid = net_stack.eth.pollHid();
-        if (hid.has_event) {
-            if (tc_state.handleHid(hid)) {
+        // Drain queued motion before repainting the full test pattern.
+        for (0..256) |_| {
+            const hid = net_stack.eth.pollHid();
+            if (!hid.has_event) break;
+            if (if (hw.IS_ARMV7) api.event(&tc_state, &hid) else tc_state.handleHid(hid)) {
                 cal.* = tc_state.cal;
                 syncCalStats(stats, cal);
                 stats.testcard_on = false;
-                log_mod.logFmt("Calibration saved: L={d} R={d} T={d} B={d} -> {d}x{d}", .{
-                    cal.left, cal.right, cal.top, cal.bottom, cal.activeW(), cal.activeH(),
+                const persisted = hw.IS_ARMV7 and profiles.save(cal.*);
+                log_mod.logFmt("Calibration {s}: L={d} R={d} T={d} B={d} -> {d}x{d}", .{
+                    if (persisted) @as([]const u8, "saved") else "session only",
+                    cal.left,
+                    cal.right,
+                    cal.top,
+                    cal.bottom,
+                    cal.activeW(),
+                    cal.activeH(),
                 });
                 return .desktop;
             }
@@ -674,6 +757,10 @@ noinline fn runTestCardLoop(cal: *testcard.CalibRect, stats: *net_mod.LiveStats)
             .set_app => |m| {
                 stats.testcard_on = false;
                 return switch (m) {
+                    0, 11 => blk: {
+                        force_hd = m == 11;
+                        break :blk .desktop;
+                    },
                     1 => .nexus7,
                     2 => .testcard,
                     else => .desktop,
@@ -697,10 +784,21 @@ noinline fn runTestCardLoop(cal: *testcard.CalibRect, stats: *net_mod.LiveStats)
 /// Mode 3: Full-screen 50 Hz PAL Andromeda Nexus 7 Demo.
 /// Safe accidental-exit guard: hit ESC 5 times OR click both mouse buttons (L+R) 5 times to return to REMO Desktop!
 noinline fn runNexus7Loop(cal: *testcard.CalibRect, stats: *net_mod.LiveStats) OsMode {
-    setCore2AudioMode(2); // Native Nexus 7 pumps audio at 50Hz directly on Core 0
-    const fb = mailbox.initFramebuffer(FB_W, FB_H, true);
-    const pitch_u32: usize = @as(usize, fb.pitch) / 4;
-    const double_buf = (fb.virt_height >= fb.height * 2);
+    const stage = pending_stage;
+    pending_stage = null;
+    if (!playerReady()) return .desktop;
+    const worker_audio = hw.IS_ARMV7 and audio_dev.active and smp.online_core_count == 4;
+    multikernel.publishFb(0, 0, 0, 0);
+    vchiq.quiesceEncoder();
+    var fb = mailbox.initFramebuffer(FB_W, FB_H, true);
+    if (!fb.ok or fb.width != FB_W or fb.height != FB_H or fb.pitch < FB_W * 4) return .desktop;
+    var pitch_u32: usize = @as(usize, fb.pitch) / 4;
+    var double_buf = (fb.virt_height >= fb.height * 2);
+    var use_gpu = false;
+    var gpu_failed = false;
+    defer if (hw.IS_ARMV7) {
+        @atomicStore(u32, &vchiq.v3d_running, 0, .release);
+    };
     var cur_page: u32 = 0;
 
     if (fb.ok) {
@@ -712,6 +810,11 @@ noinline fn runNexus7Loop(cal: *testcard.CalibRect, stats: *net_mod.LiveStats) O
     }
     syncFbStats(stats, fb, cur_page);
     demo_engine.initInPlace();
+    if (stage) |st| jumpStageByNumber(&demo_engine, st);
+    // Let the audio worker own DMA even when SD reads, verification
+    // or a network poll keep Core 0 away for more than a full DMA ring.
+    if (worker_audio) setCore2AudioMode(1);
+    defer if (worker_audio) setCore2AudioMode(0);
     stats.paused = false;
     stats.testcard_on = false;
     log_mod.logFmt("Launched Nexus 7 (640x360 4:3 OLED; 5x ESC or 5x L+R mouse to exit)", .{});
@@ -731,7 +834,7 @@ noinline fn runNexus7Loop(cal: *testcard.CalibRect, stats: *net_mod.LiveStats) O
     while (true) {
         multikernel.beat(0);
         if (net_stack.upload.active) {
-            audio_dev.pumpEngine(&demo_engine, mixSilence);
+            if (!worker_audio) audio_dev.pumpEngine(&demo_engine, mixSilence);
             const act = net_stack.poll(stats);
             if (act == .exec_hotload) {
                 drawUploadOverlay(fb, &cur_page, &net_stack.upload);
@@ -746,7 +849,7 @@ noinline fn runNexus7Loop(cal: *testcard.CalibRect, stats: *net_mod.LiveStats) O
             continue;
         }
 
-        if (audio_dev.active) {
+        if (audio_dev.active and !worker_audio) {
             audio_dev.pumpEngine(&demo_engine, mixEngineAudio);
         }
 
@@ -775,10 +878,12 @@ noinline fn runNexus7Loop(cal: *testcard.CalibRect, stats: *net_mod.LiveStats) O
                     last_tap_us = now_p;
                     if (exit_taps >= 5) return .desktop;
                 } else if (hid.key_pressed != 0) {
+                    if (worker_audio and !quiesceMixer()) return .desktop;
+                    defer if (worker_audio) setCore2AudioMode(1);
                     switch (hid.key_pressed) {
                         0x2C => {
                             stats.paused = !stats.paused;
-                            demo_engine.paused = stats.paused;
+                            setPlayerPaused(stats.paused);
                         },
                         0x0B => stats.hud_on = !stats.hud_on, // 'H': HUD on/off
                         0x50 => demo_engine.seekSongPosDelta(-1),
@@ -809,12 +914,18 @@ noinline fn runNexus7Loop(cal: *testcard.CalibRect, stats: *net_mod.LiveStats) O
             const act = net_stack.poll(stats);
             switch (act) {
                 .none => {},
-                .jump_stage => |st| jumpStageByNumber(&demo_engine, st),
+                .jump_stage => |st| {
+                    if (worker_audio and !quiesceMixer()) return .desktop;
+                    jumpStageByNumber(&demo_engine, st);
+                    if (worker_audio) setCore2AudioMode(1);
+                },
                 .set_config => |c| {
                     if (c.hud != 0xFF) stats.hud_on = (c.hud != 0);
                     if (c.paused != 0xFF) {
                         stats.paused = (c.paused != 0);
-                        demo_engine.paused = stats.paused;
+                        if (worker_audio and !quiesceMixer()) return .desktop;
+                        setPlayerPaused(stats.paused);
+                        if (worker_audio) setCore2AudioMode(1);
                     }
                 },
                 .set_app => |m| switch (m) {
@@ -842,11 +953,15 @@ noinline fn runNexus7Loop(cal: *testcard.CalibRect, stats: *net_mod.LiveStats) O
             vbl_accum_us +%= now -% last_tick_us;
             last_tick_us = now;
             if (vbl_accum_us >= pal_vbl_us) break;
-            if (audio_dev.active) {
+            if (audio_dev.active and !worker_audio) {
                 audio_dev.pumpEngine(&demo_engine, mixEngineAudio);
             }
         }
         if (net_stack.upload.active) continue;
+        if (hw.IS_ARMV7 and !services.playerBoundary(quiesceMixer)) return .desktop;
+        // Only the sequencer and status snapshot access mutable mixer state.
+        // The native renderer uses the stage latched by stepVbl.
+        if (worker_audio and !quiesceMixer()) return .desktop;
 
         var steps: u32 = 0;
         while (vbl_accum_us >= pal_vbl_us and steps < 4) : (steps += 1) {
@@ -858,28 +973,58 @@ noinline fn runNexus7Loop(cal: *testcard.CalibRect, stats: *net_mod.LiveStats) O
         }
         if (vbl_accum_us > pal_vbl_us * 4) vbl_accum_us = 0;
 
-        const r0_us = hw.nowUs();
-        demo_engine.render(&render_buf, RENDER_W, RENDER_H);
-        const r1_us = hw.nowUs();
-        stats.ren_us = @intCast(r1_us -% r0_us);
-
-        if (audio_dev.active) {
-            audio_dev.pumpEngine(&demo_engine, mixEngineAudio);
-        }
-
         stats.vbl = demo_engine.vbl_count;
         stats.sync_word = demo_engine.syncWord();
         stats.hdmi_status = @tagName(audio_dev.diag.status);
         stats.hdmi_chunks = audio_dev.diag.chunks_filled;
         stats.stage_label = demo_engine.activePartLabel();
+        if (worker_audio) setCore2AudioMode(1);
+
+        // Use the high-resolution display only while this service offers
+        // a native scene. The compact HUD and exit prompt use software.
+        const scene = if (hw.IS_ARMV7 and !gpu_failed and !stats.hud_on and exit_taps == 0 and v3d.info.available)
+            services.sceneRenderer()
+        else
+            null;
+        if (hw.IS_ARMV7 and use_gpu != (scene != null)) {
+            multikernel.publishFb(0, 0, 0, 0);
+            @atomicStore(u32, &vchiq.v3d_running, 0, .release);
+            vchiq.quiesceEncoder();
+            use_gpu = scene != null;
+            const width: u32 = if (use_gpu) 1920 else FB_W;
+            const height: u32 = if (use_gpu) 1080 else FB_H;
+            fb = mailbox.initFramebuffer(width, height, true);
+            if (!fb.ok or fb.width != width or fb.height != height or fb.pitch != width * 4) return .desktop;
+            double_buf = fb.virt_height >= height * 2;
+            pitch_u32 = width;
+            cur_page = 0;
+            if (use_gpu) @atomicStore(u32, &vchiq.v3d_running, 1, .release);
+            log_mod.logFmt("Matrix player {s} {d}x{d}", .{ if (use_gpu) "V3D" else "software", width, height });
+        }
+        const draw_page: u32 = if (double_buf) (1 - cur_page) else 0;
+        const r0_us = hw.nowUs();
+        if (hw.IS_ARMV7 and use_gpu) {
+            const bus = fb.bus_addr + draw_page * fb.height * fb.pitch;
+            const timeouts = v3d.info.timeouts;
+            if (!v3d.renderPlayerFrame(bus, fb.width, fb.height, scene.?)) {
+                if (v3d.info.timeouts != timeouts) _ = v3d.hardReset();
+                gpu_failed = true;
+                continue;
+            }
+        } else demo_engine.render(&render_buf, RENDER_W, RENDER_H);
+        const r1_us = hw.nowUs();
+        stats.ren_us = @intCast(r1_us -% r0_us);
+
+        if (audio_dev.active and !worker_audio) {
+            audio_dev.pumpEngine(&demo_engine, mixEngineAudio);
+        }
 
         if (fb.ok) {
             const b0_us = hw.nowUs();
-            const draw_page: u32 = if (double_buf) (1 - cur_page) else 0;
             const page_arm_addr = fb.arm_addr + @as(usize, draw_page) * @as(usize, fb.height) * @as(usize, fb.pitch);
             const dst_vol: [*]volatile u32 = @ptrFromInt(page_arm_addr);
 
-            blitFrame(&render_buf, page_arm_addr, pitch_u32, stats.hud_on, cal);
+            if (!use_gpu) blitFrame(&render_buf, page_arm_addr, pitch_u32, stats.hud_on, cal);
             if (stats.hud_on) {
                 drawCompactHud(dst_vol, pitch_u32, stats, cal);
             }
@@ -893,6 +1038,7 @@ noinline fn runNexus7Loop(cal: *testcard.CalibRect, stats: *net_mod.LiveStats) O
                 _ = mailbox.setVirtualOffset(0, cur_page * fb.height);
             }
             syncFbStats(stats, fb, cur_page);
+            if (hw.IS_ARMV7 and use_gpu) vchiq.v3dServiceSnapshotIfRequested(page_arm_addr, fb.height * fb.pitch);
             stats.blt_us = @intCast(hw.nowUs() -% b0_us);
         }
 
@@ -911,9 +1057,13 @@ noinline fn runNexus7Loop(cal: *testcard.CalibRect, stats: *net_mod.LiveStats) O
 noinline fn runJsNexus7Loop(cal: *testcard.CalibRect, stats: *net_mod.LiveStats) OsMode {
     if (!hw.IS_ARMV7) return .desktop;
 
+    if (!playerReady()) return .desktop;
+    defer js_runtime.releasePlayer();
     // 442x268 framebuffer -> calibrated active 424x256 1:1 edge-to-edge 16:9 hardware-scaled to 1080p!
     const JS_FB_W: u32 = 442;
     const JS_FB_H: u32 = 268;
+    multikernel.publishFb(0, 0, 0, 0);
+    vchiq.quiesceEncoder();
     const fb = mailbox.initFramebuffer(JS_FB_W, JS_FB_H, true);
     if (!fb.ok) return .desktop;
     const pitch_u32: usize = @as(usize, fb.pitch) / 4;
@@ -977,7 +1127,11 @@ noinline fn runJsNexus7Loop(cal: *testcard.CalibRect, stats: *net_mod.LiveStats)
         }
 
         const r0 = hw.nowUs();
-        const stage_lbl = js_runtime.stepJsNexus7Frame(sw, &lbl_buf);
+        const stage_lbl = js_runtime.stepJsNexus7Frame(sw, &lbl_buf) orelse {
+            setCore2AudioMode(0);
+            log_mod.logFmt("QuickJS frame interrupted or failed, returning to desktop", .{});
+            return .desktop;
+        };
         const r1 = hw.nowUs();
         stats.ren_us = @intCast(r1 -% r0);
         stats.sync_word = @truncate(sw);
@@ -1101,15 +1255,12 @@ var rex_fb_buf: [424 * 256]u32 align(64) = undefined;
 noinline fn runRexDemoLoop(cal: *testcard.CalibRect, stats: *net_mod.LiveStats) OsMode {
     if (!hw.IS_ARMV7) return .desktop;
 
-    // Load `nexus_wide.rex` from REMOXFS if user customized it, else use built-in & persist to REMOXFS!
     var src_buf: [8192]u8 = undefined;
-    var src: []const u8 = rex_lang.DEMO_SHADER_REX;
-    if (remoxfs.readFile("nexus_wide.rex", &src_buf)) |n| {
-        if (n > 16) src = src_buf[0..n];
-    } else {
-        _ = remoxfs.writeFile("nexus_wide.rex", rex_lang.DEMO_SHADER_REX, .rex, "remox-ebt");
-    }
-
+    const n = remoxfs.readFile("nexus_wide.rex", &src_buf) orelse {
+        log_mod.appendLine("REX: install nexus_wide.rex on REMOXFS");
+        return .desktop;
+    };
+    const src = src_buf[0..n];
     const cr = rex_lang.compile(src);
     if (!cr.ok) {
         log_mod.logFmt("REX-EBT compile error: {s}", .{cr.errSlice()});
@@ -1124,6 +1275,8 @@ noinline fn runRexDemoLoop(cal: *testcard.CalibRect, stats: *net_mod.LiveStats) 
     const REX_H: u32 = 256;
     const JS_FB_W: u32 = 442;
     const JS_FB_H: u32 = 268;
+    multikernel.publishFb(0, 0, 0, 0);
+    vchiq.quiesceEncoder();
     const fb = mailbox.initFramebuffer(JS_FB_W, JS_FB_H, true);
     if (!fb.ok) return .desktop;
     const pitch_u32: usize = @as(usize, fb.pitch) / 4;
@@ -1137,6 +1290,7 @@ noinline fn runRexDemoLoop(cal: *testcard.CalibRect, stats: *net_mod.LiveStats) 
     const pad_x: u32 = @intCast(@min(@divTrunc(cal.left * @as(i32, JS_FB_W), @max(@as(i32, @intCast(cal.fb_w)), 1)), 18));
     const pad_y: u32 = @intCast(@min(@divTrunc(cal.top * @as(i32, JS_FB_H), @max(@as(i32, @intCast(cal.fb_h)), 1)), 12));
 
+    if (!playerReady()) return .desktop;
     const sin_lut = n7_assets.findAsset("sin_lut.bin") orelse return .desktop;
     const sin_ptr: u32 = @truncate(@intFromPtr(sin_lut.ptr));
     const fb_ptr: u32 = @truncate(@intFromPtr(&rex_fb_buf[0]));
@@ -1271,10 +1425,234 @@ noinline fn runRexDemoLoop(cal: *testcard.CalibRect, stats: *net_mod.LiveStats) 
     }
 }
 
+const uhd = @import("uhd.zig");
+const uhd_display = @import("uhd_display.zig");
+
+// A still needs only one complete UHD render. Reuse its quadrant scratch
+// for an independent, box-filtered HD preview for HLS and fallback HDMI.
+fn makeUhdPreview() void {
+    const src: [*]const u32 = @ptrFromInt(uhd.base);
+    const dst: [*]u32 = @ptrFromInt(uhd.tile);
+    for (0..uhd.half_h) |y| {
+        if (y % 64 == 0) multikernel.beat(0);
+        for (0..uhd.half_w) |x| {
+            const i = 2 * y * uhd.width + 2 * x;
+            const a = @Vector(4, u32){ src[i], src[i + 1], src[i + uhd.width], src[i + uhd.width + 1] };
+            const rb = @reduce(.Add, a & @as(@Vector(4, u32), @splat(0xff00ff)));
+            const g = @reduce(.Add, a & @as(@Vector(4, u32), @splat(0xff00)));
+            dst[y * uhd.half_w + x] = 0xff000000 | ((rb >> 2) & 0xff00ff) | ((g >> 2) & 0xff00);
+        }
+    }
+    hw.dsb();
+}
+
+fn showUhdPreview() bool {
+    const fb = mailbox.initFramebuffer(uhd.half_w, uhd.half_h, false);
+    if (!fb.ok or fb.width != uhd.half_w or fb.height != uhd.half_h or fb.pitch != uhd.half_w * 4 or fb.size < uhd.tile_bytes) return false;
+    const dst: [*]u32 = @ptrFromInt(fb.arm_addr);
+    uhd_display.preview_fb = fb.arm_addr;
+    const preview: [*]const u32 = @ptrFromInt(uhd.tile);
+    uhd.copy(dst[0 .. uhd.tile_bytes / 4], preview[0 .. uhd.tile_bytes / 4]);
+    hw.dsb();
+    return true;
+}
+
+var restore_timing: ?uhd.Timing = null;
+var showing_plane = false;
+fn restoreDisplay() void {
+    restoreOutput(false);
+}
+
+fn restoreOutput(comptime cold: bool) void {
+    const original = restore_timing orelse return;
+    if (!cold) {
+        setCore2AudioMode(2);
+        audio_dev.stop();
+    }
+    if (showing_plane) _ = mailbox.uhdPlane(false);
+    showing_plane = false;
+    if (!mailbox.applyTiming(original)) {
+        log_mod.appendLine("UHD: retrying HDMI0 recovery with CEA 16");
+        _ = mailbox.applyTiming(uhd.hd);
+    }
+    if (!hdmi_audio.restoreHsm()) log_mod.appendLine("HDMI: HSM divider restore failed");
+    restore_timing = null;
+    if (!cold) {
+        _ = audio_dev.init(g_clk_pixel);
+        setCore2AudioMode(0);
+    }
+}
+
+fn nextFrameEdge() ?u64 {
+    const before = mailbox.currentHvsFrame() orelse return null;
+    const start = hw.nowUs();
+    while (mailbox.currentHvsFrame() == before) {
+        if (hw.nowUs() -% start > 150_000) return null;
+    }
+    return hw.nowUs();
+}
+
+fn presentUhd(timing: uhd.Timing, comptime cold: bool) bool {
+    if (mailbox.freesync_enabled or !mailbox.matchesTiming(uhd.hd)) return false;
+    const original = mailbox.readTiming() orelse uhd.hd;
+    if (!mailbox.matchesTiming(original) or (!cold and !quiesceMixer())) return false;
+    restore_timing = original;
+    if (!cold) audio_dev.stop();
+    hdmi_audio.saveHsm();
+    if (!mailbox.applyTiming(timing)) {
+        log_mod.appendLine("UHD: PixelValve rejected timing");
+        return false;
+    }
+    if (!cold) multikernel.beat(0);
+    const adjusted = hdmi_audio.prepareHsm(timing.khz);
+    log_mod.logFmt("HDMI: HSM={d} pixel={d} adjusted={d} ctl=0x{X}", .{ hdmi_audio.HdmiAudio.computeHsmClockHz(), hdmi_audio.HdmiAudio.computePixelClockHz(0), @intFromBool(adjusted), hw.read32(hw.CM_BASE + 0x088) });
+    if (!adjusted) return false;
+    showing_plane = true;
+    _ = mailbox.uhdPlane(true);
+    hw.delayMs(240);
+    const ctrl = mailbox.scanoutSize();
+    if (!mailbox.matchesTiming(timing) or ctrl[0] != uhd.width or ctrl[1] != uhd.height or !mailbox.uhdActive()) {
+        log_mod.logFmt("UHD: plane verification failed HVS1 {d}x{d}", .{ ctrl[0], ctrl[1] });
+        return false;
+    }
+    const start = nextFrameEdge() orelse return false;
+    const end = nextFrameEdge() orelse return false;
+    const period = end -% start;
+    const expected = @as(u64, timing.ht) * timing.vt * 1000 / timing.khz;
+    log_mod.logFmt("UHD: native plane, frame {d} us (target {d})", .{ period, expected });
+    if (period < expected * 98 / 100 or period > expected * 102 / 100) return false;
+    if (!cold) {
+        _ = audio_dev.init(timing.khz * 1000);
+        setCore2AudioMode(0);
+    }
+    return true;
+}
+
+var lease_base: usize = 0;
+fn releaseUhdFrame() void {
+    uhd.close();
+    const start = hw.nowUs();
+    while (lease_base != 0 and sched.sandboxBusy(lease_base) and hw.nowUs() -% start < 250_000) hw.delayUs(500);
+    lease_base = 0;
+}
+
+fn requestUhdFrame() ?uhd.Frame {
+    const disk = app_loader.stageSlice(app_loader.MAX_APP_SIZE);
+    const size = remoxfs.readFile(uhd.path, disk) orelse {
+        log_mod.appendLine("UHD: failed to load disk program");
+        return null;
+    };
+    const slot = app_loader.installFromBytes(disk[0..size]) orelse return null;
+    lease_base = app_loader.apps[slot].base_addr;
+    const pid = app_loader.launchBound(slot, uhd.argument, uhd.expect);
+    if (pid == 0) return null;
+    const start = hw.nowUs();
+    while (!uhd.received()) {
+        if (hw.nowUs() -% start > 1_500_000 and uhd.cancel(pid)) {
+            log_mod.logFmt("UHD: PID {d} submission timeout", .{pid});
+            return null;
+        }
+        hw.delayUs(100);
+    }
+    const frame = uhd.take() orelse {
+        log_mod.appendLine("UHD: rejected invalid timing or vertices");
+        return null;
+    };
+    log_mod.logFmt("UHD: PID {d} submitted {d} vertices, {d} Hz {d} kHz", .{ pid, frame.vertices.len, frame.mode.hz, frame.mode.khz });
+    return frame;
+}
+
+noinline fn runUhdStill(cal: *testcard.CalibRect, stats: *net_mod.LiveStats, mode: OsMode) OsMode {
+    if (!hw.IS_ARMV7) return .desktop;
+    const arm = mailbox.queryPairU32(0x00010005);
+    if (arm[0] != 0 or arm[1] < uhd.end_mb << 20) return .desktop;
+    if (!v3d.info.available and !v3d.init()) return .desktop;
+    multikernel.publishFb(0, 0, 0, 0);
+    vchiq.quiesceEncoder();
+    const started = hw.nowUs();
+    defer releaseUhdFrame();
+    const scene = requestUhdFrame() orelse return .desktop;
+    if (!v3d.renderUhdStill(scene.vertices)) {
+        log_mod.logFmt("UHD: render failed triangles={d} timeouts={d}", .{ v3d.info.last_tris, v3d.info.timeouts });
+        return .desktop;
+    }
+    stats.ren_us = @intCast(hw.nowUs() -% started);
+    multikernel.beat(0);
+    makeUhdPreview();
+    multikernel.beat(0);
+    stats.blt_us = @intCast(hw.nowUs() -% started - stats.ren_us);
+    stats.fps_x10 = 0;
+    stats.hud_on = false;
+    stats.testcard_on = false;
+    stats.fb_base_addr = uhd.base;
+    stats.fb_arm_addr = uhd.base;
+    stats.fb_width = uhd.width;
+    stats.fb_height = uhd.height;
+    stats.fb_virt_height = uhd.height;
+    stats.fb_pitch = uhd.pitch;
+    log_mod.logFmt("UHD: 3840x2160 still {d} tris in {d} us, preview {d} us", .{ v3d.info.last_tris, stats.ren_us, stats.blt_us });
+    defer restoreDisplay();
+    var direct = mode != .still_preview and presentUhd(scene.mode, false);
+    if (!direct) {
+        restoreDisplay();
+        if (!showUhdPreview()) return .desktop;
+    }
+    selectCalibration(cal, direct, stats);
+    uhd.active = true;
+    defer uhd.active = false;
+    const preview_label = "3840x2160 still / HDMI 1080p preview";
+    stats.stage_label = if (direct) "3840x2160 still / HDMI native" else preview_label;
+    log_mod.appendLine(stats.stage_label);
+    stats.hdmi_status = @tagName(audio_dev.diag.status);
+    multikernel.publishFb(uhd.tile, uhd.half_w, uhd.half_h, uhd.half_w * 4);
+    var meter = uhd_display.Meter.init(audio_dev.diag.pixel_hz);
+    const start = hw.nowUs();
+    while (true) {
+        multikernel.beat(0);
+        meter.tick(!direct, direct and mode == .still_test);
+        if (direct and mode == .still_test and hw.nowUs() -% start >= 60_000_000) {
+            restoreDisplay();
+            if (!showUhdPreview()) return .desktop;
+            direct = false;
+            selectCalibration(cal, false, stats);
+            meter = uhd_display.Meter.init(audio_dev.diag.pixel_hz);
+            stats.stage_label = preview_label;
+            log_mod.appendLine("UHD: timed test ended, restored 1080p preview");
+        }
+        const hid = net_stack.eth.pollHid();
+        if (hid.has_event and hid.key_pressed == 0x29) return .desktop;
+        switch (net_stack.poll(stats)) {
+            .set_app => |m| return switch (m) {
+                1 => .nexus7,
+                2 => .testcard,
+                3 => .js_nexus7,
+                4 => .rex_demo,
+                5 => .v3d_demo,
+                0, 11 => blk: {
+                    force_hd = m == 11;
+                    break :blk .desktop;
+                },
+                8 => .still_uhd,
+                9 => .still_preview,
+                10 => .still_test,
+                else => .desktop,
+            },
+            .reboot => doReboot(),
+            .exec_hotload => |sz| {
+                restoreDisplay();
+                doHotload(sz);
+            },
+            else => {},
+        }
+        hw.delayUs(50);
+    }
+}
+
 /// Mode 6: Bare-Metal VideoCore IV 12-QPU Hardware 3D Engine (1920x1080 @ 60 FPS, zero OpenGL!)
 noinline fn runV3dDemoLoop(cal: *testcard.CalibRect, stats: *net_mod.LiveStats) OsMode {
     const corridor = @atomicLoad(u32, &v3d.corridor_mode, .acquire) != 0;
     defer @atomicStore(u32, &v3d.corridor_mode, 0, .release);
+    if (!v3d.acquireScene()) return .desktop;
     if (!v3d.info.available and !v3d.init()) {
         log_mod.logFmt("V3D 3D unavailable on this board (IDENT0=0x{X:0>8})", .{v3d.info.ident0});
         return .desktop;
@@ -1297,9 +1675,14 @@ noinline fn runV3dDemoLoop(cal: *testcard.CalibRect, stats: *net_mod.LiveStats) 
     const double_buf = (fb.virt_height >= fb.height * 2);
     var cur_page: u32 = 0;
 
-    setCore2AudioMode(2);
-    demo_engine.initInPlace();
-    setCore2AudioMode(1);
+    // The package renderer has no dependency on the demo or its audio.
+    if (hw.IS_ARMV7 and !corridor and playerReady()) {
+        setCore2AudioMode(2);
+        demo_engine.initInPlace();
+        setCore2AudioMode(1);
+    } else {
+        setCore2AudioMode(0);
+    }
     v3d.resetAsyncPipeline();
     sched.core1_geom_pump = &v3d.core1GeomPump;
 
@@ -1317,6 +1700,10 @@ noinline fn runV3dDemoLoop(cal: *testcard.CalibRect, stats: *net_mod.LiveStats) 
     var both_btns_down = false;
     var consec_fails: u32 = 0;
     var hud_buf: [140]u8 = undefined;
+    var title_buf: [32]u8 = undefined;
+    const title = std.fmt.bufPrint(&title_buf, "REMOX 3D  /  {d} ARM", .{smp.online_core_count}) catch "REMOX 3D";
+    var gpu_buf: [24]u8 = undefined;
+    const gpu_label = std.fmt.bufPrint(&gpu_buf, "V3D {d} QPU", .{v3d.info.total_qpus}) catch "V3D";
 
     while (true) {
         multikernel.beat(0);
@@ -1363,7 +1750,7 @@ noinline fn runV3dDemoLoop(cal: *testcard.CalibRect, stats: *net_mod.LiveStats) 
 
             // Col 0: Title
             console_mod.fillRect(vdst, pitch_u32, fb.width, fb.height, @intCast(x0), @intCast(y0 + 5), 8, 8, 0xFFE0_4828);
-            vector.drawTextProp(dst, pitch_u32, fb.width, fb.height, x0 + 18, y0, "REMOX 16-CORE 3D", ink, 16.0, 1.5);
+            vector.drawTextProp(dst, pitch_u32, fb.width, fb.height, x0 + 18, y0, title, ink, 16.0, 1.5);
 
             // Col 1: FPS (fixed monospace column!)
             vector.drawTextProp(dst, pitch_u32, fb.width, fb.height, x0 + 284, y0, "1080p", muted, 15.0, 1.4);
@@ -1376,7 +1763,7 @@ noinline fn runV3dDemoLoop(cal: *testcard.CalibRect, stats: *net_mod.LiveStats) 
             vector.drawTextMono(dst, pitch_u32, fb.width, fb.height, x0 + 622, y0, c1_s, ink, 16.0, 1.5);
 
             // Col 3: VideoCore IV 12-QPU GPU time (fixed monospace column!)
-            vector.drawTextProp(dst, pitch_u32, fb.width, fb.height, x0 + 754, y0, "V3D-12QPU", muted, 15.0, 1.4);
+            vector.drawTextProp(dst, pitch_u32, fb.width, fb.height, x0 + 754, y0, gpu_label, muted, 15.0, 1.4);
             const gpu_s = std.fmt.bufPrint(&hud_buf, "{d:>2}.{d}ms", .{ stats.ren_us / 1000, (stats.ren_us % 1000) / 100 }) catch hud_buf[0..0];
             vector.drawTextMono(dst, pitch_u32, fb.width, fb.height, x0 + 894, y0, gpu_s, ink, 16.0, 1.5);
 
@@ -1538,12 +1925,13 @@ export fn kernelMain(r0: u32, r1: u32, r2: u32, boot_cpsr: u32) callconv(.c) nor
     const board = mailbox.queryBoardInfo();
     const boot_w: u32 = if (hw.IS_ARMV7) 1920 else FB_W;
     const boot_h: u32 = if (hw.IS_ARMV7) 1080 else FB_H;
-    const boot_fb = mailbox.initFramebuffer(boot_w, boot_h, false);
+    var boot_fb = mailbox.initFramebuffer(boot_w, boot_h, false);
     const vc_base: usize = if (board.vc_mem_size > 0) board.vc_mem_base else boot_fb.arm_addr;
     const vc_size: usize = if (board.vc_mem_size > 0) board.vc_mem_size else boot_fb.size;
     _ = mmu.enable(vc_base, vc_size);
 
     // MMU + L1/L2 caches are now active — full Normal memory semantics (unaligned/NEON safe!)
+    if (hw.IS_ARMV7) services.arm_limit = if (board.arm_mem_base == 0) board.arm_mem_size else 0;
     const hyp_ok = hyp_el2.initFromBootCpsr(boot_cpsr);
     const hls_resumed = hls.initFromHandoff();
     log_mod.logFmt("=== REMOX v3.1 - THE FOUNDATION (EL2 HYP={s}, HLS_CONT={s} seq={d}) ===", .{
@@ -1555,20 +1943,30 @@ export fn kernelMain(r0: u32, r1: u32, r2: u32, boot_cpsr: u32) callconv(.c) nor
     const board_name = mailbox.decodeBoardName(board.board_rev);
     const cpu_name = hw.decodeCpuPart(midr);
     const arm_mhz = board.clk_arm / 1_000_000;
-    const core_mhz = board.clk_core / 1_000_000;
-    const ram_mb = (board.arm_mem_size + board.vc_mem_size) / (1024 * 1024);
 
-    // Auto-adapt LG CX 4% overscan calibration to native HDMI resolution (ignore hot-reload virtual 960x540!)
-    const nat_w: u32 = if (board.disp_w >= 1280) board.disp_w else 1920;
-    const nat_h: u32 = if (board.disp_h >= 720) board.disp_h else 1080;
-    var cal: testcard.CalibRect = .{
-        .fb_w = nat_w,
-        .fb_h = nat_h,
-        .left = @divTrunc(38 * @as(i32, @intCast(nat_w)), 1920),
-        .right = @divTrunc(39 * @as(i32, @intCast(nat_w)), 1920),
-        .top = @divTrunc(22 * @as(i32, @intCast(nat_h)), 1080),
-        .bottom = @divTrunc(22 * @as(i32, @intCast(nat_h)), 1080),
-    };
+    // Firmware starts in the recovery mode. Only switch a Pi 2 with
+    // enough ARM RAM and an EDID advertising VIC 95 (3840x2160p30).
+    desktop_uhd = hw.IS_ARMV7 and (board.board_rev >> 4) & 0xff == 4 and
+        board.arm_mem_base == 0 and board.arm_mem_size >= uhd.required and
+        mailbox.edidModes() & 4 != 0 and mailbox.matchesTiming(uhd.hd);
+    if (hw.IS_ARMV7 and desktop_uhd) {
+        const blank: [*]u32 = @ptrFromInt(uhd.canvas);
+        @memset(blank[0 .. uhd.page_bytes / 4], 0xff000000);
+        const dst: [*]u32 = @ptrFromInt(uhd.base);
+        uhd.copy(dst[0 .. uhd.page_bytes / 4], blank[0 .. uhd.page_bytes / 4]);
+        hw.dsb();
+        if (presentUhd(uhd.desktop, true)) {
+            boot_fb = mailbox.nativeFramebuffer();
+        } else {
+            restoreOutput(true);
+            desktop_uhd = false;
+        }
+    }
+
+    // The first native console fills the raster even without a mounted disk.
+    const nat_w: u32 = if (desktop_uhd) uhd.width else if (board.disp_w >= 1280) board.disp_w else 1920;
+    const nat_h: u32 = if (desktop_uhd) uhd.height else if (board.disp_h >= 720) board.disp_h else 1080;
+    var cal = if (desktop_uhd) profiles.startup_uhd else display_profiles.hd.resized(nat_w, nat_h);
     var con = console_mod.Console.initCalibrated(
         boot_fb,
         @intCast(@divTrunc(cal.left * @as(i32, @intCast(boot_fb.width)), @as(i32, @intCast(nat_w)))),
@@ -1576,7 +1974,8 @@ export fn kernelMain(r0: u32, r1: u32, r2: u32, boot_cpsr: u32) callconv(.c) nor
         @intCast(@divTrunc(cal.top * @as(i32, @intCast(boot_fb.height)), @as(i32, @intCast(nat_h)))),
         @intCast(@divTrunc(cal.bottom * @as(i32, @intCast(boot_fb.height)), @as(i32, @intCast(nat_h)))),
     );
-    con.drawHeaderBar("REMOX v3.2  //  THE FOUNDATION (EL2 HYP + STAGE-2 VTTBR) + MATRIX");
+    con.drawHeaderBar(if (desktop_uhd) "REMOX v3.2   /   THE FOUNDATION + MATRIX   /   4K   3840x2160   30 HZ" else "REMOX v3.2  //  THE FOUNDATION (EL2 HYP + STAGE-2 VTTBR) + MATRIX");
+    log_mod.logFmt("Startup console: {d}x{d} pitch={d}", .{ boot_fb.width, boot_fb.height, boot_fb.pitch });
     con.printLine(0xFFFF_FFFF, 1, "Hardware : {s} | {s} @ {d}MHz (CPSR=0x{X:0>8})", .{ board_name, cpu_name, arm_mhz, boot_cpsr });
     con.printLine(
         if (hyp_ok) 0xFF6D_A37E else 0xFFFF_9080,
@@ -1595,7 +1994,6 @@ export fn kernelMain(r0: u32, r1: u32, r2: u32, boot_cpsr: u32) callconv(.c) nor
 
     // Wake up Cores 1, 2, 3 + install ARMv7 Exception Vectors + 4-Core Barrelfish Multikernel!
     multikernel.init();
-    multikernel.rescue_net_loop = core3RescueNetLoop;
     sched.init();
     smp.initTimerFreq();
     smp.installVectors();
@@ -1621,13 +2019,14 @@ export fn kernelMain(r0: u32, r1: u32, r2: u32, boot_cpsr: u32) callconv(.c) nor
         cores_up, smp.MAX_CORES,
     });
 
-    _ = audio_dev.init(board.clk_pixel);
+    _ = audio_dev.init(if (desktop_uhd) uhd.desktop.khz * 1000 else board.clk_pixel);
     con.printLine(0xFF80_FF90, 1, "HDMI     : {s} (HSM={d}Hz Pix={d}Hz CTS={d})", .{
         @tagName(audio_dev.diag.status), audio_dev.diag.hsm_hz, audio_dev.diag.pixel_hz, audio_dev.diag.cts_reg,
     });
 
     con.printLine(0xFF40_C8FF, 1, "USB/Net  : Initializing DWC2 + LAN9514 + HID Keyboard/Mouse + DHCP...", .{});
     _ = net_stack.init(3000);
+    if (hw.IS_ARMV7) usb_eth.startWorkers(&net_stack.eth);
 
     var v6_buf: [48]u8 = undefined;
     con.printLine(0xFF80_FF90, 1, "Network  : {s}  IP={d}.{d}.{d}.{d}  mDNS=remox.local  SSH-2=:22", .{
@@ -1643,19 +2042,23 @@ export fn kernelMain(r0: u32, r1: u32, r2: u32, boot_cpsr: u32) callconv(.c) nor
         if (net_stack.eth.mouse.present) "OK" else "no",
     });
 
-    demo_engine.initInPlace();
     _ = app_loader.installedCount();
 
     // Bare-metal SD Card (Arasan EMMC) + FAT32 Boot Partition + REMOXFS v1 CoW Filesystem!
     if (emmc.init()) {
         const fat_ok = fat32.mount();
         const rfs_ok = remoxfs.mount();
+        if (hw.IS_ARMV7 and rfs_ok) {
+            display_profiles.hd = profiles.load(display_profiles.hd);
+            display_profiles.uhd = profiles.load(display_profiles.uhd);
+            if (desktop_uhd) cal = display_profiles.uhd else if (cal.fb_w == uhd.hd.w and cal.fb_h == uhd.hd.h) cal = display_profiles.hd;
+        }
         con.printLine(0xFF90_E0FF, 1, "Storage  : EMMC {d}MB | FAT32={s} | REMOXFS={s} (txg={d} files={d})", .{
             (emmc.card.total_sectors * 512) / (1024 * 1024),
             if (fat_ok) "OK" else "no",
             if (rfs_ok) @tagName(remoxfs.fs.backing) else "unformatted",
-            remoxfs.fs.sb.txg,
-            remoxfs.fs.sb.file_count,
+            remoxfs.currentTxg(),
+            remoxfs.fileCount(),
         });
         // Safe QEMU-only automated storage self-test (ONLY runs if QEMUTEST.TXT exists on virtual SD!)
         if (fat_ok and fat32.findFile("QEMUTEST.TXT") != null) {
@@ -1667,13 +2070,7 @@ export fn kernelMain(r0: u32, r1: u32, r2: u32, boot_cpsr: u32) callconv(.c) nor
         });
     }
 
-    if (js_runtime.init()) {
-        var js_out: [160]u8 = undefined;
-        const js_res = js_runtime.eval("`ES2023 OK: 2**10=${2**10} sin(pi/2)=${Math.sin(Math.PI/2).toFixed(3)} year=${new Uint16Array([1994])[0]}`", &js_out);
-        const trimmed = std.mem.trimEnd(u8, js_res, "\r\n ");
-        con.printLine(0xFFFF_D060, 1, "QuickJS  : {s}", .{trimmed});
-    }
-
+    if (net_stack.eth.stage != .no_root_dev) net_mod.startSsh();
     // Boot self-test of REMOX-EBT Native Programming Language (.rex -> ARMv7 machine code!)
     if (hw.IS_ARMV7) {
         const cr = rex_lang.compile("fn fib(n){ let a=0; let b=1; let i=0; while(i<n){ let t=a+b; a=b; b=t; i=i+1; } return a; }");
@@ -1703,23 +2100,20 @@ export fn kernelMain(r0: u32, r1: u32, r2: u32, boot_cpsr: u32) callconv(.c) nor
     };
     syncCalStats(&stats, &cal);
 
-    // Keep Mars-Rover Silicon Watchdog (PM_WDOG = 12s) ALWAYS ARMED on real Pi hardware!
-    // Core 3 feeds PM_WDOG every loop; if a silicon/GPU/AXI lockup ever stalls all cores, Pi auto-recovers in 12s!
-    if (net_stack.eth.stage == .no_root_dev) {
-        hotload.disarmWatchdog(); // QEMU has no real PM watchdog reset loop needed
-    } else if (net_stack.ip[0] != 0) {
-        hotload.armWatchdog(12);
-    }
-
-    // Arm Core 3 Self-Healing Reincarnation Watchdog for Core 0 now that boot is complete!
     g_cal = cal;
     g_stats = stats;
-    g_board_name = board_name;
-    g_cpu_name = cpu_name;
-    g_core_mhz = core_mhz;
-    g_ram_mb = ram_mb;
     g_clk_pixel = board.clk_pixel;
-    multikernel.armCore0Watchdog();
+    multikernel.beat(0);
+    if (hw.IS_ARMV7) {
+        if (hyp_ok) {
+            if (!hyp_el2.control(.start))
+                hw.uartPuts("Foundation control request rejected\n");
+        } else {
+            // Compatibility path when firmware enters directly in SVC.
+            hotload.armWatchdog(@import("foundation_policy.zig").watchdog_seconds);
+            @import("foundation.zig").start();
+        }
+    }
 
     // Master OS mode loop: boot straight into the Extreme Minimalist REMOX Desktop!
     runOsModeLoop(.desktop);

@@ -1,13 +1,24 @@
 //! Freestanding Bare-Metal Mini-Libc for QuickJS on REMOX (ARMv7 Cortex-A7).
 //! Zero Linux, zero glibc:
-//!   - 32 MB coalescing heap allocator in high ARM RAM (0x0800_0000..0x0A00_0000)
+//!   - 32 MB coalescing heap allocator in high ARM RAM (0x0C00_0000..0x0E00_0000)
 //!   - Full IEEE-754 f64 math.h backed directly by Zig's freestanding std.math
 //!   - string.h, qsort, snprintf/vsnprintf, gettimeofday/clock_gettime
 
 const std = @import("std");
-const hw = @import("hw.zig");
-const smp = @import("smp.zig");
-const log_mod = @import("log.zig");
+const service = @import("root");
+const log_mod = struct {
+    fn append(b: []const u8) void {
+        service.host.log(b.ptr, b.len);
+    }
+    fn appendLine(b: []const u8) void {
+        append(b);
+        append("\n");
+    }
+    fn logFmt(comptime fmt: []const u8, args: anytype) void {
+        var line: [256]u8 = undefined;
+        appendLine(std.fmt.bufPrint(&line, fmt, args) catch return);
+    }
+};
 
 // ============================================================================
 // 1. 32 MB Coalescing Free-List Heap Allocator (0x0C00_0000 .. 0x0E00_0000)
@@ -28,7 +39,7 @@ const BlockHdr = extern struct {
 const HDR_SIZE: usize = (@sizeOf(BlockHdr) + ALIGN - 1) & ~(ALIGN - 1);
 const BLK_MAGIC: u32 = 0x514A_5348; // "QJSH"
 
-var heap_lock: smp.SpinLock = .{};
+// Single-owner service, invoked synchronously on Matrix 0.
 var heap_head: ?*BlockHdr = null;
 var heap_initialized: bool = false;
 pub var heap_used_bytes: usize = 0;
@@ -49,15 +60,11 @@ fn initHeapLocked() void {
 }
 
 pub fn resetJsHeap() void {
-    const flags = heap_lock.lockIrqSave();
-    defer heap_lock.unlockIrqRestore(flags);
     heap_initialized = false;
     initHeapLocked();
 }
 
 export fn malloc(req: usize) callconv(.c) ?*anyopaque {
-    const flags = heap_lock.lockIrqSave();
-    defer heap_lock.unlockIrqRestore(flags);
     initHeapLocked();
 
     const sz = (@max(req, 16) + ALIGN - 1) & ~(ALIGN - 1);
@@ -90,8 +97,6 @@ export fn malloc(req: usize) callconv(.c) ?*anyopaque {
 
 export fn free(ptr: ?*anyopaque) callconv(.c) void {
     const p = ptr orelse return;
-    const flags = heap_lock.lockIrqSave();
-    defer heap_lock.unlockIrqRestore(flags);
 
     const addr = @intFromPtr(p);
     if (addr < JS_HEAP_BASE + HDR_SIZE or addr >= JS_HEAP_BASE + JS_HEAP_SIZE) return;
@@ -387,7 +392,7 @@ export fn bsearch(
         const mid = lo + (hi - lo) / 2;
         const elem = base + mid * size;
         const c = compar(key, elem);
-        if (c == 0) return @constCast(@ptrCast(elem));
+        if (c == 0) return @ptrCast(@constCast(elem));
         if (c < 0) hi = mid else lo = mid + 1;
     }
     return null;
@@ -417,7 +422,7 @@ const BASE_EPOCH_SEC: i64 = 1798416000; // 2026-12-28
 
 export fn gettimeofday(tv: ?*TimeVal, _: ?*anyopaque) callconv(.c) c_int {
     if (tv) |t| {
-        const us = hw.nowUs();
+        const us = service.host.now();
         t.tv_sec = BASE_EPOCH_SEC + @as(i64, @intCast(us / 1_000_000));
         t.tv_usec = @intCast(us % 1_000_000);
     }
@@ -426,7 +431,7 @@ export fn gettimeofday(tv: ?*TimeVal, _: ?*anyopaque) callconv(.c) c_int {
 
 export fn clock_gettime(_: i32, tp: ?*TimeSpec) callconv(.c) c_int {
     if (tp) |t| {
-        const us = hw.nowUs();
+        const us = service.host.now();
         t.tv_sec = @intCast(us / 1_000_000);
         t.tv_nsec = @intCast((us % 1_000_000) * 1000);
     }
@@ -464,13 +469,11 @@ export fn mktime(_: *Tm) callconv(.c) i64 {
 // ============================================================================
 export fn fputs(s: [*:0]const u8, _: ?*anyopaque) callconv(.c) c_int {
     const sl = s[0..strlen(s)];
-    hw.uartPuts(sl);
     log_mod.append(sl);
     return 0;
 }
 export fn fputc(c: c_int, _: ?*anyopaque) callconv(.c) c_int {
     const b = [1]u8{@truncate(@as(u32, @bitCast(c)))};
-    hw.uartPuts(&b);
     log_mod.append(&b);
     return c;
 }
@@ -484,7 +487,6 @@ export fn puts(s: [*:0]const u8) callconv(.c) c_int {
 }
 export fn fwrite(ptr: [*]const u8, size: usize, nmemb: usize, _: ?*anyopaque) callconv(.c) usize {
     const n = size * nmemb;
-    hw.uartPuts(ptr[0..n]);
     log_mod.append(ptr[0..n]);
     return nmemb;
 }
@@ -608,16 +610,36 @@ fn pureLog(x: f64) f64 {
     return 2.0 * t * sum + @as(f64, @floatFromInt(e)) * LN2;
 }
 
-export fn fabs(x: f64) callconv(.c) f64 { return @abs(x); }
-export fn fabsf(x: f32) callconv(.c) f32 { return @abs(x); }
-export fn floor(x: f64) callconv(.c) f64 { return pureFloor(x); }
-export fn ceil(x: f64) callconv(.c) f64 { return pureCeil(x); }
-export fn trunc(x: f64) callconv(.c) f64 { return pureTrunc(x); }
-export fn round(x: f64) callconv(.c) f64 { return pureRound(x); }
-export fn rint(x: f64) callconv(.c) f64 { return pureRound(x); }
-export fn nearbyint(x: f64) callconv(.c) f64 { return pureRound(x); }
-export fn lrint(x: f64) callconv(.c) c_long { return @intFromFloat(pureRound(x)); }
-export fn llrint(x: f64) callconv(.c) c_longlong { return @intFromFloat(pureRound(x)); }
+export fn fabs(x: f64) callconv(.c) f64 {
+    return @abs(x);
+}
+export fn fabsf(x: f32) callconv(.c) f32 {
+    return @abs(x);
+}
+export fn floor(x: f64) callconv(.c) f64 {
+    return pureFloor(x);
+}
+export fn ceil(x: f64) callconv(.c) f64 {
+    return pureCeil(x);
+}
+export fn trunc(x: f64) callconv(.c) f64 {
+    return pureTrunc(x);
+}
+export fn round(x: f64) callconv(.c) f64 {
+    return pureRound(x);
+}
+export fn rint(x: f64) callconv(.c) f64 {
+    return pureRound(x);
+}
+export fn nearbyint(x: f64) callconv(.c) f64 {
+    return pureRound(x);
+}
+export fn lrint(x: f64) callconv(.c) c_long {
+    return @intFromFloat(pureRound(x));
+}
+export fn llrint(x: f64) callconv(.c) c_longlong {
+    return @intFromFloat(pureRound(x));
+}
 export fn sqrt(x: f64) callconv(.c) f64 {
     // Hardware VFPv4 VSQRT.F64 single instruction!
     return asm ("vsqrt.f64 %[res], %[in]"
@@ -629,7 +651,9 @@ export fn cbrt(x: f64) callconv(.c) f64 {
     if (x == 0.0) return x;
     return if (x < 0.0) -pureExp(pureLog(-x) / 3.0) else pureExp(pureLog(x) / 3.0);
 }
-export fn hypot(x: f64, y: f64) callconv(.c) f64 { return sqrt(x * x + y * y); }
+export fn hypot(x: f64, y: f64) callconv(.c) f64 {
+    return sqrt(x * x + y * y);
+}
 export fn pow(x: f64, y: f64) callconv(.c) f64 {
     if (y == 0.0) return 1.0;
     if (x == 1.0) return 1.0;
@@ -644,44 +668,92 @@ export fn pow(x: f64, y: f64) callconv(.c) f64 {
     }
     return pureExp(y * pureLog(x));
 }
-export fn exp(x: f64) callconv(.c) f64 { return pureExp(x); }
-export fn exp2(x: f64) callconv(.c) f64 { return pureExp(x * LN2); }
-export fn expm1(x: f64) callconv(.c) f64 { return if (@abs(x) < 1e-5) x + 0.5 * x * x else pureExp(x) - 1.0; }
-export fn log(x: f64) callconv(.c) f64 { return pureLog(x); }
-export fn log2(x: f64) callconv(.c) f64 { return pureLog(x) * INV_LN2; }
-export fn log10(x: f64) callconv(.c) f64 { return pureLog(x) * INV_LN10; }
-export fn log1p(x: f64) callconv(.c) f64 { return if (@abs(x) < 1e-5) x - 0.5 * x * x else pureLog(1.0 + x); }
-export fn sin(x: f64) callconv(.c) f64 { return pureSin(x); }
-export fn cos(x: f64) callconv(.c) f64 { return pureCos(x); }
-export fn tan(x: f64) callconv(.c) f64 { return pureSin(x) / pureCos(x); }
-export fn asin(x: f64) callconv(.c) f64 { return std.math.asin(x); }
-export fn acos(x: f64) callconv(.c) f64 { return std.math.acos(x); }
-export fn atan(x: f64) callconv(.c) f64 { return std.math.atan(x); }
-export fn atan2(y: f64, x: f64) callconv(.c) f64 { return std.math.atan2(y, x); }
-export fn sinh(x: f64) callconv(.c) f64 { return 0.5 * (pureExp(x) - pureExp(-x)); }
-export fn cosh(x: f64) callconv(.c) f64 { return 0.5 * (pureExp(x) + pureExp(-x)); }
+export fn exp(x: f64) callconv(.c) f64 {
+    return pureExp(x);
+}
+export fn exp2(x: f64) callconv(.c) f64 {
+    return pureExp(x * LN2);
+}
+export fn expm1(x: f64) callconv(.c) f64 {
+    return if (@abs(x) < 1e-5) x + 0.5 * x * x else pureExp(x) - 1.0;
+}
+export fn log(x: f64) callconv(.c) f64 {
+    return pureLog(x);
+}
+export fn log2(x: f64) callconv(.c) f64 {
+    return pureLog(x) * INV_LN2;
+}
+export fn log10(x: f64) callconv(.c) f64 {
+    return pureLog(x) * INV_LN10;
+}
+export fn log1p(x: f64) callconv(.c) f64 {
+    return if (@abs(x) < 1e-5) x - 0.5 * x * x else pureLog(1.0 + x);
+}
+export fn sin(x: f64) callconv(.c) f64 {
+    return pureSin(x);
+}
+export fn cos(x: f64) callconv(.c) f64 {
+    return pureCos(x);
+}
+export fn tan(x: f64) callconv(.c) f64 {
+    return pureSin(x) / pureCos(x);
+}
+export fn asin(x: f64) callconv(.c) f64 {
+    return std.math.asin(x);
+}
+export fn acos(x: f64) callconv(.c) f64 {
+    return std.math.acos(x);
+}
+export fn atan(x: f64) callconv(.c) f64 {
+    return std.math.atan(x);
+}
+export fn atan2(y: f64, x: f64) callconv(.c) f64 {
+    return std.math.atan2(y, x);
+}
+export fn sinh(x: f64) callconv(.c) f64 {
+    return 0.5 * (pureExp(x) - pureExp(-x));
+}
+export fn cosh(x: f64) callconv(.c) f64 {
+    return 0.5 * (pureExp(x) + pureExp(-x));
+}
 export fn tanh(x: f64) callconv(.c) f64 {
     const e2 = pureExp(2.0 * std.math.clamp(x, -20.0, 20.0));
     return (e2 - 1.0) / (e2 + 1.0);
 }
-export fn asinh(x: f64) callconv(.c) f64 { return if (x < 0.0) -pureLog(-x + sqrt(x * x + 1.0)) else pureLog(x + sqrt(x * x + 1.0)); }
-export fn acosh(x: f64) callconv(.c) f64 { return pureLog(x + sqrt(x * x - 1.0)); }
-export fn atanh(x: f64) callconv(.c) f64 { return 0.5 * pureLog((1.0 + x) / (1.0 - x)); }
-export fn fmod(x: f64, y: f64) callconv(.c) f64 { return pureFmod(x, y); }
+export fn asinh(x: f64) callconv(.c) f64 {
+    return if (x < 0.0) -pureLog(-x + sqrt(x * x + 1.0)) else pureLog(x + sqrt(x * x + 1.0));
+}
+export fn acosh(x: f64) callconv(.c) f64 {
+    return pureLog(x + sqrt(x * x - 1.0));
+}
+export fn atanh(x: f64) callconv(.c) f64 {
+    return 0.5 * pureLog((1.0 + x) / (1.0 - x));
+}
+export fn fmod(x: f64, y: f64) callconv(.c) f64 {
+    return pureFmod(x, y);
+}
 export fn modf(x: f64, iptr: *f64) callconv(.c) f64 {
     const ip = pureTrunc(x);
     iptr.* = ip;
     return x - ip;
 }
-export fn remainder(x: f64, y: f64) callconv(.c) f64 { return x - pureRound(x / y) * y; }
-export fn ldexp(x: f64, e: c_int) callconv(.c) f64 { return std.math.ldexp(x, e); }
-export fn scalbn(x: f64, n: c_int) callconv(.c) f64 { return std.math.scalbn(x, n); }
+export fn remainder(x: f64, y: f64) callconv(.c) f64 {
+    return x - pureRound(x / y) * y;
+}
+export fn ldexp(x: f64, e: c_int) callconv(.c) f64 {
+    return std.math.ldexp(x, e);
+}
+export fn scalbn(x: f64, n: c_int) callconv(.c) f64 {
+    return std.math.scalbn(x, n);
+}
 export fn frexp(x: f64, e: *c_int) callconv(.c) f64 {
     const r = std.math.frexp(x);
     e.* = r.exponent;
     return r.significand;
 }
-export fn copysign(x: f64, y: f64) callconv(.c) f64 { return std.math.copysign(x, y); }
+export fn copysign(x: f64, y: f64) callconv(.c) f64 {
+    return std.math.copysign(x, y);
+}
 export fn fmin(x: f64, y: f64) callconv(.c) f64 {
     if (std.math.isNan(x)) return y;
     if (std.math.isNan(y)) return x;
@@ -692,4 +764,6 @@ export fn fmax(x: f64, y: f64) callconv(.c) f64 {
     if (std.math.isNan(y)) return x;
     return if (x > y) x else y;
 }
-export fn nan(_: [*:0]const u8) callconv(.c) f64 { return std.math.nan(f64); }
+export fn nan(_: [*:0]const u8) callconv(.c) f64 {
+    return std.math.nan(f64);
+}

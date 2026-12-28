@@ -7,12 +7,13 @@
 //!  5. RAM ARC Cache (64 x 4 KB = 256 KB Adaptive Replacement Cache tracking recency + frequency!)
 
 const std = @import("std");
-const hw = @import("hw.zig");
-const emmc = @import("emmc.zig");
-const fat32 = @import("fat32.zig");
-const hotload = @import("hotload.zig");
+const test_disk = @import("remoxfs_fixture.zig");
+const hw = if (@import("builtin").is_test) test_disk else @import("hw.zig");
+const emmc = if (@import("builtin").is_test) test_disk else @import("emmc.zig");
+const fat32 = if (@import("builtin").is_test) test_disk else @import("fat32.zig");
+const hotload = if (@import("builtin").is_test) test_disk else @import("hotload.zig");
 const lz4 = @import("lz4.zig");
-const log_mod = @import("log.zig");
+const log_mod = if (@import("builtin").is_test) test_disk else @import("log.zig");
 
 pub const MAGIC_SUPER = "REMOXFS1".*;
 pub const MAGIC_CAT = "RMXCAT01".*;
@@ -321,12 +322,20 @@ fn tryMountAt(base_lba: u32, total_sectors: u32, mode: BackingMode) bool {
 }
 
 pub fn mount() bool {
+    scan = null;
+    live = null;
     fs = .{};
     if (!emmc.card.ready) return false;
 
     for (fat32.vol.parts) |p| {
         if (p.part_type == MBR_TYPE_REMOXFS and p.num_sectors >= 64) {
-            if (tryMountAt(p.lba_start, p.num_sectors, .partition)) return true;
+            if (tryMountAt(p.lba_start, p.num_sectors, .partition)) {
+                mountV3() catch {
+                    fs.mounted = false;
+                    return false;
+                };
+                return true;
+            }
         }
     }
     if (fat32.vol.mounted) {
@@ -338,6 +347,7 @@ pub fn mount() bool {
 }
 
 pub fn format(size_mb: u32) bool {
+    if (live != null) return false;
     if (!emmc.card.ready) return false;
 
     var base_lba: u32 = 0;
@@ -540,6 +550,14 @@ fn commitCatalog(next_cat: *CatalogBlock, next_sb: *Superblock, new_cat_blk: u32
 
 /// Atomic CoW write with Transparent Inline LZ4 + Merkle Parent CRC32 + Far-Apart `ditto` Self-Healing Copies!
 pub fn writeFile(name: []const u8, data: []const u8, kind: FileKind, author: []const u8) bool {
+    if (live) |*v| {
+        var e = v3.Entry.init(name, data.len, v3.Crc.hash(data), @backingInt(kind)) catch return false;
+        e.mtime_us = hw.nowUs();
+        const n = @min(author.len, e.author.len);
+        @memcpy(e.author[0..n], author[0..n]);
+        v.put(e, data) catch return false;
+        return true;
+    }
     if (!fs.mounted) return false;
     const trimmed = std.mem.trim(u8, name, " \r\n\t/");
     if (trimmed.len == 0 or trimmed.len > 48) return false;
@@ -631,7 +649,7 @@ pub fn writeFile(name: []const u8, data: []const u8, kind: FileKind, author: []c
 
     var ent = std.mem.zeroes(FileEntry);
     ent.active = 1;
-    ent.kind = @intFromEnum(kind);
+    ent.kind = @backingInt(kind);
     ent.flags = flags;
     ent.name_len = @intCast(trimmed.len);
     @memcpy(ent.name[0..trimmed.len], trimmed);
@@ -666,6 +684,10 @@ pub fn writeFile(name: []const u8, data: []const u8, kind: FileKind, author: []c
 }
 
 pub fn deleteFile(name: []const u8) bool {
+    if (live) |*v| {
+        v.remove(name) catch return false;
+        return true;
+    }
     if (!fs.mounted) return false;
     const idx = findEntryIndex(name) orelse return false;
 
@@ -685,6 +707,12 @@ pub fn deleteFile(name: []const u8) bool {
 
 /// Read file with RAM ARC Cache + Merkle Checksum + Transparent LZ4 + Automatic `ditto` Bit-Rot Self-Healing!
 pub fn readFile(name: []const u8, dst: []u8) ?usize {
+    if (live) |*v| {
+        const e = (v.lookup(name, false) catch return null) orelse return null;
+        if (e.size > dst.len) return null;
+        v.readAt(&e, 0, dst[0..@intCast(e.size)]) catch return null;
+        return @intCast(e.size);
+    }
     if (!fs.mounted) return null;
     const idx = findEntryIndex(name) orelse return null;
     const ent = &fs.cat.entries[idx];
@@ -739,6 +767,10 @@ pub fn readFile(name: []const u8, dst: []u8) ?usize {
 
 /// ZFS Instant Zero-Copy CoW Snapshot (`<1 ms`, 0 bytes copied — pins current catalog_block!).
 pub fn createSnapshot(name: []const u8) bool {
+    if (live) |*v| {
+        v.createSnapshot(name, v.root.txg) catch return false;
+        return true;
+    }
     if (!fs.mounted) return false;
     const trimmed = std.mem.trim(u8, name, " \r\n\t/");
     if (trimmed.len == 0 or trimmed.len > 20) return false;
@@ -790,6 +822,10 @@ pub fn createSnapshot(name: []const u8) bool {
 
 /// ZFS Instant Zero-Copy Time-Travel Rollback (`<1 ms` atomic Uberblock pointer flip!).
 pub fn rollbackSnapshot(name: []const u8) bool {
+    if (live) |*v| {
+        v.rollback(std.mem.trim(u8, name, " @/")) catch return false;
+        return true;
+    }
     if (!fs.mounted) return false;
     const trimmed = std.mem.trim(u8, name, " \r\n\t/@");
     var found: ?SnapshotSlot = null;
@@ -827,6 +863,7 @@ pub fn rollbackSnapshot(name: []const u8) bool {
 
 /// ZFS Full Pool Scrub: reads raw SD blocks for every file, verifies Merkle CRCs, and auto-heals bit-rot via `ditto`!
 pub fn scrub(out: []u8) []const u8 {
+    if (live != null) return scrubV3(out, scan == null);
     if (!fs.mounted) return std.fmt.bufPrint(out, "REMOXFS not mounted\n", .{}) catch out[0..0];
 
     var checked: u32 = 0;
@@ -906,6 +943,7 @@ pub fn scrub(out: []u8) []const u8 {
 
 /// Fault-injection test: intentionally flips bits in a file's Primary SD block to prove ZFS `ditto` self-healing live!
 pub fn injectBitRot(name: []const u8) bool {
+    if (live != null) return false;
     if (!fs.mounted) return false;
     const idx = findEntryIndex(name) orelse return false;
     const e = &fs.cat.entries[idx];
@@ -931,6 +969,7 @@ fn kindStr(k: u8) []const u8 {
 }
 
 pub fn formatSnaps(out: []u8) []const u8 {
+    if (live != null) return listV3(out, "", true);
     if (!fs.mounted) return std.fmt.bufPrint(out, "REMOXFS not mounted\n", .{}) catch out[0..0];
     var pos: usize = 0;
     const hdr = std.fmt.bufPrint(out[pos..], "REMOXFS v2 ZERO-COPY SNAPSHOTS ({d}/{d}):\n", .{ fs.sb.snap_count, MAX_SNAPSHOTS }) catch return out[0..0];
@@ -951,6 +990,7 @@ pub fn formatLs(out: []u8) []const u8 {
 
 /// Unix-style directory-aware `ls [dir]` (e.g. `ls /`, `ls /etc`, `ls /usr/share/nexus7`, `ls /bin`).
 pub fn formatLsDir(dir_arg: []const u8, out: []u8) []const u8 {
+    if (live != null) return listV3(out, dir_arg, false);
     if (!fs.mounted) {
         return std.fmt.bufPrint(out, "REMOXFS not mounted (run `./tools/remo.py fs-format` to initialize!)\n", .{}) catch out[0..0];
     }
@@ -1010,6 +1050,7 @@ pub fn formatLsDir(dir_arg: []const u8, out: []u8) []const u8 {
 
 /// Render a clean Unix FHS directory tree of the entire REMOXFS v2 volume (`ssh remox@remox.local "tree"`).
 pub fn formatTree(out: []u8) []const u8 {
+    if (live != null) return listV3(out, "", false);
     if (!fs.mounted) return std.fmt.bufPrint(out, "REMOXFS not mounted\n", .{}) catch out[0..0];
     var pos: usize = 0;
     const roots = [_]struct { dir: []const u8, desc: []const u8 }{
@@ -1064,6 +1105,7 @@ pub fn formatTree(out: []u8) []const u8 {
 
 /// Idempotently seed the canonical Unix-solid REMOXFS v2 directory hierarchy (/etc, /boot, /sys, /home).
 pub fn seedUnixHierarchy() u32 {
+    if (live != null) return 0;
     if (!fs.mounted) return 0;
     const seeds = [_]struct { path: []const u8, kind: FileKind, body: []const u8 }{
         .{ .path = "etc/hostname", .kind = .cfg, .body = "remox.local\n" },
@@ -1083,6 +1125,7 @@ pub fn seedUnixHierarchy() u32 {
 
 /// Claim all trailing unallocated SDXC space as a native MBR partition (type=0x52 'R') and format REMOXFS v2 Mini-ZFS on it!
 pub fn claimFreePartition(out: []u8) []const u8 {
+    if (live != null) return "Already mounted v3.\n";
     const part = fat32.createFreeSpacePartition(MBR_TYPE_REMOXFS) orelse
         return std.fmt.bufPrint(out, "fs-claim failed: no empty MBR slot or < 32 MB unallocated SD space!\n", .{}) catch out[0..0];
     if (!format(0)) {
@@ -1146,6 +1189,10 @@ pub fn formatInfo(out: []u8) []const u8 {
 
     const arc_tot = arc_hits + arc_misses;
     const arc_pct: u32 = if (arc_tot > 0) (arc_hits * 100) / arc_tot else 0;
+    if (live) |*v| {
+        const row = std.fmt.bufPrint(out[pos..], "REMOXFS : v3 partition txg={d} files={d} snapshots={d} sectors={d} free={d} KiB\n", .{ v.root.txg, v.root.files.count, v.root.snaps.count, v.root.sectors, (v.root.sectors - v.root.next) / 2 }) catch return out[0..pos];
+        return out[0 .. pos + row.len];
+    }
     const r_line = std.fmt.bufPrint(out[pos..], "REMOXFS : v2 Mini-ZFS mounted={s} ({s}) {d}MB txg={d} snaps={d} heals={d} scrubs={d} ARC={d}% ({d} hits)\n", .{
         if (fs.mounted) "YES" else "NO",
         @tagName(fs.backing),
@@ -1160,4 +1207,242 @@ pub fn formatInfo(out: []u8) []const u8 {
     pos += r_line.len;
 
     return out[0..pos];
+}
+
+// v3 has an independent on-disk format. Keep the v2 catalog as a recovery
+// image and reserve its unused tail so a legacy kernel cannot allocate over v3.
+pub const v3 = @import("remoxfs3.zig");
+const multi = if (@import("builtin").is_test) test_disk else @import("multikernel.zig");
+const anchor = "sys/remoxfs.v3";
+const SdRange = struct {
+    base: u32,
+    sectors: u64,
+    fn lba(d: SdRange, sector: u64, len: usize) ?u32 {
+        if (len % 512 != 0 or sector >= d.sectors or len / 512 > d.sectors - sector or d.sectors > 0x100000000 - @as(u64, d.base)) return null;
+        return @intCast(d.base + sector);
+    }
+    pub fn read(d: SdRange, sector: u64, out: []u8) bool {
+        const pos = d.lba(sector, out.len) orelse return false;
+        return emmc.readBlocks(pos, out);
+    }
+    pub fn write(d: SdRange, sector: u64, data: []const u8) bool {
+        const pos = d.lba(sector, data.len) orelse return false;
+        return emmc.writeBlocks(pos, data);
+    }
+};
+pub const Volume = v3.Volume(SdRange);
+pub var live: ?Volume = null;
+// Dedicated cached RAM at 181..182 MiB, after the persistent Nexus 7 assets.
+fn buffers() *v3.Buffers {
+    if (@import("builtin").is_test) return &test_disk.buffers;
+    return @ptrFromInt(@import("storage_layout.zig").record_buffers);
+}
+fn range(start: u32, blocks: u32) !SdRange {
+    if (start == 0 or blocks < 2 or start >= fs.sb.total_blocks or blocks > fs.sb.total_blocks - start or fs.sb.total_blocks > fs.total_sectors / 8 or
+        @as(u64, fs.base_lba) + fs.total_sectors > emmc.card.total_sectors) return error.BadRange;
+    return .{ .base = fs.base_lba + (start + 1) * 8, .sectors = @as(u64, blocks - 1) * 8 };
+}
+fn mountV3() !void {
+    const idx = findEntryIndex(anchor) orelse return;
+    const e = &fs.cat.entries[idx];
+    const disk = try range(e.start_block, e.block_count);
+    var marker: [4096]u8 = undefined;
+    if (e.flags != 0x80 or e.size != 4096 or !readBlock4kRaw(fs.base_lba, e.start_block, &marker) or
+        !std.mem.eql(u8, marker[0..8], "RMXBRG03") or v3.Crc.hash(&marker) != e.data_crc32 or
+        std.mem.readInt(u32, marker[8..12], .little) != disk.base or std.mem.readInt(u64, marker[16..24], .little) != disk.sectors) return error.InvalidBridge;
+    live = try Volume.open(disk, buffers());
+}
+
+fn highWater(cat: *const CatalogBlock) !u32 {
+    if (!std.mem.eql(u8, &cat.magic, &MAGIC_CAT)) return error.InvalidCatalog;
+    var limit: u32 = 1;
+    var count: u32 = 0;
+    for (&cat.entries) |*e| {
+        if (e.active == 0) continue;
+        count += 1;
+        if (e.name_len == 0 or e.name_len > 48 or e.flags & ~@as(u8, 3) != 0 or e.size > fat32.MAX_STAGE_SIZE or
+            (e.effectiveDiskSize() +| 4095) / 4096 != e.block_count or (e.flags & FLAG_LZ4 == 0 and e.effectiveDiskSize() != e.size)) return error.InvalidFile;
+        if (e.block_count == 0) continue;
+        if (e.start_block == 0) return error.InvalidFile;
+        limit = @max(limit, e.start_block +| e.block_count);
+        if (e.flags & FLAG_DITTO != 0) limit = @max(limit, e.ditto_start_block +| e.block_count);
+    }
+    if (count != cat.count) return error.InvalidCatalog;
+    return limit;
+}
+fn loadLegacyCat(blk: u32, crc: u32, cat: *CatalogBlock) !void {
+    if (blk == 0 or blk >= fs.sb.total_blocks or !readBlock4kRaw(fs.base_lba, blk, @ptrCast(cat)) or catalogCrc(cat) != crc) return error.BadSnapshot;
+}
+fn legacyLimit(sb: *const Superblock) !u32 {
+    var cat: CatalogBlock = undefined;
+    try loadLegacyCat(sb.catalog_block, sb.catalog_crc32, &cat);
+    var limit = @max(try highWater(&cat), sb.catalog_block +| 1, sb.ditto_catalog_block +| 1);
+    for (&sb.snapshots) |*s| {
+        if (s.active == 0) continue;
+        try loadLegacyCat(s.catalog_block, s.catalog_crc32, &cat);
+        limit = @max(limit, try highWater(&cat), s.catalog_block +| 1);
+    }
+    return limit;
+}
+fn copyLegacy(v: *Volume, cat: *const CatalogBlock) !void {
+    for (&cat.entries) |*old| {
+        if (old.active == 0) continue;
+        multi.beat(0);
+        const dst = fat32.stageSlice(old.size);
+        const sz = old.effectiveDiskSize();
+        const raw = if (old.flags & FLAG_LZ4 != 0) lz4_buf[0..@min(sz, lz4_buf.len)] else dst;
+        const want = if (old.disk_crc32 == 0) old.data_crc32 else old.disk_crc32;
+        if (raw.len != sz) return error.BadLength;
+        if (!readExtentRaw(old.start_block, old.block_count, raw, false) or v3.Crc.hash(raw) != want) {
+            if (old.flags & FLAG_DITTO == 0 or !readExtentRaw(old.ditto_start_block, old.block_count, raw, false) or v3.Crc.hash(raw) != want) return error.SourceCRC;
+        }
+        if (old.flags & FLAG_LZ4 != 0 and (lz4.decompress(raw, dst) orelse return error.BadLZ4) != dst.len) return error.BadLength;
+        var e = try v3.Entry.init(old.nameSlice(), old.size, old.data_crc32, old.kind);
+        e.version = old.version;
+        e.author = old.author;
+        e.txg = old.txg_modified;
+        e.mtime_us = old.mtime_us;
+        try v.put(e, dst);
+        multi.beat(0);
+        const found = try v.lookup(e.name(), false) orelse return error.Verify;
+        try v.readAt(&found, 0, dst);
+        if (v3.Crc.hash(dst) != old.data_crc32) return error.Verify;
+    }
+    if (v.root.files.count != cat.count) return error.Verify;
+}
+
+pub fn migrate(expected_txg: u64) !void {
+    if (live != null) return;
+    if (!hw.IS_ARMV7 or !fs.mounted or fs.backing != .partition or fs.sb.txg != expected_txg or
+        findEntryIndex(anchor) != null or @atomicLoad(u8, &fat32.async_state, .acquire) == 1) return error.UnsafeMigration;
+    var slot: ?usize = null;
+    for (&fs.cat.entries, 0..) |*e, i| if (e.active == 0) {
+        slot = i;
+        break;
+    };
+    const idx = slot orelse return error.CatalogFull;
+    var other: Superblock = undefined;
+    if (!readSuperSlot(fs.base_lba, 1 - fs.active_slot, &other) or other.total_blocks != fs.sb.total_blocks) return error.InvalidBackup;
+    // Leave both generations and every snapshot extent untouched. Two new
+    // catalog blocks and a marker precede the v3 superblocks.
+    const free = @max(try legacyLimit(&fs.sb), try legacyLimit(&other));
+    if (free >= fs.sb.total_blocks or fs.sb.total_blocks - free < 4096) return error.NoSpace;
+    const start = free + 2;
+    const blocks = fs.sb.total_blocks - start;
+    const disk = try range(start, blocks);
+    var v = try Volume.create(disk, buffers(), fs.sb.txg);
+    for (&fs.sb.snapshots) |*s| {
+        if (s.active == 0) continue;
+        var cat: CatalogBlock = undefined;
+        try loadLegacyCat(s.catalog_block, s.catalog_crc32, &cat);
+        try copyLegacy(&v, &cat);
+        try v.createSnapshot(s.nameSlice(), s.txg);
+        try v.clearDirectoryForImport();
+    }
+    try copyLegacy(&v, &fs.cat);
+    if (v.root.snaps.count != fs.sb.snap_count) return error.Verify;
+    // Rotate once more so both root slots name a complete import.
+    try v.cancel();
+    const verified = try Volume.open(disk, buffers());
+    if (verified.root.txg != v.root.txg) return error.Verify;
+    var marker: [4096]u8 = @splat(0);
+    @memcpy(marker[0..8], "RMXBRG03");
+    std.mem.writeInt(u32, marker[8..12], disk.base, .little);
+    std.mem.writeInt(u64, marker[16..24], disk.sectors, .little);
+    var verify: [4096]u8 = undefined;
+    if (!writeBlock4k(fs.base_lba, start, &marker) or !readBlock4kRaw(fs.base_lba, start, &verify) or !std.mem.eql(u8, &marker, &verify)) return error.MarkerIO;
+    var cat = fs.cat;
+    var sb = fs.sb;
+    sb.txg += 1;
+    cat.txg = sb.txg;
+    var e = std.mem.zeroes(FileEntry);
+    e.active = 1;
+    e.flags = 0x80;
+    e.version = 1;
+    e.txg_modified = sb.txg;
+    e.start_block = start;
+    e.block_count = blocks;
+    e.name_len = anchor.len;
+    @memcpy(e.name[0..anchor.len], anchor);
+    e.size = 4096;
+    e.data_crc32 = v3.Crc.hash(&marker);
+    cat.entries[idx] = e;
+    if (!commitCatalog(&cat, &sb, free, free + 1)) return error.Publish;
+    if (!mount() or live == null) return error.Remount;
+}
+
+pub fn currentTxg() u64 {
+    return if (live) |*v| v.root.txg else fs.sb.txg;
+}
+
+pub fn fileCount() u64 {
+    return if (live) |*v| v.root.files.count else fs.sb.file_count;
+}
+
+var scan: ?v3.Scrub = null;
+var scan_error: ?anyerror = null;
+var scan_complete = false;
+
+pub fn scrubPump() void {
+    if (scan_complete or scan_error != null) return;
+    if (scan) |*s| {
+        const v = if (live) |*root| root else return;
+        scan_complete = s.step(v) catch |err| {
+            scan_error = err;
+            return;
+        };
+    }
+}
+
+pub fn scrubV3(out: []u8, start: bool) []const u8 {
+    const v = if (live) |*root| root else return "No v3 volume\n";
+    if (start and (scan == null or scan_complete or scan_error != null)) {
+        if (v.root.name_len != 0) return "BUSY pending transfer\n";
+        scan = v3.Scrub.init(&v.root);
+        scan_complete = false;
+        scan_error = null;
+    }
+    const s = if (scan) |*item| item else return "IDLE\n";
+    const state: []const u8 = if (scan_error != null) "ERROR" else if (scan_complete) "OK" else "SCANNING";
+    return std.fmt.bufPrint(out, "{s} txg={d} file versions={d} bytes={d} {s} {s}\n", .{
+        state,                              s.txg,                                         s.checked, s.bytes,
+        if (s.entry) |*e| e.name() else "", if (scan_error) |err| @errorName(err) else "",
+    }) catch return "ERROR output too small\n";
+}
+
+pub fn listV3(out: []u8, dir: []const u8, snaps: bool) []const u8 {
+    const v = &live.?;
+    var chain = if (snaps) v.root.snaps else v.root.files;
+    const prefix = std.mem.trim(u8, dir, " \r\n\t/");
+    var pos: usize = (std.fmt.bufPrint(out, "REMOXFS v3 txg={d} files={d} snapshots={d} used={d}/{d} KiB pending={d}\n", .{ v.root.txg, v.root.files.count, v.root.snaps.count, v.root.next / 2, v.root.sectors / 2, v.offset }) catch return "").len;
+    while (v.pop(&chain) catch return "REMOXFS v3 catalog error\n") |e| {
+        const path = e.name();
+        if (!std.mem.startsWith(u8, path, prefix) or (prefix.len > 0 and path.len > prefix.len and path[prefix.len] != '/')) continue;
+        const line = std.fmt.bufPrint(out[pos..], "{s}{s} {d} B v{d} txg={d} {X:0>8}\n", .{ if (snaps) @as([]const u8, "@") else "/", path, e.size, e.version, e.txg, e.crc }) catch break;
+        pos += line.len;
+    }
+    return out[0..pos];
+}
+
+test "v2 migration publishes last, retains compressed live and snapshot contents" {
+    const t = std.testing;
+    try t.expect(format(0));
+    const earlier = &@as([1200]u8, @splat(1));
+    const later = &@as([1200]u8, @splat(2));
+    try t.expect(writeFile("a", earlier, .text, "me"));
+    try t.expect(createSnapshot("prior"));
+    try t.expect(writeFile("a", later, .text, "me"));
+    const generation = fs.sb.txg;
+    try t.expectError(error.UnsafeMigration, migrate(generation - 1));
+    test_disk.cut = fs.base_lba + 1 - @as(u32, fs.active_slot);
+    try t.expectError(error.Publish, migrate(generation));
+    test_disk.cut = null;
+    try t.expect(mount());
+    try t.expect(live == null);
+    try migrate(generation);
+    try t.expect(mount());
+    var dst: [2048]u8 = undefined;
+    try t.expectEqualStrings(later, dst[0..readFile("a", &dst).?]);
+    try t.expect(rollbackSnapshot("prior"));
+    try t.expectEqualStrings(earlier, dst[0..readFile("a", &dst).?]);
 }

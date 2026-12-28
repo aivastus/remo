@@ -9,16 +9,21 @@ const std = @import("std");
 
 pub const SAMPLE_RATE: u32 = 44100;
 pub const FRAME_SAMPLES: usize = 1024;
-const MAX_SFB: usize = 46; // Bands 0..45 -> bins 0..864 (~18.6 kHz full hi-fi CD bandwidth, ~256 kbps transparent AAC-LC!)
+const MAX_SFB: usize = 46;
+const ADTS_BYTES = 7;
+// 6144 bits/channel for AAC-LC. Keep the entire wire packet within
+// the stereo budget including transport framing, with room to spare.
+pub const max_packet = 1280;
+const fallback_bands = 39; // 640 MDCT lines, about 13.8 kHz
 
 // ISO/IEC 14496-3 Table 4.111: 44.1 kHz / 48 kHz Long Window Scale Factor Band offsets
 const SWB_OFFSETS: [50]u16 = .{
-    0,   4,   8,   12,  16,  20,  24,  28,
-    32,  36,  40,  48,  56,  64,  72,  80,
-    88,  96,  108, 120, 132, 144, 160, 176,
-    196, 216, 240, 264, 292, 320, 352, 384,
-    416, 448, 480, 512, 544, 576, 608, 640,
-    672, 704, 736, 768, 800, 832, 864, 896,
+    0,   4,    8,   12,  16,  20,  24,  28,
+    32,  36,   40,  48,  56,  64,  72,  80,
+    88,  96,   108, 120, 132, 144, 160, 176,
+    196, 216,  240, 264, 292, 320, 352, 384,
+    416, 448,  480, 512, 544, 576, 608, 640,
+    672, 704,  736, 768, 800, 832, 864, 896,
     928, 1024,
 };
 
@@ -257,6 +262,7 @@ const BitWriter = struct {
     byte_pos: usize = 0,
     bit_buf: u32 = 0,
     bit_cnt: u5 = 0,
+    overflow: bool = false,
 
     fn putBits(self: *BitWriter, val: u32, nbits: u5) void {
         if (nbits == 0) return;
@@ -271,7 +277,7 @@ const BitWriter = struct {
                 if (self.byte_pos < self.buf.len) {
                     self.buf[self.byte_pos] = @truncate(self.bit_buf);
                     self.byte_pos += 1;
-                }
+                } else self.overflow = true;
                 self.bit_buf = 0;
                 self.bit_cnt = 0;
                 rem = shift;
@@ -293,7 +299,7 @@ const BitWriter = struct {
             if (self.byte_pos < self.buf.len) {
                 self.buf[self.byte_pos] = @truncate(self.bit_buf);
                 self.byte_pos += 1;
-            }
+            } else self.overflow = true;
             self.bit_buf = 0;
             self.bit_cnt = 0;
         }
@@ -313,26 +319,28 @@ fn writeEscape(bw: *BitWriter, mag: u32) void {
     bw.putBits(mag & ((@as(u32, 1) << n) - 1), n);
 }
 
-fn encodeChannelStream(bw: *BitWriter, mdct: *const [1024]f32) void {
+fn encodeChannelStream(bw: *BitWriter, mdct: *const [1024]f32, fallback: bool) void {
+    const bands: usize = if (fallback) fallback_bands else MAX_SFB;
     const q = &scratch_q;
     @memset(q, 0);
     var sfb_sf: [MAX_SFB]i32 = @splat(100);
     var sfb_cb: [MAX_SFB]u4 = @splat(0);
 
     // 1. Per-band adaptive scale factor selection & AAC non-linear quantization!
-    // Studio-transparent ~256 kbps AAC-LC: -56 dB masking gate + high-resolution quantization (Apple M1 native!)
+    // A shared noise floor prevents quiet bands using the same bit budget as loud ones.
     var frame_peak: f32 = 0.0;
-    for (0..SWB_OFFSETS[MAX_SFB]) |i| {
+    for (0..SWB_OFFSETS[bands]) |i| {
         const av = @abs(mdct[i]);
         if (av > frame_peak) frame_peak = av;
     }
     const band_gate: f32 = @max(10.0, frame_peak * 0.0015);
 
+    const min_sf: i32 = 100 + @as(i32, @intFromFloat(@round(4.0 * @log2(band_gate)))) - 4;
     var first_active_sf: i32 = 100;
     var has_active = false;
     var prev_sf: i32 = 100;
 
-    for (0..MAX_SFB) |g| {
+    for (0..bands) |g| {
         const b0: usize = SWB_OFFSETS[g];
         const b1: usize = SWB_OFFSETS[g + 1];
         var peak: f32 = 0.0;
@@ -346,10 +354,10 @@ fn encodeChannelStream(bw: *BitWriter, mdct: *const [1024]f32) void {
             continue;
         }
 
-        // Solve peak^0.75 * 2^(-3/16 * (sf - 100)) ≈ 64  =>  near-lossless ~256 kbps stereo (~45..50 dB SNR!)
-        const peak_34: f32 = @sqrt(peak) * @sqrt(@sqrt(peak));
-        const log2_p: f32 = @log2(peak_34);
-        var sf: i32 = 100 + @as(i32, @intFromFloat(@round((log2_p - 6.0) * 5.3333333)));
+        // Give low frequencies more precision. CB11 escapes on nearly every
+        // pair made the old uniform 64-level setting exceed decoder limits.
+        const precision: f32 = if (fallback) 2.5 else if (b0 < 96) 5.5 else if (b0 < 320) 4.0 else 3.0;
+        var sf: i32 = @max(min_sf, 100 + @as(i32, @intFromFloat(@round(4.0 * @log2(peak) - precision * (16.0 / 3.0)))));
         if (sf < 40) sf = 40;
         if (sf > 220) sf = 220;
         if (has_active) {
@@ -365,7 +373,7 @@ fn encodeChannelStream(bw: *BitWriter, mdct: *const [1024]f32) void {
             if (av < band_gate * 0.25) continue;
             const mag_f = (@sqrt(av) * @sqrt(@sqrt(av))) * sc + 0.4054;
             var mag: i32 = @intFromFloat(mag_f);
-            if (mag > 8191) mag = 8191;
+            mag = @min(mag, if (fallback) @as(i32, 7) else 8191);
             if (mag > 0) {
                 q[i] = if (v < 0) @intCast(-mag) else @intCast(mag);
                 any_nz = true;
@@ -388,12 +396,12 @@ fn encodeChannelStream(bw: *BitWriter, mdct: *const [1024]f32) void {
     // 2. global_gain (8 bits)
     bw.putBits(@intCast(first_active_sf & 0xFF), 8);
 
-    // 3. section_data (run-length encoded codebook 0 vs codebook 11 across MAX_SFB bands)
+    // 3. section_data (run-length encoded codebook 0 vs codebook 11 across all bands)
     var g: usize = 0;
-    while (g < MAX_SFB) {
+    while (g < bands) {
         const cb = sfb_cb[g];
         var run: usize = 1;
-        while (g + run < MAX_SFB and sfb_cb[g + run] == cb) : (run += 1) {}
+        while (g + run < bands and sfb_cb[g + run] == cb) : (run += 1) {}
         bw.putBits(cb, 4);
         var rem = run;
         while (rem >= 31) : (rem -= 31) {
@@ -405,7 +413,7 @@ fn encodeChannelStream(bw: *BitWriter, mdct: *const [1024]f32) void {
 
     // 4. scale_factor_data (Huffman-coded differential scale factors for non-zero bands)
     prev_sf = first_active_sf;
-    for (0..MAX_SFB) |idx| {
+    for (0..bands) |idx| {
         if (sfb_cb[idx] == 0) continue;
         var diff = sfb_sf[idx] - prev_sf;
         if (diff < -60) diff = -60;
@@ -419,7 +427,7 @@ fn encodeChannelStream(bw: *BitWriter, mdct: *const [1024]f32) void {
     bw.putBits(0, 3);
 
     // 6. spectral_data (Codebook 11 unsigned 2-tuple Huffman + sign bits + escape)
-    for (0..MAX_SFB) |idx| {
+    for (0..bands) |idx| {
         if (sfb_cb[idx] == 0) continue;
         const b0: usize = SWB_OFFSETS[idx];
         const b1: usize = SWB_OFFSETS[idx + 1];
@@ -446,15 +454,54 @@ pub const StereoAacEncoder = struct {
     hist_l: [2048]f32 = @splat(0.0),
     hist_r: [2048]f32 = @splat(0.0),
 
+    // Worst case for the bounded second pass: CB11 magnitudes <=7
+    // use at most 10 code bits and two signs per pair. Each band needs
+    // at most 9 section bits and 19 scale factor bits.
+    comptime {
+        for (0..8) |i| for (0..8) |j| {
+            if (CB11_BITS[i * 17 + j] > 10) @compileError("bad escape bound");
+        };
+        const worst = 21 + 2 * (11 + fallback_bands * (9 + 19) + SWB_OFFSETS[fallback_bands] / 2 * 12) + 3;
+        if (worst > (max_packet - ADTS_BYTES) * 8 or max_packet > 2 * 6144 / 8) @compileError("invalid stereo packet budget");
+    }
+
+    fn writeBlock(dst: []u8, fallback: bool) ?usize {
+        var bw: BitWriter = .{ .buf = dst };
+
+        // ID_CPE (001) + element_instance_tag (0000) + common_window (1)
+        bw.putBits(0b001, 3);
+        bw.putBits(0, 4);
+        bw.putBits(1, 1);
+
+        // ics_info: reserved(0), window_sequence(00=ONLY_LONG), window_shape(0=SINE), max_sfb(6b), predictor(0)
+        bw.putBits(0, 1);
+        bw.putBits(0, 2);
+        bw.putBits(0, 1);
+        bw.putBits(if (fallback) fallback_bands else MAX_SFB, 6);
+        bw.putBits(0, 1);
+
+        // ms_mask_present = 00 (independent L/R stereo channels)
+        bw.putBits(0, 2);
+
+        // Left & Right individual_channel_stream (common_window=1 -> omits per-channel ics_info!)
+        encodeChannelStream(&bw, &scratch_mdct_l, fallback);
+        encodeChannelStream(&bw, &scratch_mdct_r, fallback);
+
+        // ID_END (111) + byte alignment
+        bw.putBits(0b111, 3);
+        const raw_len = bw.flushAlign();
+        return if (bw.overflow) null else raw_len;
+    }
+
     pub fn reset(self: *StereoAacEncoder) void {
         @memset(&self.hist_l, 0.0);
         @memset(&self.hist_r, 0.0);
     }
 
     /// Encode 1024 stereo 16-bit PCM frames (44.1 kHz) into one complete ADTS MPEG-4 AAC-LC frame!
-    /// Returns the exact slice inside `out` (typically 18 bytes for silence, 350..750 bytes for music).
+    /// An undersized destination fails before advancing history.
     pub fn encodeFrame(self: *StereoAacEncoder, pcm_l: *const [1024]i16, pcm_r: *const [1024]i16, out: []u8) []const u8 {
-        if (out.len < 64) return out[0..0];
+        if (out.len < max_packet) return out[0..0];
         initTables();
 
         // Shift overlap history (old second half -> new first half) & load 1024 new samples!
@@ -469,31 +516,9 @@ pub const StereoAacEncoder = struct {
         mdct1024(&self.hist_l, &scratch_mdct_l);
         mdct1024(&self.hist_r, &scratch_mdct_r);
 
-        // Write raw_data_block starting at out[7..] (leaving 7 bytes for the ADTS header!)
-        var bw: BitWriter = .{ .buf = out[7..] };
-
-        // ID_CPE (001) + element_instance_tag (0000) + common_window (1)
-        bw.putBits(0b001, 3);
-        bw.putBits(0, 4);
-        bw.putBits(1, 1);
-
-        // ics_info: reserved(0), window_sequence(00=ONLY_LONG), window_shape(0=SINE), max_sfb(6b), predictor(0)
-        bw.putBits(0, 1);
-        bw.putBits(0, 2);
-        bw.putBits(0, 1);
-        bw.putBits(@intCast(MAX_SFB), 6);
-        bw.putBits(0, 1);
-
-        // ms_mask_present = 00 (independent L/R stereo channels)
-        bw.putBits(0, 2);
-
-        // Left & Right individual_channel_stream (common_window=1 -> omits per-channel ics_info!)
-        encodeChannelStream(&bw, &scratch_mdct_l);
-        encodeChannelStream(&bw, &scratch_mdct_r);
-
-        // ID_END (111) + byte alignment
-        bw.putBits(0b111, 3);
-        const raw_len = bw.flushAlign();
+        // A retry reuses both MDCTs. Never publish a partial raw_data_block.
+        const dst = out[ADTS_BYTES..max_packet];
+        const raw_len = writeBlock(dst, false) orelse writeBlock(dst, true).?;
         const total_len: u32 = @intCast(7 + raw_len);
 
         // 7-byte MPEG-4 ADTS Header (AAC-LC, 44100 Hz, 2ch Stereo, no CRC)
@@ -508,3 +533,19 @@ pub const StereoAacEncoder = struct {
         return out[0..total_len];
     }
 };
+
+test "dense stereo, transients and silence emit complete bounded ADTS frames" {
+    const t = std.testing;
+    var enc: StereoAacEncoder = .{};
+    var samples: [2][FRAME_SAMPLES]i16 = undefined;
+    var out: [max_packet]u8 = undefined;
+    var random = std.Random.DefaultPrng.init(12);
+    try t.expectEqual(0, enc.encodeFrame(&samples[0], &samples[1], out[0..63]).len);
+    for (0..40) |frame| {
+        if (frame % 4 < 2) random.random().bytes(std.mem.asBytes(&samples)) else @memset(std.mem.asBytes(&samples), 0);
+        const packet = enc.encodeFrame(&samples[0], &samples[1], &out);
+        try t.expect(packet.len >= 16 and packet.len <= max_packet);
+        try t.expectEqual(packet.len, (@as(usize, packet[3] & 3) << 11) | (@as(usize, packet[4]) << 3) | (packet[5] >> 5));
+        try t.expectEqual(frame % 4 == 3, packet.len < 32);
+    }
+}

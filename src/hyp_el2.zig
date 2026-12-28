@@ -20,6 +20,11 @@
 const std = @import("std");
 const hw = @import("hw.zig");
 const foundation = @import("foundation.zig");
+const gollum = @import("gollum.zig");
+const policy = @import("foundation_policy.zig");
+const service = @import("service_abi.zig");
+const hotload = @import("hotload.zig");
+const smp = @import("smp.zig");
 
 pub const HVC_MAGIC_EL2: u32 = 0x454C_3221; // "EL2!"
 pub const HVC_MAGIC_S2_OK: u32 = 0x5200_0001; // Stage-2 armed OK
@@ -54,6 +59,11 @@ const S2_SH_IS: u64 = (0x3 << 8); // Inner Shareable
 const S2_AF: u64 = (1 << 10); // Access Flag (MUST be 1)
 const S2_XN: u64 = (@as(u64, 1) << 54); // Execute-Never
 
+extern const __kernel_start: u8;
+extern const __image_ro_end: u8;
+extern const __image_text_end: u8;
+extern const __jit_begin: u8;
+extern const __jit_end: u8;
 extern const __hyp_vault_start: u8;
 extern const __hyp_vault_end: u8;
 extern const __hyp_ro_start: u8;
@@ -63,6 +73,9 @@ extern const __hyp_ro_end: u8;
 var s2_l1_table: [4]u64 align(4096) linksection(".foundation_vault.tables") = @splat(0);
 var s2_l2_table_0: [512]u64 align(4096) linksection(".foundation_vault.tables") = @splat(0);
 var s2_l2_table_1: [512]u64 align(4096) linksection(".foundation_vault.tables") = @splat(0);
+var s2_l3_image: [3][512]u64 align(4096) linksection(".foundation_vault.tables") = @splat(@splat(0));
+var s2_l3_jit: [512]u64 align(4096) linksection(".foundation_vault.tables") = @splat(0);
+var s2_l3_peripherals: [512]u64 align(4096) linksection(".foundation_vault.tables") = @splat(0);
 var s2_l3_vault: [512]u64 align(4096) linksection(".foundation_vault.tables") = @splat(0);
 
 // EL2-Only Private Secret Vault Page — sealed Stage-2 `S2AP=0b00` (unreadable even from Ring-0 SVC!)
@@ -82,13 +95,14 @@ pub const HypState = extern struct {
     boot_cpsr: u32 = 0,
     hvbar: u32 = 0,
     hcr: u32 = 0,
-    cnthp_reload: u32 = 384_000, // 20ms @ 19.2MHz (50 Hz), dynamically scaled from CNTFRQ
+    cnthp_reload: u32 = 0, // Calibrated against the BCM system timer.
     vote_hvcs: u32 = 0,
     ats1cpr_ok: u32 = 0,
     ats1cpr_rejected: u32 = 0,
     last_bad_va: u32 = 0,
     last_bad_par: u32 = 0,
     fiq_ticks: [4]u32 = .{ 0, 0, 0, 0 },
+    max_handler_us: [4]u32 = @splat(0),
     fiq_masked_hits: [4]u32 = .{ 0, 0, 0, 0 },
     hvc_calls: [4]u32 = .{ 0, 0, 0, 0 },
     cnthp_armed: [4]u32 = .{ 0, 0, 0, 0 },
@@ -142,6 +156,12 @@ fn hypBuildStage2Tables() void {
     const ro_start: u32 = @intFromPtr(&__hyp_ro_start);
     const ro_end: u32 = @intFromPtr(&__hyp_ro_end);
     const vault_mb2_idx: usize = vault_start >> 21;
+    const image_begin = @intFromPtr(&__kernel_start);
+    const image_end = @intFromPtr(&__image_ro_end);
+    const text_end = @intFromPtr(&__image_text_end);
+    const mmu = @import("mmu.zig");
+    const apps_start = mmu.USER_SANDBOX_MB_START << 20;
+    const apps_end = apps_start + (mmu.USER_SANDBOX_COUNT << 20);
 
     // 1. Level-3 Table (512 x 4KB = 2 MB EL2 Foundation Vault):
     //    - [__hyp_ro_start, __hyp_ro_end): Stage-2 READ-ONLY (S2AP=0b01) -> EL1/EL0 can read, ONLY EL2 writes!
@@ -149,7 +169,7 @@ fn hypBuildStage2Tables() void {
     var p: usize = 0;
     while (p < 512) : (p += 1) {
         const pa: u32 = vault_start + @as(u32, @intCast(p * 4096));
-        const ap: u64 = if (pa >= ro_start and pa < ro_end) S2_AP_RO else S2_AP_NONE;
+        const ap: u64 = if ((pa >= ro_start and pa < ro_end) or pa == @intFromPtr(&__hyp_vault_end) - 4096) S2_AP_RO else S2_AP_NONE;
         const desc: u64 = @as(u64, pa) | S2_DESC_PAGE | S2_MEMATTR_WB | ap | S2_SH_IS | S2_AF | S2_XN;
         hypStoreDesc64(&s2_l3_vault, p, desc);
     }
@@ -161,13 +181,40 @@ fn hypBuildStage2Tables() void {
         if (b == vault_mb2_idx) {
             const l3_pa: u64 = @intFromPtr(&s2_l3_vault);
             hypStoreDesc64(&s2_l2_table_0, b, l3_pa | S2_DESC_TABLE);
+        } else if (b == image_begin >> 21 or b == (text_end - 1) >> 21 or b == (image_end - 1) >> 21 or b == @intFromPtr(&__jit_begin) >> 21) {
+            // Split the blocks at permission boundaries. Code is RX,
+            // constants R, and other memory starts RW and execute-never.
+            const table = if (b == @intFromPtr(&__jit_begin) >> 21) &s2_l3_jit else if (b == image_begin >> 21) &s2_l3_image[0] else if (b == (text_end - 1) >> 21) &s2_l3_image[1] else &s2_l3_image[2];
+            var i: usize = 0;
+            while (i < table.len) : (i += 1) {
+                const addr = pa + i * 4096;
+                const ap = if (addr >= image_begin and addr < image_end) S2_AP_RO else S2_AP_RW;
+                const xn = if (addr >= image_begin and addr < text_end) @as(u64, 0) else S2_XN;
+                hypStoreDesc64(table, i, @as(u64, addr) | S2_DESC_PAGE | S2_MEMATTR_WB | ap | S2_SH_IS | S2_AF | xn);
+            }
+            hypStoreDesc64(&s2_l2_table_0, b, @as(u64, @intFromPtr(table)) | S2_DESC_TABLE);
+        } else if (pa >= image_begin and pa < image_end) {
+            const xn = if (pa < text_end) @as(u64, 0) else S2_XN;
+            hypStoreDesc64(&s2_l2_table_0, b, @as(u64, pa) | S2_DESC_BLOCK | S2_MEMATTR_WB | S2_AP_RO | S2_SH_IS | S2_AF | xn);
+        } else if (b == hotload.PM_BASE >> 21) {
+            // Split the peripheral block so only the power-manager page is
+            // read-only to the Matrix. Clock, timer and DMA retain their APIs.
+            var i: usize = 0;
+            while (i < 512) : (i += 1) {
+                const addr = pa + i * 4096;
+                const ap = if (addr == hotload.PM_BASE) S2_AP_RO else S2_AP_RW;
+                hypStoreDesc64(&s2_l3_peripherals, i, @as(u64, addr) | S2_DESC_PAGE | S2_MEMATTR_DEV | ap | S2_AF | S2_XN);
+            }
+            hypStoreDesc64(&s2_l2_table_0, b, @as(u64, @intFromPtr(&s2_l3_peripherals)) | S2_DESC_TABLE);
         } else if (pa >= 0x3F00_0000) {
             // BCM2836 SoC Peripherals (0x3F00_0000..0x3FFF_FFFF): Device, RW, XN
             const desc: u64 = @as(u64, pa) | S2_DESC_BLOCK | S2_MEMATTR_DEV | S2_AP_RW | S2_AF | S2_XN;
             hypStoreDesc64(&s2_l2_table_0, b, desc);
         } else {
-            // Normal ARM + VideoCore RAM: Normal WB (Stage-1 NC/WBWA preserved!), RWX
-            const desc: u64 = @as(u64, pa) | S2_DESC_BLOCK | S2_MEMATTR_WB | S2_AP_RW | S2_SH_IS | S2_AF;
+            // Legacy .rapp slots mix code, BSS and their stack within a
+            // domain. Keep that exception confined to those four blocks.
+            const xn = if (pa >= apps_start and pa < apps_end) @as(u64, 0) else S2_XN;
+            const desc: u64 = @as(u64, pa) | S2_DESC_BLOCK | S2_MEMATTR_WB | S2_AP_RW | S2_SH_IS | S2_AF | xn;
             hypStoreDesc64(&s2_l2_table_0, b, desc);
         }
     }
@@ -189,6 +236,65 @@ fn hypBuildStage2Tables() void {
     @as(*volatile u32, &hyp_state.s2_tables_ready).* = 1;
 }
 
+/// Only CPU 0 compiles and runs REX. Break before make, broadcast
+/// TLBIALLNSNHIS and publish each page's valid bit last. The HVC accepts
+/// neither an address nor a size from the caller.
+fn jitPermissions(execute: bool) void {
+    const start = @intFromPtr(&__jit_begin);
+    const end = @intFromPtr(&__jit_end);
+    const words: [*]volatile u32 = @ptrCast(&s2_l3_jit);
+    var addr = start;
+    while (addr < end) : (addr += 4096) words[((addr >> 12) & 511) * 2] = 0;
+    asm volatile (
+        \\dsb sy
+        \\mcr p15, 4, %[z], c8, c3, 4
+        \\dsb sy
+        \\isb
+        :
+        : [z] "r" (@as(u32, 0)),
+        : .{ .memory = true });
+    const access = if (execute) S2_AP_RO else S2_AP_RW | S2_XN;
+    addr = start;
+    while (addr < end) : (addr += 4096) {
+        const word = ((addr >> 12) & 511) * 2;
+        const desc = @as(u64, addr) | S2_DESC_PAGE | S2_MEMATTR_WB | access | S2_SH_IS | S2_AF;
+        words[word + 1] = @truncate(desc >> 32);
+        hw.dmb();
+        words[word] = @truncate(desc);
+    }
+    hw.dsb();
+    hw.isb();
+}
+
+// Only fixed 2 MiB service banks are affected. Break before make on the
+// code and constant blocks. Writable state stays execute-never throughout.
+fn servicePermissions(role: service.Role, execute: bool) void {
+    const words: [*]volatile u32 = @ptrCast(&s2_l2_table_0);
+    const code: u32 = @intCast(role.text());
+    const ro: u32 = @intCast(role.constants());
+    words[2 * (code >> 21)] = 0;
+    words[2 * (ro >> 21)] = 0;
+    asm volatile (
+        \\dsb sy
+        \\mcr p15, 4, %[z], c8, c3, 4
+        \\dsb sy
+        \\isb
+        :
+        : [z] "r" (@as(u32, 0)),
+        : .{ .memory = true });
+    inline for (.{ code, ro }, 0..) |addr, i| {
+        const flags = if (execute) S2_AP_RO else S2_AP_RW;
+        const xn = if (execute and i == 0) @as(u64, 0) else S2_XN;
+        const desc = @as(u64, addr) | S2_DESC_BLOCK | S2_MEMATTR_WB | flags | S2_SH_IS | S2_AF | xn;
+        const index = 2 * (addr >> 21);
+        words[index + 1] = @truncate(desc >> 32);
+        hw.dmb();
+        words[index] = @truncate(desc);
+    }
+    hw.dsb();
+    hw.isb();
+}
+
 /// Real ARMv7 hardware Stage-1 PL1 Read translation (`ATS1CPR` + `ISB` + `PAR`).
 /// Must ONLY be called inside EL2 HYP mode!
 inline fn hypAts1cpr(va: u32) u32 {
@@ -199,8 +305,7 @@ inline fn hypAts1cpr(va: u32) u32 {
         \\mrc p15, 0, %[par], c7, c4, 0
         : [par] "=r" (-> u32),
         : [va] "r" (va),
-        : .{ .memory = true }
-    );
+        : .{ .memory = true });
 }
 
 // ============================================================================
@@ -212,18 +317,18 @@ inline fn hypAts1cpr(va: u32) u32 {
 export fn remoxHypFiqHandler(core_id: u32, guest_pc: u32, guest_cpsr: u32) callconv(.c) void {
     if (comptime !hw.IS_ARMV7) return;
     const cid: usize = core_id & 3;
+    const begin_us = hw.read32(hw.SYSTIMER_BASE + 4);
 
     // 1. Immediately reload CNTHP_TVAL & keep CNTHP_CTL=1 (deasserts nCNTHPIRQ cleanly)
     const reload = @as(*const volatile u32, &hyp_state.cnthp_reload).*;
-    const safe_reload: u32 = if (reload >= 10_000) reload else 384_000;
+    const safe_reload: u32 = if (reload != 0) reload else policy.default_counter_hz / policy.supervisor_hz;
     asm volatile (
         \\mcr p15, 4, %[t], c14, c2, 0
         \\mov r1, #1
         \\mcr p15, 4, r1, c14, c2, 1
         :
         : [t] "r" (safe_reload),
-        : .{ .r1 = true, .memory = true }
-    );
+        : .{ .r1 = true, .memory = true });
 
     // 2. Record un-maskable EL2 telemetry directly into Stage-2-protected HypState
     const ticks_p: *volatile u32 = &hyp_state.fiq_ticks[cid];
@@ -231,6 +336,12 @@ export fn remoxHypFiqHandler(core_id: u32, guest_pc: u32, guest_cpsr: u32) callc
 
     @as(*volatile u32, &hyp_state.last_guest_pc[cid]).* = guest_pc;
     @as(*volatile u32, &hyp_state.last_guest_cpsr[cid]).* = guest_cpsr;
+
+    gollum.capture(cid, guest_pc, guest_cpsr);
+    foundation.supervisorTick(cid);
+    const dt = hw.read32(hw.SYSTIMER_BASE + 4) -% begin_us;
+    const high: *volatile u32 = &hyp_state.max_handler_us[cid];
+    high.* = @max(high.*, dt);
 
     // Track preemptions where guest SVC/IRQ had I (bit 7) or F (bit 6) masked!
     if ((guest_cpsr & 0xC0) != 0) {
@@ -262,24 +373,32 @@ export fn remoxHypTrapDispatch(a0: u32, a1: u32, a2: u32, hsr: u32) callconv(.c)
             \\mrs %[r], ELR_hyp
             : [r] "=r" (-> u32),
         );
+        gollum.recordFault(cid, elr, hsr, hdfar);
         const fc_p: *volatile u32 = &hyp_state.s2_faults;
         fc_p.* = fc_p.* +% 1;
         @as(*volatile u32, &hyp_state.last_s2_hsr).* = hsr;
         @as(*volatile u32, &hyp_state.last_s2_hdfar).* = hdfar;
         @as(*volatile u32, &hyp_state.last_s2_hpfar).* = hpfar;
         @as(*volatile u32, &hyp_state.last_s2_elr).* = elr;
-        if (@as(*const volatile u32, &hyp_state.s2_probe_armed).* != 0) {
-            @as(*volatile u32, &hyp_state.s2_probe_caught).* = 1;
+        // A four-byte skip is defined only for the explicit ARM-state
+        // diagnostics. Never resume past a real fault with unknown effects.
+        const probe = cid == 0 and ec == 0x24 and
+            @as(*const volatile u32, &hyp_state.s2_probe_armed).* != 0 and
+            (hdfar == @intFromPtr(&hyp_vault_secret) or hdfar == @intFromPtr(&foundation.g_mailboxes) or
+                hdfar == @intFromPtr(&s2_l3_vault));
+        if (!probe) {
+            foundation.publishVoteFromHyp(cid, hsr, 0, &@as([6]i32, @splat(0)));
+            hw.dsb();
+            while (true) asm volatile ("wfe" ::: .{ .memory = true });
         }
-        // Neutralize the blocked 32-bit ARM instruction (skip ELR_hyp += 4) and return sentinel!
+        @as(*volatile u32, &hyp_state.s2_probe_caught).* = 1;
         const next_elr = elr +% 4;
         asm volatile (
             \\.arch_extension virt
             \\msr ELR_hyp, %[v]
             :
             : [v] "r" (next_elr),
-            : .{ .memory = true }
-        );
+            : .{ .memory = true });
         return S2_FAULT_SENTINEL;
     }
 
@@ -300,7 +419,8 @@ export fn remoxHypTrapDispatch(a0: u32, a1: u32, a2: u32, hsr: u32) callconv(.c)
             );
             @as(*volatile u32, &hyp_state.hvbar).* = hvbar;
             @as(*volatile u32, &hyp_state.hcr).* = hcr;
-            if (a0 != 0) {
+            if (a0 != 0 and cid == 0 and !isActive()) {
+                gollum.begin();
                 @as(*volatile u32, &hyp_state.boot_cpsr).* = a0;
                 @as(*volatile u32, &hyp_state.active).* = 1;
                 // Seal EL2 private secret canary (unreadable by EL1/EL0 once Stage-2 is armed!)
@@ -327,11 +447,7 @@ export fn remoxHypTrapDispatch(a0: u32, a1: u32, a2: u32, hsr: u32) callconv(.c)
 
         // HVC #0xF003: Arm 50 Hz Un-maskable EL2 `CNTHP` Timer FIQ on this physical core!
         0xF003 => {
-            var frq = asm volatile ("mrc p15, 0, %[r], c14, c0, 0"
-                : [r] "=r" (-> u32),
-            );
-            if (frq == 0) frq = 19_200_000;
-            const reload: u32 = frq / 50; // 20 ms = 50 Hz
+            const reload = smp.timer_freq_hz / policy.supervisor_hz;
             @as(*volatile u32, &hyp_state.cnthp_reload).* = reload;
 
             const reg = LOCAL_TIMER_IRQCNTL_BASE + @as(u32, @intCast(cid)) * 4;
@@ -346,8 +462,7 @@ export fn remoxHypTrapDispatch(a0: u32, a1: u32, a2: u32, hsr: u32) callconv(.c)
                 \\isb
                 :
                 : [t] "r" (reload),
-                : .{ .r1 = true, .memory = true }
-            );
+                : .{ .r1 = true, .memory = true });
             @as(*volatile u32, &hyp_state.cnthp_armed[cid]).* = 1;
             return reload;
         },
@@ -379,8 +494,7 @@ export fn remoxHypTrapDispatch(a0: u32, a1: u32, a2: u32, hsr: u32) callconv(.c)
                   [vlo] "r" (vttbr_lo),
                   [vhi] "r" (vttbr_hi),
                   [hcr] "r" (new_hcr),
-                : .{ .r1 = true, .memory = true }
-            );
+                : .{ .r1 = true, .memory = true });
 
             @as(*volatile u32, &hyp_state.vtcr).* = vtcr;
             @as(*volatile u32, &hyp_state.vttbr_lo).* = vttbr_lo;
@@ -392,8 +506,42 @@ export fn remoxHypTrapDispatch(a0: u32, a1: u32, a2: u32, hsr: u32) callconv(.c)
 
         // HVC #0xF005: Arm/Disarm intentional Stage-2 intrusion self-test probe flag (`a0 = 0|1`)
         0xF005 => {
+            if (cid != 0 or a0 > 1) return HVC_ERR_BOUNDS;
             @as(*volatile u32, &hyp_state.s2_probe_armed).* = a0;
             @as(*volatile u32, &hyp_state.s2_probe_caught).* = 0;
+            return 0;
+        },
+
+        // A Matrix can request startup, image handoff, or reset. There
+        // is deliberately no hypercall for feeding the running watchdog.
+        0xF006 => {
+            if (cid != 0) return HVC_ERR_BOUNDS;
+            switch (a0) {
+                @backingInt(Control.start) => {
+                    if (foundation.started()) return HVC_ERR_BOUNDS;
+                    hotload.armWatchdog(policy.watchdog_seconds);
+                    foundation.start();
+                },
+                @backingInt(Control.reload) => {
+                    if (!smp.isParkRequested()) return HVC_ERR_BOUNDS;
+                    hotload.armWatchdog(policy.hotload_watchdog_seconds);
+                },
+                @backingInt(Control.reset) => hotload.resetHardware(),
+                @backingInt(Control.recovered) => foundation.acknowledge(),
+                @backingInt(Control.jit_write) => jitPermissions(false),
+                @backingInt(Control.jit_execute) => jitPermissions(true),
+                @backingInt(Control.js_write) => servicePermissions(.quickjs, false),
+                @backingInt(Control.js_execute) => servicePermissions(.quickjs, true),
+                @backingInt(Control.player_write) => servicePermissions(.nexus7, false),
+                @backingInt(Control.player_execute) => servicePermissions(.nexus7, true),
+                @backingInt(Control.tvcal_write) => servicePermissions(.tvcal, false),
+                @backingInt(Control.tvcal_execute) => servicePermissions(.tvcal, true),
+                @backingInt(Control.desktop_write) => servicePermissions(.desktop, false),
+                @backingInt(Control.desktop_execute) => servicePermissions(.desktop, true),
+                @backingInt(Control.scenes_write) => servicePermissions(.scenes, false),
+                @backingInt(Control.scenes_execute) => servicePermissions(.scenes, true),
+                else => return HVC_ERR_UNKNOWN,
+            }
             return 0;
         },
 
@@ -414,7 +562,7 @@ export fn remoxHypTrapDispatch(a0: u32, a1: u32, a2: u32, hsr: u32) callconv(.c)
             const vault_e: u32 = @intFromPtr(&__hyp_vault_end);
             // Zero-Trust physical bounds check: must be 4-byte aligned, inside ARM guest RAM,
             // and NEVER inside EL2's own `.foundation_vault` or MMIO!
-            if ((pa & 3) != 0 or pa < 0x0000_8000 or pa > 0x2FFF_FFC0 or (pa >= vault_s and pa < vault_e)) {
+            if ((pa & 3) != 0 or (pa & 0xFFF) > 4096 - @sizeOf(HypVoteReq) or pa < 0x0000_8000 or pa > 0x2FFF_FFC0 or (pa >= vault_s and pa < vault_e)) {
                 const rej_p: *volatile u32 = &hyp_state.ats1cpr_rejected;
                 rej_p.* = rej_p.* +% 1;
                 @as(*volatile u32, &hyp_state.last_bad_va).* = va;
@@ -438,7 +586,7 @@ export fn remoxHypTrapDispatch(a0: u32, a1: u32, a2: u32, hsr: u32) callconv(.c)
             vec[4] = @bitCast(words[6]);
             vec[5] = @bitCast(words[7]);
 
-            foundation.publishVoteFromHyp(cid, status, wcet_us, vec);
+            foundation.publishVoteFromHyp(cid, status, wcet_us, &vec);
             return 0;
         },
 
@@ -495,8 +643,7 @@ fn callHvcAttestWithCpsr(cpsr: u32) u32 {
         \\hvc #0xF001
         : [ret] "={r0}" (-> u32),
         : [a0] "{r0}" (cpsr),
-        : .{ .r1 = true, .r2 = true, .r3 = true, .memory = true }
-    );
+        : .{ .r1 = true, .r2 = true, .r3 = true, .memory = true });
 }
 
 pub fn callHvcTranslate(va: u32) u32 {
@@ -507,8 +654,20 @@ pub fn callHvcTranslate(va: u32) u32 {
         \\hvc #0xF002
         : [ret] "={r0}" (-> u32),
         : [a0] "{r0}" (va),
-        : .{ .r1 = true, .r2 = true, .r3 = true, .memory = true }
-    );
+        : .{ .r1 = true, .r2 = true, .r3 = true, .memory = true });
+}
+
+pub const Control = enum(u32) { start = 1, reload = 3, reset, recovered, jit_write, jit_execute, js_write, js_execute, player_write, player_execute, tvcal_write, tvcal_execute, desktop_write, desktop_execute, scenes_write, scenes_execute };
+pub fn control(op: Control) bool {
+    if (comptime !hw.IS_ARMV7) return false;
+    if (!isActive()) return false;
+    const result = asm volatile (
+        \\.arch_extension virt
+        \\hvc #0xF006
+        : [ret] "={r0}" (-> u32),
+        : [op] "{r0}" (@backingInt(op)),
+        : .{ .r1 = true, .r2 = true, .r3 = true, .memory = true });
+    return result == 0;
 }
 
 pub fn armCnthpOnThisCore() u32 {
@@ -520,8 +679,7 @@ pub fn armCnthpOnThisCore() u32 {
         \\hvc #0xF003
         : [ret] "={r0}" (-> u32),
         :
-        : .{ .r1 = true, .r2 = true, .r3 = true, .memory = true }
-    );
+        : .{ .r1 = true, .r2 = true, .r3 = true, .memory = true });
 }
 
 /// Enable ARMv7 LPAE Stage-2 Hardware Memory Isolation (`VTTBR` + `VTCR` + `HCR.VM=1`) on this core!
@@ -534,8 +692,7 @@ pub fn armStage2OnThisCore() bool {
         \\hvc #0xF004
         : [ret] "={r0}" (-> u32),
         :
-        : .{ .r1 = true, .r2 = true, .r3 = true, .memory = true }
-    );
+        : .{ .r1 = true, .r2 = true, .r3 = true, .memory = true });
     return res == HVC_MAGIC_S2_OK;
 }
 
@@ -547,8 +704,7 @@ fn setStage2ProbeMode(armed: u32) void {
         \\hvc #0xF005
         : [ret] "={r0}" (-> u32),
         : [a0] "{r0}" (armed),
-        : .{ .r1 = true, .r2 = true, .r3 = true, .memory = true }
-    );
+        : .{ .r1 = true, .r2 = true, .r3 = true, .memory = true });
 }
 
 inline fn cleanCacheLinePoC(addr: usize) void {
@@ -560,8 +716,7 @@ inline fn cleanCacheLinePoC(addr: usize) void {
         :
         : [a0] "r" (aligned),
           [a1] "r" (aligned +% 64),
-        : .{ .memory = true }
-    );
+        : .{ .memory = true });
 }
 
 pub fn callHvcVote(core_id: u32, req: *const HypVoteReq) u32 {
@@ -580,8 +735,7 @@ pub fn callHvcVoteRaw(core_id: u32, va: u32) u32 {
         : [ret] "={r0}" (-> u32),
         : [a0] "{r0}" (core_id),
           [a1] "{r1}" (va),
-        : .{ .r2 = true, .r3 = true, .memory = true }
-    );
+        : .{ .r2 = true, .r3 = true, .memory = true });
 }
 
 pub fn execHotloadInHyp(stage_addr: u32, dst_addr: u32, word_count: u32, trampoline_addr: u32) noreturn {
@@ -594,8 +748,7 @@ pub fn execHotloadInHyp(stage_addr: u32, dst_addr: u32, word_count: u32, trampol
               [a1] "{r1}" (dst_addr),
               [a2] "{r2}" (word_count),
               [a3] "{r3}" (trampoline_addr),
-            : .{ .memory = true }
-        );
+            : .{ .memory = true });
     }
     while (true) {}
 }
@@ -607,8 +760,7 @@ pub fn parkSecondaryInHyp(park_stub_addr: u32) noreturn {
             \\hvc #0xB008
             :
             : [a0] "{r0}" (park_stub_addr),
-            : .{ .memory = true }
-        );
+            : .{ .memory = true });
     }
     while (true) {}
 }
@@ -772,8 +924,7 @@ noinline fn s2ProbeLoad32(addr: u32) u32 {
         \\ldr r0, [%[a]]
         : [ret] "={r0}" (-> u32),
         : [a] "r" (addr),
-        : .{ .memory = true }
-    );
+        : .{ .memory = true });
 }
 
 noinline fn s2ProbeStore32(addr: u32, val: u32) void {
@@ -783,8 +934,7 @@ noinline fn s2ProbeStore32(addr: u32, val: u32) void {
         :
         : [a] "r" (addr),
           [v] "r" (val),
-        : .{ .r0 = true, .memory = true }
-    );
+        : .{ .r0 = true, .memory = true });
 }
 
 /// Live ARMv7 LPAE Stage-2 Hardware Intrusion Proof Suite (`ssh remox@remox.local "s2-test"`):

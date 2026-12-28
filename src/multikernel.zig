@@ -1,20 +1,13 @@
-//! REMOX 4-Core Barrelfish-Style Multikernel Coordinator & Core 3 Immortal Debugger!
-//! Instead of a single fragile SMP blob where a Core 0 panic kills the whole machine:
-//!   - Core 0 (OS-0): UI / Graphics / Audio / Primary Network
-//!   - Core 1 (OS-1): Isolated ARMv7 USR-mode Sandbox Compute OS
-//!   - Core 2 (OS-2): Storage Vault & Compute Worker OS
-//!   - Core 3 (OS-3): IMMORTAL ISOLATED DEBUGGER & WATCHDOG OS
-//!       Monitors Core 0's live heartbeat; if Core 0 panics or hangs > 3.5s,
-//!       Core 3 seizes the framebuffer + LAN9514 Ethernet NIC, renders a Swiss-Red
-//!       post-mortem crash debugger on TV, and stays reachable via SSH & REMO-NET!
-
+//! Foundation coordinates four worker domains. Recovery requires a fresh
+//! incident vote. The PL1 recovery worker acts on decisions published by PL2.
+const policy = @import("foundation_policy.zig");
 const std = @import("std");
 const hw = @import("hw.zig");
 const smp = @import("smp.zig");
-const vector = @import("vector.zig");
+const hyp = @import("hyp_el2.zig");
 const log_mod = @import("log.zig");
 const hdmi_audio = @import("hdmi_audio.zig");
-const hotload = @import("hotload.zig");
+
 const vchiq = @import("vchiq.zig");
 const hls = @import("hls.zig");
 const foundation = @import("foundation.zig");
@@ -53,7 +46,9 @@ pub const CrashSnapshot = struct {
 // Hardware-coherent SMP cross-core heartbeat & crash mailbox (cached Shareable RAM across Cores 0..3!)
 pub var core_hb_ms: [4]u32 align(32) = .{ 0, 0, 0, 0 };
 pub var core_ticks: [4]u32 align(32) = .{ 0, 0, 0, 0 };
-pub var core0_watchdog_armed: u32 align(32) = 0;
+pub const idle: u32 = 0;
+pub const requested: u32 = 1;
+pub const recovering: u32 = 2;
 pub var rescue_active: u32 align(32) = 0;
 pub var crash: CrashSnapshot align(32) = .{};
 
@@ -71,14 +66,14 @@ pub var last_heal_dfar: u32 = 0;
 pub var last_heal_ts_us: u64 = 0;
 
 pub inline fn isCore0ReincarnateRequested() bool {
-    return @atomicLoad(u32, &core0_reincarnate_req, .acquire) != 0;
+    return @atomicLoad(u32, &core0_reincarnate_req, .acquire) == requested;
 }
 
 /// Called by Core 0 after reporting a panic or kernel fault: parks cleanly in WFE until
 /// OS-3 (Core 3) silences audio, records the post-mortem, and signals live resurrection!
 pub fn waitForCore3Reincarnation() noreturn {
     if (hw.IS_ARMV7) {
-        while (@atomicLoad(u32, &core0_reincarnate_req, .acquire) == 0) {
+        while (!isCore0ReincarnateRequested()) {
             asm volatile ("wfe");
         }
         const reinc = @extern(*const fn () callconv(.c) noreturn, .{ .name = "remox_core0_reincarnate" });
@@ -155,14 +150,16 @@ pub var h264_tx_idx: u32 align(32) = 0;
 pub var h264_frame_seq: u32 align(32) = 0;
 pub var h264_last_req_ms: u32 align(32) = 0;
 pub var h264_want_keyframe: u32 align(32) = 0;
-pub var h264_res_mode: u32 align(32) = 1; // 0=1280x720 Fast HD, 1=1920x1080 Full HD!
+pub var h264_res_mode: u32 align(32) = 1; // 0=720p, 1=1080p, 2=360p PAL
+var last_native_epoch: u32 = 0;
+var last_capture_start: u64 = 0;
 
 pub inline fn h264SlotPtr(slot: usize) [*]u8 {
     return @ptrFromInt(H264_RAM_BASE + (slot % 3) * H264_SLOT_BYTES);
 }
 
 pub fn setH264ResMode(m: u32) void {
-    @atomicStore(u32, &h264_res_mode, @min(m, 1), .release);
+    @atomicStore(u32, &h264_res_mode, @min(m, 2), .release);
     @atomicStore(u32, &h264_want_keyframe, 1, .release);
 }
 
@@ -182,6 +179,8 @@ pub fn latchH264TxSlot() u32 {
 
 pub fn captureH264FrameOnCore3() void {
     if (!hw.IS_ARMV7) return;
+    const epoch = @atomicLoad(u32, &vchiq.fb_epoch, .acquire);
+    if (epoch & 1 != 0) return;
     const fb_addr = @atomicLoad(usize, &rescue_fb_addr, .acquire);
     const fw = @atomicLoad(u32, &rescue_fb_w, .acquire);
     const fh = @atomicLoad(u32, &rescue_fb_h, .acquire);
@@ -189,9 +188,31 @@ pub fn captureH264FrameOnCore3() void {
     if (fb_addr == 0 or fw < 160 or fh < 90 or pitch < fw * 4) return;
 
     const rm = @atomicLoad(u32, &h264_res_mode, .acquire);
-    const enc_w: u32 = if (rm == 0) 1280 else 1920;
-    const enc_h: u32 = if (rm == 0) 720 else 1080;
-    const enc_br: u32 = if (rm == 0) 4_000_000 else 6_000_000;
+    const enc_w: u32 = switch (rm) {
+        0 => 1280,
+        2 => 640,
+        else => 1920,
+    };
+    const enc_h: u32 = switch (rm) {
+        0 => 720,
+        2 => 360,
+        else => 1080,
+    };
+    const enc_br: u32 = switch (rm) {
+        0 => 4_000_000,
+        2 => 2_000_000,
+        else => 6_000_000,
+    };
+    const native = rm == 2 and fw == enc_w and fh == enc_h;
+    const now = hw.nowUs();
+    // Follow published PAL frames directly. Keep idle desktops and
+    // low-cost downscales within the configured encoder rate.
+    if ((native and last_native_epoch == epoch and now -% last_capture_start < 100_000) or
+        (!native and now -% last_capture_start < 1_000_000 / vchiq.nominalFps(enc_w, enc_h)))
+    {
+        hw.delayUs(100);
+        return;
+    }
     if (!vchiq.hw_enc.ready or !vchiq.hw_enc.is_h264 or vchiq.hw_enc.width != enc_w or vchiq.hw_enc.height != enc_h) {
         if (!vchiq.initHwEncoder(true, enc_w, enc_h, enc_br)) return;
     }
@@ -206,7 +227,12 @@ pub fn captureH264FrameOnCore3() void {
 
     const want_idr = (@atomicRmw(u32, &h264_want_keyframe, .Xchg, 0, .acq_rel) != 0) or hls.shouldForceKeyframe();
     const dst = h264SlotPtr(wr_idx)[0..H264_SLOT_BYTES];
-    const n = vchiq.encodeFrameEx(fb_addr, fw, fh, pitch / 4, dst, want_idr) orelse return;
+    const n = vchiq.encodeFrameEx(fb_addr, fw, fh, pitch / 4, dst, want_idr, epoch) orelse {
+        if (want_idr) requestH264Keyframe();
+        return;
+    };
+    last_capture_start = now;
+    last_native_epoch = epoch;
     if (n == 0) return;
 
     // Feed live Apple HLS 188-byte MPEG-TS muxer with exact capture timestamp for tight A/V lip-sync!
@@ -420,10 +446,6 @@ pub fn captureStreamFrameOnCore3() void {
     @atomicStore(u32, &stream_capture_us, @truncate(hw.nowUs() -% t0), .monotonic);
 }
 
-// Callback pointer registered by main.zig so Core 3 can seize Ethernet + SSH in rescue mode!
-pub const RescueLoopFn = *const fn () callconv(.c) noreturn;
-pub var rescue_net_loop: ?RescueLoopFn = null;
-
 inline fn nowMs32() u32 {
     return @truncate(hw.nowUs() / 1000);
 }
@@ -437,7 +459,6 @@ pub fn init() void {
         @atomicStore(u32, &core_ticks[i], 0, .release);
         last_vote_ms[i] = 0;
     }
-    @atomicStore(u32, &core0_watchdog_armed, 0, .release);
     @atomicStore(u32, &rescue_active, 0, .release);
     @atomicStore(u32, &core0_reincarnate_req, 0, .release);
     @atomicStore(u32, &core0_reincarnate_count, 0, .release);
@@ -447,13 +468,13 @@ pub fn init() void {
     foundation.init();
 }
 
-pub fn armCore0Watchdog() void {
-    @atomicStore(u32, &core_hb_ms[0], nowMs32(), .release);
-    @atomicStore(u32, &core0_watchdog_armed, 1, .release);
-}
-
-pub fn disarmCore0Watchdog() void {
-    @atomicStore(u32, &core0_watchdog_armed, 0, .release);
+pub fn desktopReady() void {
+    if (@atomicLoad(u32, &core0_reincarnate_req, .acquire) != recovering) return;
+    foundation.publishVote(0, 0, 0, @splat(0));
+    if (hyp.isActive()) {
+        if (!hyp.control(.recovered)) return;
+    } else foundation.acknowledge();
+    @atomicStore(u32, &core0_reincarnate_req, idle, .release);
 }
 
 pub inline fn beat(core_id: usize) void {
@@ -462,8 +483,8 @@ pub inline fn beat(core_id: usize) void {
         @atomicStore(u32, &core_hb_ms[core_id], now, .release);
         const prev = @atomicLoad(u32, &core_ticks[core_id], .monotonic);
         @atomicStore(u32, &core_ticks[core_id], prev +% 1, .monotonic);
-        // Publish signed 64-byte SWMR vote into The Foundation Quorum Matrix (every >= 10ms per core!)
-        if ((now -% last_vote_ms[core_id]) >= 10 or last_vote_ms[core_id] == 0) {
+        // Publish worker progress. PL2 owns the separate recovery ballots.
+        if ((now -% last_vote_ms[core_id]) >= policy.vote_interval_ms or last_vote_ms[core_id] == 0) {
             last_vote_ms[core_id] = now;
             foundation.publishVote(core_id, 0, 0, .{
                 @bitCast(prev +% 1),
@@ -471,17 +492,19 @@ pub inline fn beat(core_id: usize) void {
                 @bitCast(@atomicLoad(u32, &hls.published_seq, .monotonic)),
                 @bitCast(@atomicLoad(u32, &core0_reincarnate_count, .monotonic)),
                 @bitCast(@atomicLoad(u32, &vchiq.v3d_running, .monotonic)),
-                @bitCast(@atomicLoad(u32, &foundation.sin_city_total, .monotonic)),
+                0,
             });
         }
     }
 }
 
 pub fn publishFb(arm_addr: usize, w: u32, h: u32, pitch: u32) void {
+    _ = @atomicRmw(u32, &vchiq.fb_epoch, .Add, 1, .acq_rel);
     @atomicStore(usize, &rescue_fb_addr, arm_addr, .release);
     @atomicStore(u32, &rescue_fb_w, w, .release);
     @atomicStore(u32, &rescue_fb_h, h, .release);
     @atomicStore(u32, &rescue_fb_pitch, pitch, .release);
+    _ = @atomicRmw(u32, &vchiq.fb_epoch, .Add, 1, .release);
 }
 
 /// Called by Core 0 on kernel panic or fatal fault — captures register snapshot and hands control to Core 3!
@@ -499,131 +522,24 @@ pub fn reportCore0Crash(reason: []const u8, pc: u32, lr: u32, sp: u32, cpsr: u32
     crash.reason_len = n;
     hw.dsb();
     @atomicStore(u32, &crash.active, 1, .release);
+    if (smp.coreId() == 0) foundation.publishVote(0, 1, 0, @splat(0));
     hw.dsb();
 }
 
-/// Render an extreme minimalist OLED post-mortem crash screen directly from Core 3!
-pub fn drawCore3RescueScreen() void {
-    const fb_addr = @atomicLoad(usize, &rescue_fb_addr, .acquire);
-    const fw = @atomicLoad(u32, &rescue_fb_w, .acquire);
-    const fh = @atomicLoad(u32, &rescue_fb_h, .acquire);
-    const pitch = @atomicLoad(u32, &rescue_fb_pitch, .acquire);
-    if (fb_addr == 0 or fw < 320 or fh < 200) return;
-
-    const buf: [*]u32 = @ptrFromInt(fb_addr);
-    const p32: usize = @as(usize, pitch) / 4;
-
-    const BLACK: u32 = 0xFF00_0000;
-    const BORDER: u32 = 0xFF77_7777;
-    const RED: u32 = 0xFFE0_4828;
-    const INK: u32 = 0xFFEB_EBEB;
-    const MUTED: u32 = 0xFF82_8282;
-
-    var y: usize = 0;
-    while (y < fh) : (y += 1) {
-        @memset((buf + y * p32)[0..fw], BLACK);
-    }
-    const sf: f32 = @as(f32, @floatFromInt(fw)) / 960.0;
-    const m: usize = @intFromFloat(28.0 * sf);
-    const hdr_off: usize = @intFromFloat(38.0 * sf);
-    if (fw > m * 2 + 20 and fh > m * 2 + hdr_off + 20) {
-        const bw: usize = fw - m * 2;
-        const bh: usize = fh - m * 2;
-        @memset((buf + m * p32)[m .. m + bw], BORDER);
-        @memset((buf + (m + bh - 1) * p32)[m .. m + bw], BORDER);
-        @memset((buf + (m + hdr_off) * p32)[m + 1 .. m + bw - 1], RED);
-        var ry: usize = m;
-        while (ry < m + bh) : (ry += 1) {
-            (buf + ry * p32)[m] = BORDER;
-            (buf + ry * p32)[m + bw - 1] = BORDER;
-        }
-    }
-
-    const tx: i32 = @intFromFloat(46.0 * sf);
-    const ty0: i32 = @intFromFloat(41.0 * sf);
-    const th: f32 = 11.5 * sf;
-    const ts: f32 = @max(1.1 * sf, 1.0);
-    vector.drawTextProp(buf, p32, fw, fh, tx, ty0, "CORE 3 IMMORTAL DEBUGGER  //  CORE 0 HALTED", RED, th, ts);
-
-    var b: [140]u8 = undefined;
-    var ly: i32 = @intFromFloat(84.0 * sf);
-    const step_s: i32 = @intFromFloat(22.0 * sf);
-    const bh_px: f32 = 9.5 * sf;
-    const bs_px: f32 = @max(0.95 * sf, 0.9);
-    const rsn = crash.reason[0..crash.reason_len];
-    const l0 = std.fmt.bufPrint(&b, "REASON : {s}", .{if (rsn.len > 0) rsn else "CORE 0 HEARTBEAT TIMEOUT (>4.5s)"}) catch b[0..0];
-    vector.drawTextProp(buf, p32, fw, fh, tx, ly, l0, RED, bh_px, bs_px);
-    ly += step_s;
-
-    const l1 = std.fmt.bufPrint(&b, "STATUS : CORE 0 FROZEN  |  CORE 3 RESCUE OS ACTIVE (AUDIO MUTED, NET SEIZED)", .{}) catch b[0..0];
-    vector.drawTextProp(buf, p32, fw, fh, tx, ly, l1, INK, bh_px, bs_px);
-    ly += step_s + @as(i32, @intFromFloat(6.0 * sf));
-
-    const l2a = std.fmt.bufPrint(&b, "PC=0x{X:0>8}  LR=0x{X:0>8}  SP=0x{X:0>8}", .{
-        crash.pc, crash.lr, crash.sp,
-    }) catch b[0..0];
-    vector.drawTextMono(buf, p32, fw, fh, tx, ly, l2a, INK, bh_px, bs_px);
-    ly += step_s;
-
-    const l2b = std.fmt.bufPrint(&b, "CPSR=0x{X:0>8}  DFSR=0x{X:0>8}  DFAR=0x{X:0>8}", .{
-        crash.cpsr, crash.dfsr, crash.dfar,
-    }) catch b[0..0];
-    vector.drawTextMono(buf, p32, fw, fh, tx, ly, l2b, MUTED, bh_px, bs_px);
-    ly += step_s;
-
-    const l3 = std.fmt.bufPrint(&b, "UPTIME={d}s  CORE 3 WATCHDOG=ONLINE", .{
-        crash.timestamp_us / 1_000_000,
-    }) catch b[0..0];
-    vector.drawTextProp(buf, p32, fw, fh, tx, ly, l3, MUTED, bh_px, bs_px);
-    ly += step_s + @as(i32, @intFromFloat(10.0 * sf));
-
-    vector.drawTextProp(buf, p32, fw, fh, tx, ly, "REMOTE RECOVERY ONLINE ON CORE 3:", INK, bh_px, bs_px);
-    ly += step_s;
-    const tx2 = tx + @as(i32, @intFromFloat(14.0 * sf));
-    vector.drawTextProp(buf, p32, fw, fh, tx2, ly, "1. ssh remox@remox.local \"crashdump\"   (inspect post-mortem & log)", MUTED, bh_px, bs_px);
-    ly += step_s;
-    vector.drawTextProp(buf, p32, fw, fh, tx2, ly, "2. ./tools/remo.py sd-put ...          (remotely patch SD card)", MUTED, bh_px, bs_px);
-    ly += step_s;
-    vector.drawTextProp(buf, p32, fw, fh, tx2, ly, "3. ssh remox@remox.local \"reboot\"      (clean remote hardware reboot)", MUTED, bh_px, bs_px);
-    hw.dsb();
-}
-
-/// Dedicated OS-3 (Physical Core 3) Immortal Debugger & Watchdog main loop!
-/// Never runs untrusted user .rapp apps; monitors Core 0 every 25ms and seizes control on crash/hang!
+/// Recovery worker. Neither a late PL1 loop nor a repeat read of a
+/// decision can issue a second restart for the same incident.
 pub fn core3ImmortalDebuggerMain(_: usize) callconv(.c) void {
-    log_mod.logFmt("MULTIKERNEL: OS-3 Immortal Debugger ONLINE on Core 3 (monitoring Core 0 + PM_WDOG silicon watchdog!)", .{});
+    log_mod.logFmt("Matrix 3 recovery worker online", .{});
+    var consumed: u28 = 0;
     while (true) {
         if (smp.isParkRequested()) smp.enterParkStub(3);
         beat(3);
-        // Evaluate 4-Core Avionics Foundation Quorum! Feed BCM2836 Silicon Watchdog ONLY while Quorum holds!
-        const quorum_ok = foundation.evaluateQuorum();
-        if (quorum_ok) {
-            hotload.feedWatchdog(12);
-        } else {
-            hdmi_audio.emergencyMute();
-        }
-
-        // Check if Core 0 explicitly reported a panic/fault OR stopped beating for > 4.5 seconds!
-        const panicked = @atomicLoad(u32, &crash.active, .acquire) != 0;
-        var hung = false;
-        if (@atomicLoad(u32, &core0_watchdog_armed, .acquire) != 0) {
-            const now = nowMs32();
-            const last0 = @atomicLoad(u32, &core_hb_ms[0], .acquire);
-            if ((now -% last0) > 4500) {
-                hung = true;
-                reportCore0Crash(
-                    "Core 0 Watchdog Hang (>4.5s without heartbeat!)",
-                    @atomicLoad(u32, &core0_last_pc, .monotonic),
-                    @atomicLoad(u32, &core0_last_lr, .monotonic),
-                    @atomicLoad(u32, &core0_last_sp, .monotonic),
-                    @atomicLoad(u32, &core0_last_cpsr, .monotonic),
-                    0,
-                    0,
-                );
+        const decision = foundation.lastDecision();
+        if (decision.id != consumed and decision.action == .restart and decision.target == 0) {
+            consumed = decision.id;
+            if (@atomicLoad(u32, &crash.active, .acquire) == 0) {
+                reportCore0Crash("Core 0 missed progress deadline", @atomicLoad(u32, &core0_last_pc, .monotonic), @atomicLoad(u32, &core0_last_lr, .monotonic), @atomicLoad(u32, &core0_last_sp, .monotonic), @atomicLoad(u32, &core0_last_cpsr, .monotonic), 0, 0);
             }
-        }
-
-        if (panicked or hung) {
             // 1. INSTANTLY silence HDMI DMA audio so zero repeating crash noise plays!
             hdmi_audio.emergencyMute();
 
@@ -645,21 +561,21 @@ pub fn core3ImmortalDebuggerMain(_: usize) callconv(.c) void {
             });
 
             // 2. Signal Core 0 to live-reincarnate (catches BOTH WFE panics AND hung loops via 10ms timer IRQ!)
-            @atomicStore(u32, &core0_reincarnate_req, 1, .release);
+            @atomicStore(u32, &core0_reincarnate_req, requested, .release);
             hw.dsb();
             if (hw.IS_ARMV7) asm volatile ("sev" ::: .{ .memory = true });
 
             // 3. Wait up to 1.5s for OS-0 to resurrect cleanly back into Desktop!
             var healed = false;
-            var waited_ms: u32 = 0;
-            while (waited_ms < 1500) : (waited_ms += 25) {
+            const requested_ms = nowMs32();
+            while (nowMs32() -% requested_ms < policy.recovery_timeout_ms) {
                 if (smp.isParkRequested()) smp.enterParkStub(3);
                 beat(3);
                 if (@atomicLoad(u32, &core0_reincarnate_req, .acquire) == 0) {
                     healed = true;
                     break;
                 }
-                hw.delayMs(25);
+                hw.delayMs(policy.poll_interval_ms);
             }
 
             if (healed) {
@@ -667,24 +583,17 @@ pub fn core3ImmortalDebuggerMain(_: usize) callconv(.c) void {
                 @atomicStore(u32, &core0_reincarnate_count, prev +% 1, .release);
                 @atomicStore(u32, &crash.active, 0, .release);
                 @atomicStore(u32, &rescue_active, 0, .release);
-                armCore0Watchdog();
                 log_mod.logFmt("[OS-3 HEALER] OS-0 REINCARNATED LIVE (heal #{d})! Zero reboot, SSH & Cores 1-2 untouched!", .{prev +% 1});
                 hw.delayMs(100);
                 continue;
             }
 
-            // 4. Only if OS-0 is truly hard-wedged (IRQs masked & dead): take over Display + Ethernet!
+            // No acknowledgement means no proven transfer of ownership.
+            // Leave Ethernet, display and storage untouched. PL2 will stop
+            // renewing the hardware watchdog when the recovery window ends.
             @atomicStore(u32, &rescue_active, 1, .release);
-            hw.uartPuts("\n!!! [OS-3 IMMORTAL DEBUGGER] CORE 0 HARD-WEDGED -> SEIZING DISPLAY & ETHERNET !!!\n");
-            log_mod.logFmt("[OS-3 DEBUGGER] Core 0 hard-wedged! Core 3 seized display & network!", .{});
-            drawCore3RescueScreen();
-            if (rescue_net_loop) |loop_fn| {
-                loop_fn();
-            }
-            while (true) {
-                beat(3);
-                hw.delayMs(100);
-            }
+            hw.uartPuts("Foundation recovery timed out. Waiting for watchdog reset.\n");
+            while (true) asm volatile ("wfe");
         }
 
         // Core 3 Live Video Streamers: Hardware H.264 Silicon (VideoCore IV!) & RLE16 Direct Stream!
@@ -700,7 +609,7 @@ pub fn core3ImmortalDebuggerMain(_: usize) callconv(.c) void {
             captureStreamFrameOnCore3();
             hw.delayMs(2);
         } else {
-            hw.delayMs(25);
+            hw.delayMs(policy.poll_interval_ms);
         }
     }
 }
@@ -710,7 +619,7 @@ pub fn formatStatus(out: []u8) []const u8 {
     var pos: usize = 0;
     const heals = @atomicLoad(u32, &core0_reincarnate_count, .acquire);
     const hdr = std.fmt.bufPrint(out[pos..], "REMOX 4-CORE BARRELFISH MULTIKERNEL (Rescue={s}, LiveHeals={d}):\n", .{
-        if (@atomicLoad(u32, &rescue_active, .acquire) != 0) "CORE-3 ACTIVE!" else "self-healing",
+        if (@atomicLoad(u32, &rescue_active, .acquire) != 0) "awaiting reset" else "standby",
         heals,
     }) catch return out[0..0];
     pos += hdr.len;

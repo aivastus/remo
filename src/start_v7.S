@@ -519,6 +519,13 @@ smp_park_stub_start:
     /* Clear any stale value first */
     ldr     r0, [r2]
     str     r0, [r2]
+    /* The kernel can be replaced only after this core has reached high RAM.
+       The literal travels with the stub and points to uncached identity RAM. */
+    ldr     r3, park_ack_address
+    mov     r0, #1
+    dsb     sy
+    str     r0, [r3, r1, lsl #2]
+    dsb     sy
 1:
     wfe
     ldr     r0, [r2]
@@ -530,6 +537,8 @@ smp_park_stub_start:
     dsb     sy
     isb     sy
     bx      r0                      /* Jump into new kernel's secondary_entry! */
+park_ack_address:
+    .word core_parked_flags
 smp_park_stub_end:
 
 /* Dedicated per-core private EL2 HYP stacks (4 x 8KB inside Stage-2 sealed .foundation_vault!) */

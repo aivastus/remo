@@ -1017,6 +1017,8 @@ pub const HwEncoder = struct {
     out_arm: usize = 0,
     out_size: u32 = 0,
     frames_encoded: u32 = 0,
+    isp_frames: u32 = 0,
+    cpu_frames: u32 = 0,
     last_bytes: u32 = 0,
     last_us: u32 = 0,
     last_yuv_us: u32 = 0,
@@ -1031,16 +1033,21 @@ pub const HwEncoder = struct {
 };
 
 pub var hw_enc: HwEncoder = .{};
+// Odd during a framebuffer change. Recheck after taking the device lock
+// so a pending encoder request cannot capture a released framebuffer.
+pub var fb_epoch: u32 align(32) = 0;
+
+pub fn nominalFps(w: u32, h: u32) u32 {
+    return if (w == 640 and h == 360) 50 else 30;
+}
 var vchiq_lock: u32 align(32) = 0;
 
-// BCM2836 Hardware 128-bit Burst DMA Engine (Channel 5) + Cached WBWA ARM RAM Buffers (144..160 MB)!
-// Captures 1920x1080 GPU framebuffer into cached RAM in ~6ms (10x faster than uncached ARM reads & tear-free!)
+// Use a firmware-approved capture channel distinct from HDMI audio.
+// The cached snapshot and conversion buffers start at 144 MiB.
 const DMA_BASE: u32 = hw.PERIPH_BASE + 0x0000_7000;
-const DMA_CH5: u32 = DMA_BASE + 5 * 0x100;
 const DMA_ENABLE: u32 = DMA_BASE + 0xFF0;
 const DMA_SNAP_ADDR: usize = 0x0900_0000; // 8.5 MB cached WBWA snapshot buffer (bus 0xC900_0000)
 const CACHED_I420_ADDR: usize = 0x0990_0000; // 4.0 MB cached WBWA I420 buffer (1920x1088 = 3.0 MB, bus 0xC990_0000)
-const DMA_CB_ADDR: usize = 0x09E0_0000; // 32B-aligned DMA Control Block (bus 0xC9E0_0000)
 
 const DmaCb = extern struct {
     ti: u32,
@@ -1061,8 +1068,7 @@ inline fn dcacheCleanRange(start: usize, len: usize) void {
         asm volatile ("mcr p15, 0, %[v], c7, c10, 1"
             :
             : [v] "r" (@as(u32, @intCast(a))),
-            : .{ .memory = true }
-        );
+            : .{ .memory = true });
     }
     hw.dsb();
 }
@@ -1075,8 +1081,7 @@ inline fn dcacheInvRange(start: usize, len: usize) void {
         asm volatile ("mcr p15, 0, %[v], c7, c6, 1"
             :
             : [v] "r" (@as(u32, @intCast(a))),
-            : .{ .memory = true }
-        );
+            : .{ .memory = true });
     }
     hw.dsb();
 }
@@ -1089,11 +1094,8 @@ var dma_cb_bus: u32 = 0;
 var dma_enabled_for_h264: bool = false;
 pub var v3d_running: u32 align(32) = 0; // Set by Core 0 during V3D 12-QPU mode so DMA never contends on VC4 L2!
 pub var v3d_snap_req: u32 align(32) = 0; // Core 3 requests an atomic VSync-locked 1080p V3D snapshot!
-pub var v3d_snap_ready: u32 align(32) = 0; // Core 0 signals DMA_SNAP_ADDR contains a 100% tear-free V3D frame!
+pub var v3d_snap_ready: u32 align(32) = 0; // Core 0 completed a copy into DMA_SNAP_ADDR.
 pub var last_capture_us: u64 align(32) = 0; // Exact hardware timestamp when the current encoded frame was captured!
-var v3d_dma_active: bool = false;
-var v3d_dma_page: u32 = 0;
-var v3d_dma_t0: u64 = 0;
 
 fn initSafeDma() bool {
     if (dma_ready) return true;
@@ -1135,7 +1137,7 @@ fn runDmaCopy(src_bus: u32, dst_bus: u32, byte_len: u32, burst128: bool) ?u32 {
     hw.delayUs(5);
 
     const cb: *volatile DmaCb = @ptrFromInt(dma_cb_arm);
-    // Polite AXI bursts: WAITS=2 (2<<21) + BURST=4 (4<<12) -> ~360 MB/s (~21ms for 1080p), zero V3D/HVS contention!
+    // Pace AXI accesses with WAITS=2 and a BURST length of 4 for wide copies.
     cb.ti = if (burst128)
         ((2 << 21) | (4 << 12) | (1 << 9) | (1 << 8) | (1 << 5) | (1 << 4) | (1 << 3))
     else
@@ -1227,8 +1229,11 @@ pub fn runDmaTest(fb_bus: u32, fb_arm: usize, fb_bytes: u32, out: []u8) []const 
     ) catch out[0..0];
 }
 
-/// Called by Core 0 in V3D 3D mode right after a frame finishes rendering & flips to TV (V3D GPU is 100% IDLE!).
-/// Synchronous polite DMA Ch 4 copy guarantees ZERO V3D L2 contention AND 100% tear-free 1080p snapshots!
+pub var v3d_snapshot_us: u32 = 0;
+
+/// Capture the completed page on Core 0 before the next submission.
+/// Keep the shared DMA wait cycles even here. Unpaced eight-beat
+/// bursts stalled the BCM2836 under concurrent scanout and encoding.
 pub fn v3dServiceSnapshotIfRequested(fb_arm: usize, byte_len: u32) void {
     if (@atomicLoad(u32, &v3d_snap_req, .acquire) == 0) return;
     if (!hw.IS_ARMV7 or byte_len == 0 or byte_len > 8_800_000) {
@@ -1238,7 +1243,8 @@ pub fn v3dServiceSnapshotIfRequested(fb_arm: usize, byte_len: u32) void {
     const src_bus: u32 = 0x8000_0000 | (@as(u32, @intCast(fb_arm)) & 0x3FFF_FFFF);
     const dst_bus: u32 = 0xC000_0000 | @as(u32, @intCast(DMA_SNAP_ADDR));
     const cap_t = hw.nowUs();
-    if (runDmaCopy(src_bus, dst_bus, byte_len, true) != null) {
+    if (runDmaCopy(src_bus, dst_bus, byte_len, true)) |elapsed| {
+        @atomicStore(u32, &v3d_snapshot_us, elapsed, .monotonic);
         last_capture_us = cap_t;
         hw.dsb();
         @atomicStore(u32, &v3d_snap_req, 0, .release);
@@ -1601,7 +1607,7 @@ pub fn initHwEncoder(is_h264: bool, w: u32, h: u32, bitrate: u32) bool {
         req.es.height = ah;
         req.es.crop_w = @intCast(w);
         req.es.crop_h = @intCast(h);
-        req.es.fps_num = if (is_h264) 30 else 0;
+        req.es.fps_num = if (is_h264) @intCast(nominalFps(w, h)) else 0;
         req.es.fps_den = 1;
         req.es.par_num = 1;
         req.es.par_den = 1;
@@ -1632,7 +1638,7 @@ pub fn initHwEncoder(is_h264: bool, w: u32, h: u32, bitrate: u32) bool {
         req.es.height = ah;
         req.es.crop_w = @intCast(w);
         req.es.crop_h = @intCast(h);
-        req.es.fps_num = if (is_h264) 30 else 0;
+        req.es.fps_num = if (is_h264) @intCast(nominalFps(w, h)) else 0;
         req.es.fps_den = 1;
 
         out_set_rep = mmalPortInfoSet(&req) orelse {
@@ -1652,7 +1658,7 @@ pub fn initHwEncoder(is_h264: bool, w: u32, h: u32, bitrate: u32) bool {
 
     if (is_h264) {
         _ = mmalPortParamSetU32(comp, out_set_rep.port_handle, MMAL_PARAM_INLINE_HEADER, 1);
-        _ = mmalPortParamSetU32(comp, out_set_rep.port_handle, MMAL_PARAM_INTRAPERIOD, 30);
+        _ = mmalPortParamSetU32(comp, out_set_rep.port_handle, MMAL_PARAM_INTRAPERIOD, nominalFps(w, h));
         _ = mmalPortParamSetU32(comp, out_set_rep.port_handle, MMAL_PARAM_VIDEO_BIT_RATE, bitrate);
     } else {
         _ = mmalPortParamSetU32(comp, out_set_rep.port_handle, MMAL_PARAM_JPEG_Q_FACTOR, 82);
@@ -1722,7 +1728,7 @@ pub fn initHwEncoder(is_h264: bool, w: u32, h: u32, bitrate: u32) bool {
     }
 
     var in_vc = hw_enc.in_mem_handle;
-    if (hw_enc.in_bus != in_bus or in_vc == 0 or hw_enc.in_size < in_sz) {
+    if (hw_enc.in_bus != in_bus or in_vc == 0 or (hw_enc.in_size < in_sz and hw.busToArm(in_bus) != CACHED_I420_ADDR)) {
         const import_sz: u32 = if (in_bus == (0xC000_0000 | @as(u32, @intCast(CACHED_I420_ADDR)))) 4 * 1024 * 1024 else in_sz;
         in_vc = smemImport(in_bus, import_sz, "remox-in") orelse {
             hw_enc.stage = "smem_in_fail";
@@ -1988,12 +1994,15 @@ pub fn requestKeyframe() void {
 /// Thread-safe via `vchiq_lock` so Core 3 live streaming and Core 0 SSH tests never race!
 /// Copies encoded H.264 NAL units (or JPEG JFIF) into `out_dst` and returns byte count.
 pub fn encodeFrame(fb_arm: usize, fb_w: u32, fb_h: u32, fb_pitch_px: u32, out_dst: []u8) ?usize {
-    return encodeFrameEx(fb_arm, fb_w, fb_h, fb_pitch_px, out_dst, false);
+    return encodeFrameEx(fb_arm, fb_w, fb_h, fb_pitch_px, out_dst, false, null);
 }
 
-pub fn encodeFrameEx(fb_arm: usize, fb_w: u32, fb_h: u32, fb_pitch_px: u32, out_dst: []u8, force_idr: bool) ?usize {
+pub fn encodeFrameEx(fb_arm: usize, fb_w: u32, fb_h: u32, fb_pitch_px: u32, out_dst: []u8, force_idr: bool, source_epoch: ?u32) ?usize {
     acquireVchiqLock();
     defer releaseVchiqLock();
+    if (source_epoch) |epoch| {
+        if (@atomicLoad(u32, &fb_epoch, .acquire) != epoch) return null;
+    }
     if (!hw_enc.ready) return null;
     if (force_idr and hw_enc.is_h264) {
         _ = mmalPortParamSetU32(hw_enc.comp, hw_enc.out_port, MMAL_PARAM_VIDEO_REQUEST_I_FRAME, 1);
@@ -2001,10 +2010,11 @@ pub fn encodeFrameEx(fb_arm: usize, fb_w: u32, fb_h: u32, fb_pitch_px: u32, out_
     const t0 = hw.nowUs();
 
     // 1. Try ZERO-CPU VideoCore IV Hardware ISP (`ril.isp`: BGRA @ DMA_SNAP_ADDR -> I420 @ hw_enc.in_mem_handle)!
-    //    Falls back seamlessly to NEON SIMD `convertFbToI420` if resolution != 1080p or ISP unavailable.
+    // The ISP takes a 32-pixel-aligned stride and crops to the visible
+    // area. The snapshot import fits at most a padded 1920x1088 source.
     var isp_ok = false;
-    if (hw.IS_ARMV7 and hw_enc.in_is_i420 and fb_w == 1920 and fb_h == 1080 and fb_pitch_px == 1920) {
-        if (initHwIsp(1920, 1080, hw_enc.width, hw_enc.height)) {
+    if (hw.IS_ARMV7 and hw_enc.in_is_i420 and fb_w > 0 and fb_w <= 1920 and fb_h > 0 and fb_h <= 1080 and fb_pitch_px == (fb_w + 31) & ~@as(u32, 31)) {
+        if (initHwIsp(fb_w, fb_h, hw_enc.width, hw_enc.height)) {
             const snap_fb = dmaSnapshotFb(fb_arm, fb_pitch_px * 4 * fb_h, false);
             if (snap_fb == DMA_SNAP_ADDR) {
                 isp_ok = runHwIspConvert();
@@ -2038,7 +2048,7 @@ pub fn encodeFrameEx(fb_arm: usize, fb_w: u32, fb_h: u32, fb_pitch_px: u32, out_
         hw_enc.aligned_w * hw_enc.aligned_h * 4;
     const in_flags: u32 = BUF_FLAG_FRAME_END;
     submitZeroCopyBuf(hw_enc.in_port, 0x5001, hw_enc.in_mem_handle, hw_enc.in_size, in_len, in_flags, hw_enc.pts_us);
-    hw_enc.pts_us += 33_333;
+    hw_enc.pts_us += 1_000_000 / nominalFps(hw_enc.width, hw_enc.height);
 
     // 4. Collect BUFFER_TO_HOST replies (accumulate SPS/PPS CONFIG + IDR/P-frame into out_dst!)
     var in_returned = false;
@@ -2072,8 +2082,17 @@ pub fn encodeFrameEx(fb_arm: usize, fb_w: u32, fb_h: u32, fb_pitch_px: u32, out_
                     @memcpy(out_dst[total_out .. total_out + ilen], bm.short_data[0..ilen]);
                     total_out += ilen;
                 } else if (len > 0 and total_out + len <= out_dst.len and off + len <= hw_enc.out_size) {
+                    // The MMAL output sits in uncached GPU memory. Read
+                    // aligned words instead of paying a bus trip per byte.
                     const src: [*]const volatile u8 = @ptrFromInt(hw_enc.out_arm + off);
-                    for (0..len) |i| out_dst[total_out + i] = src[i];
+                    var copied: usize = 0;
+                    if ((hw_enc.out_arm + off) % 4 == 0) {
+                        const words: [*]const volatile u32 = @ptrCast(@alignCast(src));
+                        while (len - copied >= 4) : (copied += 4) {
+                            std.mem.writeInt(u32, out_dst[total_out + copied ..][0..4], words[copied / 4], .little);
+                        }
+                    }
+                    while (copied < len) : (copied += 1) out_dst[total_out + copied] = src[copied];
                     total_out += len;
                 }
                 if ((last_flags & 0x400) != 0) {
@@ -2124,6 +2143,7 @@ pub fn encodeFrameEx(fb_arm: usize, fb_w: u32, fb_h: u32, fb_pitch_px: u32, out_
         }
     }
 
+    if (isp_ok) hw_enc.isp_frames +%= 1 else hw_enc.cpu_frames +%= 1;
     hw_enc.frames_encoded +%= 1;
     hw_enc.last_bytes = @intCast(total_out);
     const t_end = hw.nowUs();

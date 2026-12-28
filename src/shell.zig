@@ -83,6 +83,8 @@ pub fn execute(cmdline: []const u8, ctx: *const ShellCtx, out: []u8) ShellResult
             "  ps / trace        - 4-core SMP process table & OSDI '26 kSTEP trace\r\n" ++
             "  tune <ms|prio|fair> - OSDI '26 Xkernel live scheduler tuning\r\n" ++
             "  apps / run <name> / kill <pid> - Manage isolated USR-mode .rapp apps\r\n" ++
+            "  hardware         - CPU, protection, GPU and codec counters\r\n" ++
+            "  gollum [0..3]     - PL2 samples and last faults\r\n" ++
             "  quorum / sincity  - The Foundation 4-Core Quorum Matrix & Sin City Tribunal\r\n" ++
             "  hyp / hyp-test / s2-test - EL2 HYP + LPAE Stage-2 VTTBR hardware wall proofs!\r\n" ++
             "  exploit / wcet-test - Test hardware MMU Data Abort & CNTP WCET Sin City banishment!\r\n" ++
@@ -122,7 +124,8 @@ pub fn execute(cmdline: []const u8, ctx: *const ShellCtx, out: []u8) ShellResult
             "REMOX 1.5.0 remox.local ARMv7 Cortex-A7 @ {d}MHz ({d} cores) IPv4={d}.{d}.{d}.{d} IPv6={s} uptime={d}s\n",
             .{
                 ctx.arm_mhz, smp.online_core_count,
-                ctx.ip4[0],  ctx.ip4[1],  ctx.ip4[2], ctx.ip4[3],
+                ctx.ip4[0],  ctx.ip4[1],
+                ctx.ip4[2],  ctx.ip4[3],
                 v6_str,      hw.nowUs() / 1_000_000,
             },
         ) catch out[0..0];
@@ -168,7 +171,7 @@ pub fn execute(cmdline: []const u8, ctx: *const ShellCtx, out: []u8) ShellResult
         const ok = remoxfs.writeFile(fname, body, .text, "ssh-shell");
         if (!ok) return .{ .text = copyOut(out, "REMOXFS write failed (formatted?)\n") };
         const s = std.fmt.bufPrint(out, "Committed '{s}' ({d} B, txg=#{d}, CRC32 verified)\n", .{
-            fname, body.len, remoxfs.fs.sb.txg,
+            fname, body.len, remoxfs.currentTxg(),
         }) catch out[0..0];
         return .{ .text = s };
     }
@@ -181,7 +184,8 @@ pub fn execute(cmdline: []const u8, ctx: *const ShellCtx, out: []u8) ShellResult
 
     if (std.mem.eql(u8, cmd, "exploit")) {
         const pid = app_loader.launchRogueExploitTest();
-        const s = std.fmt.bufPrint(out, "Spawned rogue_exploit (PID {d}) in ARMv7 USR/Domain 8 -> targeting kernel 0x00008000!\nCheck `ps` or `log` for hardware MMU Data Abort trap!\n", .{pid}) catch out[0..0];
+        if (pid == 0) return .{ .text = copyOut(out, "Could not load or launch bin/rogue_exploit.rapp\n") };
+        const s = std.fmt.bufPrint(out, "Spawned rogue_exploit (PID {d}) in ARMv7 USR -> targeting kernel 0x00008000!\nCheck `ps` or `log` for hardware MMU Data Abort trap!\n", .{pid}) catch out[0..0];
         return .{ .text = s };
     }
 
@@ -211,16 +215,16 @@ pub fn execute(cmdline: []const u8, ctx: *const ShellCtx, out: []u8) ShellResult
 
     if (std.mem.eql(u8, cmd, "tune")) {
         if (std.mem.eql(u8, rest, "fair") or std.mem.eql(u8, rest, "fair_rr")) {
-            sched.sched_policy = 1;
+            sched.setFair(true);
         } else if (std.mem.eql(u8, rest, "prio") or std.mem.eql(u8, rest, "prio_rr")) {
-            sched.sched_policy = 0;
+            sched.setFair(false);
         } else if (std.fmt.parseInt(u32, rest, 10)) |ms| {
             smp.setQuantumMs(ms);
         } else |_| {
             return .{ .text = copyOut(out, "Usage: tune <1..50 | prio | fair>\n") };
         }
         const s = std.fmt.bufPrint(out, "Xkernel tuned: quantum={d}ms policy={s}\n", .{
-            smp.quantum_ms, if (sched.sched_policy == 1) "fair_rr" else "prio_rr",
+            smp.quantum_ms, if (sched.isFair()) "fair_rr" else "prio_rr",
         }) catch out[0..0];
         return .{ .text = s };
     }
@@ -266,6 +270,12 @@ pub fn execute(cmdline: []const u8, ctx: *const ShellCtx, out: []u8) ShellResult
         return .{ .text = vchiq.formatInfo(out) };
     }
 
+    if (std.mem.eql(u8, cmd, "hardware")) return .{ .text = @import("board_status.zig").format(out) };
+    if (std.mem.eql(u8, cmd, "gollum")) {
+        const core: ?u2 = if (rest.len == 0) null else std.fmt.parseInt(u2, rest, 10) catch return .{ .text = copyOut(out, "gollum [0..3]\n") };
+        return .{ .text = @import("gollum.zig").formatStatus(out, core) };
+    }
+
     if (std.mem.eql(u8, cmd, "quorum") or std.mem.eql(u8, cmd, "foundation")) {
         return .{ .text = foundation.formatQuorum(out) };
     }
@@ -288,8 +298,8 @@ pub fn execute(cmdline: []const u8, ctx: *const ShellCtx, out: []u8) ShellResult
 
     if (std.mem.eql(u8, cmd, "wcet-test")) {
         const pid = app_loader.launchWcetHogTest();
-        if (pid == 0) return .{ .text = copyOut(out, "Failed to spawn wcet_hog (process table full)\n") };
-        const s = std.fmt.bufPrint(out, "Spawned rogue USR CPU hog (PID {d}, USR/D7, 50ms hardware CNTP fuse) -> watch `sincity`!\n", .{pid}) catch out[0..0];
+        if (pid == 0) return .{ .text = copyOut(out, "Could not load or launch bin/wcet_hog.rapp\n") };
+        const s = std.fmt.bufPrint(out, "Spawned rogue USR CPU hog (PID {d}, USR, 50ms hardware CNTP fuse) -> watch `sincity`!\n", .{pid}) catch out[0..0];
         return .{ .text = s };
     }
 
@@ -326,6 +336,7 @@ pub fn execute(cmdline: []const u8, ctx: *const ShellCtx, out: []u8) ShellResult
     }
 
     if (std.mem.eql(u8, cmd, "fs-scrub")) {
+        if (remoxfs.live != null and std.mem.eql(u8, rest, "start")) return .{ .text = remoxfs.scrubV3(out, true) };
         return .{ .text = remoxfs.scrub(out) };
     }
 

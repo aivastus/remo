@@ -4,6 +4,7 @@ const std = @import("std");
 const hw = @import("hw.zig");
 const usb_eth = @import("usb_eth.zig");
 const hotload = @import("hotload.zig");
+const delta = @import("kernel_delta.zig");
 const log_mod = @import("log.zig");
 const sched = @import("sched.zig");
 const smp = @import("smp.zig");
@@ -11,6 +12,8 @@ const app_loader = @import("app_loader.zig");
 const js_runtime = @import("js_runtime.zig");
 const mailbox = @import("mailbox.zig");
 const fat32 = @import("fat32.zig");
+const v3d = @import("v3d.zig");
+const bulk = @import("fs_transfer.zig");
 const remoxfs = @import("remoxfs.zig");
 const lz4 = @import("lz4.zig");
 const ipv6 = @import("ipv6.zig");
@@ -73,11 +76,14 @@ pub const LiveStats = struct {
     fb_virt_height: u32 = 0,
     fb_pitch: u32 = 0,
     stage_label: []const u8 = "",
+    desktop: bool = false,
 };
 
 pub const UploadState = struct {
     active: bool = false,
     is_lz4: bool = false,
+    base_size: u32 = 0,
+    target_digest: [32]u8 = @splat(0),
     total_size: u32 = 0, // Wire payload size (compressed if is_lz4)
     expected_crc: u32 = 0, // Wire CRC32
     raw_size: u32 = 0, // Decompressed final kernel size (when is_lz4)
@@ -93,6 +99,12 @@ pub const DhcpState = enum {
     request_sent,
     bound,
 };
+
+/// Start SSH only after the v3 volume is mounted. A damaged host
+/// identity leaves SSH off and does not cause silent reprovisioning.
+pub fn startSsh() void {
+    ssh_srv.init() catch |err| log_mod.logFmt("SSH disabled ({s})", .{@errorName(err)});
+}
 
 pub const NetStack = struct {
     eth: usb_eth.UsbEth = .{},
@@ -119,6 +131,7 @@ pub const NetStack = struct {
 
     pub fn init(self: *NetStack, max_dhcp_wait_ms: u32) bool {
         self.* = .{};
+        @import("entropy.zig").init();
         if (!self.eth.init()) return false;
 
         // Derive unique DHCP XID from MAC + initialize IPv6 EUI-64 & SSH-2 Ed25519 Host Key!
@@ -126,7 +139,6 @@ pub const NetStack = struct {
         self.v6.init(self.eth.mac);
         tcp_stack.init();
         http_srv = .{};
-        ssh_srv.init(self.eth.mac);
 
         // Start DHCP handshake and wait briefly during boot so IP prints on screen
         self.sendDhcp(1); // DHCPDISCOVER
@@ -355,14 +367,14 @@ pub const NetStack = struct {
             buf,
             "ip={d}.{d}.{d}.{d} mac={X:0>2}:{X:0>2}:{X:0>2}:{X:0>2}:{X:0>2}:{X:0>2} arm={d} fps={d}.{d} ren_us={d} blt_us={d} vbl={d} sync={X:0>4} hdmi={s} ch={d} wide={d} hud={d} pause={d} tc={d} cal={d},{d},{d},{d} vis={d}x{d} stage={s}",
             .{
-                self.ip[0],                           self.ip[1],                           self.ip[2],                           self.ip[3],
-                self.eth.mac[0],                      self.eth.mac[1],                      self.eth.mac[2],                      self.eth.mac[3],
-                self.eth.mac[4],                      self.eth.mac[5],                      stats.arm_mhz,                        stats.fps_x10 / 10,
-                stats.fps_x10 % 10,                   stats.ren_us,                         stats.blt_us,                         stats.vbl,
-                stats.sync_word,                      stats.hdmi_status,                    stats.hdmi_chunks,                    @as(u8, @intFromBool(stats.wide_on)),
-                @as(u8, @intFromBool(stats.hud_on)),  @as(u8, @intFromBool(stats.paused)),  @as(u8, @intFromBool(stats.testcard_on)),
-                stats.cal_left,                       stats.cal_right,                      stats.cal_top,                        stats.cal_bottom,
-                stats.cal_vis_w,                      stats.cal_vis_h,                      stats.stage_label,
+                self.ip[0],                          self.ip[1],                          self.ip[2],                               self.ip[3],
+                self.eth.mac[0],                     self.eth.mac[1],                     self.eth.mac[2],                          self.eth.mac[3],
+                self.eth.mac[4],                     self.eth.mac[5],                     stats.arm_mhz,                            stats.fps_x10 / 10,
+                stats.fps_x10 % 10,                  stats.ren_us,                        stats.blt_us,                             stats.vbl,
+                stats.sync_word,                     stats.hdmi_status,                   stats.hdmi_chunks,                        @as(u8, @intFromBool(stats.wide_on)),
+                @as(u8, @intFromBool(stats.hud_on)), @as(u8, @intFromBool(stats.paused)), @as(u8, @intFromBool(stats.testcard_on)), stats.cal_left,
+                stats.cal_right,                     stats.cal_top,                       stats.cal_bottom,                         stats.cal_vis_w,
+                stats.cal_vis_h,                     stats.stage_label,
             },
         ) catch buf[0..0];
     }
@@ -480,6 +492,35 @@ pub const NetStack = struct {
             0x08 => {
                 // SET_APP <0=desktop, 1=nexus7, 2=testcard, 3=js, 4=rex, 5=v3d>
                 if (body.len < 1) return .none;
+                if (bulk.busy()) {
+                    reply[4] = 0x88;
+                    reply[7] = 1;
+                    @memcpy(reply[8..12], "Busy");
+                    self.sendUdp(src_mac, self.ip, src_ip, REMO_UDP_PORT, src_port, reply[0..12]);
+                    return .none;
+                }
+                // Modes 8..10 request a display lease for a disk process.
+                if (body[0] >= 8 and body[0] <= 10) {
+                    const uhd = @import("uhd.zig");
+                    if ((!stats.desktop and !uhd.active) or body.len < 3 or !uhd.prepare(body[2..], body[1])) {
+                        reply[4] = 0x88;
+                        reply[7] = 1;
+                        const msg = "Select desktop and supply a .rapp path";
+                        @memcpy(reply[8..][0..msg.len], msg);
+                        self.sendUdp(src_mac, self.ip, src_ip, REMO_UDP_PORT, src_port, reply[0 .. 8 + msg.len]);
+                        return .none;
+                    }
+                }
+                if ((body[0] == 6 or body[0] == 7) and stats.desktop) {
+                    v3d.loadProgram(v3d.default_program) catch |err| {
+                        reply[4] = 0x88;
+                        reply[7] = 1;
+                        const msg = @errorName(err);
+                        @memcpy(reply[8..][0..msg.len], msg);
+                        self.sendUdp(src_mac, self.ip, src_ip, REMO_UDP_PORT, src_port, reply[0 .. 8 + msg.len]);
+                        return .none;
+                    };
+                }
                 reply[4] = 0x88;
                 reply[8] = body[0];
                 self.sendUdp(src_mac, self.ip, src_ip, REMO_UDP_PORT, src_port, reply[0..9]);
@@ -561,7 +602,7 @@ pub const NetStack = struct {
                 self.sendUdp(src_mac, self.ip, src_ip, REMO_UDP_PORT, src_port, reply[0..12]);
                 return .none;
             },
-            0x14 => {
+            0x14, 0x15 => {
                 // UPLOAD_BEGIN_LZ4 <comp_size:u32> <comp_crc:u32> <raw_size:u32> <raw_crc:u32>
                 // Express LZ4-compressed hot-swap (~2.5x smaller wire payload, ~5ms decompress!)
                 if (body.len < 16) return .none;
@@ -574,9 +615,24 @@ pub const NetStack = struct {
                     self.sendUdp(src_mac, self.ip, src_ip, REMO_UDP_PORT, src_port, reply[0..8]);
                     return .none;
                 }
+                // Delta uploads additionally carry base length and both SHA-256 digests.
+                var base_size: u32 = 0;
+                if (cmd == 0x15) {
+                    if (body.len != 84) return .none;
+                    base_size = std.mem.readInt(u32, body[16..20], .little);
+                    if (!hw.IS_ARMV7 or !stats.desktop or base_size == 0 or base_size > hotload.MAX_IMAGE_SIZE or
+                        !delta.matches(hotload.stageSlice(base_size), body[20..52]))
+                    {
+                        reply[4] = 0x9F;
+                        self.sendUdp(src_mac, self.ip, src_ip, REMO_UDP_PORT, src_port, reply[0..8]);
+                        return .none;
+                    }
+                }
                 self.upload = .{
                     .active = true,
                     .is_lz4 = true,
+                    .base_size = base_size,
+                    .target_digest = if (base_size != 0) body[52..84].* else @splat(0),
                     .total_size = comp_size,
                     .expected_crc = comp_crc,
                     .raw_size = raw_size,
@@ -585,7 +641,7 @@ pub const NetStack = struct {
                     .chunks_rx = 0,
                     .last_rx_us = hw.nowUs(),
                 };
-                reply[4] = 0x94;
+                reply[4] = if (base_size != 0) 0x95 else 0x94;
                 std.mem.writeInt(u32, reply[8..12], comp_size, .little);
                 self.sendUdp(src_mac, self.ip, src_ip, REMO_UDP_PORT, src_port, reply[0..12]);
                 return .none;
@@ -629,7 +685,9 @@ pub const NetStack = struct {
                 var final_sz: usize = self.upload.total_size;
                 var final_crc: u32 = actual_wire_crc;
                 if (self.upload.is_lz4) {
-                    const raw_dst = hotload.stageSlice(self.upload.raw_size);
+                    const patch = self.upload.base_size != 0;
+                    const destination = hotload.stageSlice(self.upload.raw_size);
+                    const raw_dst = if (patch) hotload.deltaScratch(self.upload.raw_size) else destination;
                     const dec_len = lz4.decompress(wire_buf, raw_dst) orelse {
                         reply[4] = 0x9F;
                         std.mem.writeInt(u32, reply[8..12], 0xBAD0_1240, .little);
@@ -637,14 +695,16 @@ pub const NetStack = struct {
                         self.upload.active = false;
                         return .none;
                     };
+                    const valid = !patch or (dec_len == raw_dst.len and delta.restore(hotload.stageSlice(self.upload.base_size), raw_dst, &self.upload.target_digest));
                     final_crc = hotload.crc32(raw_dst[0..dec_len]);
-                    if (dec_len != self.upload.raw_size or final_crc != self.upload.raw_crc) {
+                    if (!valid or dec_len != self.upload.raw_size or final_crc != self.upload.raw_crc) {
                         reply[4] = 0x9F;
                         std.mem.writeInt(u32, reply[8..12], final_crc, .little);
                         self.sendUdp(src_mac, self.ip, src_ip, REMO_UDP_PORT, src_port, reply[0..12]);
                         self.upload.active = false;
                         return .none;
                     }
+                    if (patch) @memcpy(destination, raw_dst);
                     final_sz = dec_len;
                 }
                 reply[4] = 0x92;
@@ -773,10 +833,10 @@ pub const NetStack = struct {
                     const knob = body[0];
                     const val = body[1];
                     if (knob == 1) smp.setQuantumMs(val);
-                    if (knob == 2) sched.sched_policy = if (val != 0) 1 else 0;
+                    if (knob == 2) sched.setFair(val != 0);
                 }
                 const txt = std.fmt.bufPrint(reply[8..], "Xkernel tuned: quantum={d}ms policy={s}\n", .{
-                    smp.quantum_ms, if (sched.sched_policy == 1) "fair_rr" else "prio_rr",
+                    smp.quantum_ms, if (sched.isFair()) "fair_rr" else "prio_rr",
                 }) catch reply[8..8];
                 self.sendUdp(src_mac, self.ip, src_ip, REMO_UDP_PORT, src_port, reply[0 .. 8 + txt.len]);
                 return .none;
@@ -807,6 +867,17 @@ pub const NetStack = struct {
                 }
                 const txt = mailbox.formatDisplayRegs(reply[8..]);
                 self.sendUdp(src_mac, self.ip, src_ip, REMO_UDP_PORT, src_port, reply[0 .. 8 + txt.len]);
+                return .none;
+            },
+            bulk.migrate...bulk.hardware => {
+                reply[4] = cmd | 0x80;
+                const len = bulk.handle(cmd, body, reply[8..], stats.desktop) catch |err| blk: {
+                    reply[7] = 1;
+                    const text = @errorName(err);
+                    @memcpy(reply[8..][0..text.len], text);
+                    break :blk text.len;
+                };
+                if (cmd != bulk.data) self.sendUdp(src_mac, self.ip, src_ip, REMO_UDP_PORT, src_port, reply[0 .. 8 + len]);
                 return .none;
             },
             0x30 => {
@@ -906,10 +977,8 @@ pub const NetStack = struct {
                     self.sendUdp(src_mac, self.ip, src_ip, REMO_UDP_PORT, src_port, reply[0..13]);
                     return .none;
                 }
-                multikernel.disarmCore0Watchdog();
                 const ok = fat32.writeFile(body, staged);
                 multikernel.beat(0);
-                multikernel.armCore0Watchdog();
                 reply[4] = 0xB5;
                 reply[8] = if (ok) 1 else 0;
                 std.mem.writeInt(u32, reply[9..13], actual_crc, .little);
@@ -987,7 +1056,7 @@ pub const NetStack = struct {
                 const ok = remoxfs.writeFile(body[1..], staged, kind, "remo-net");
                 reply[4] = 0xB9;
                 reply[8] = if (ok) 1 else 0;
-                std.mem.writeInt(u32, reply[9..13], @truncate(remoxfs.fs.sb.txg), .little);
+                std.mem.writeInt(u32, reply[9..13], @truncate(remoxfs.currentTxg()), .little);
                 self.sendUdp(src_mac, self.ip, src_ip, REMO_UDP_PORT, src_port, reply[0..13]);
                 return .none;
             },
@@ -1000,6 +1069,24 @@ pub const NetStack = struct {
                 return .none;
             },
             0x3B => {
+                if (std.mem.endsWith(u8, body, ".prg")) {
+                    reply[4] = 0xBB;
+                    if (!stats.desktop or bulk.busy()) {
+                        reply[7] = 1;
+                        self.sendUdp(src_mac, self.ip, src_ip, REMO_UDP_PORT, src_port, reply[0..8]);
+                        return .none;
+                    }
+                    v3d.loadProgram(body) catch |err| {
+                        reply[7] = 1;
+                        const msg = @errorName(err);
+                        @memcpy(reply[8..][0..msg.len], msg);
+                        self.sendUdp(src_mac, self.ip, src_ip, REMO_UDP_PORT, src_port, reply[0 .. 8 + msg.len]);
+                        return .none;
+                    };
+                    reply[8] = 6;
+                    self.sendUdp(src_mac, self.ip, src_ip, REMO_UDP_PORT, src_port, reply[0..9]);
+                    return .{ .set_app = 6 };
+                }
                 // RFS_RUN <name...> -> Load persistent .rapp from REMOXFS & spawn on SMP Cores 1..3!
                 const stage = fat32.stageSlice(app_loader.MAX_APP_SIZE);
                 var pid: u32 = 0;

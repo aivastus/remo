@@ -1,38 +1,29 @@
-//! REMOX v3.0 "THE FOUNDATION" — Hardware-Enforced 4-Core Avionics Fly-By-Wire Quorum Matrix & Sin City Tribunal!
-//!
-//! Architecture:
-//!   1. THE FOUNDATION (Immutable Survival Tier):
-//!      - 4 Single-Writer, Multi-Reader (SWMR) cache-line-isolated mailboxes (`g_mailboxes[4]`, exact 64B each!)
-//!      - Real 64-bit ARMv7 Generic Physical Counter (`CNTPCT` @ 19.2 MHz) monotonic timestamps
-//!      - Castagnoli CRC32C integrity digest verified by every peer on every minor frame
-//!      - Byzantine 4-Core Quorum Voter: UNANIMOUS (4/4) -> MAJORITY (3/4) -> TMR DEGRADED (2/3) -> FAIL-SAFE
-//!      - Hardware-coupled BCM2836 `PM_WDOG` silicon watchdog: ONLY fed while Foundation Quorum holds!
-//!   2. THE MATRIX & SIN CITY (Ruthless Enforcement Tier):
-//!      - Every USR-mode (EL0) process runs in an isolated ARMv7 MMU Domain (`DACR`) with a hardware `CNTP` WCET fuse.
-//!      - Any process that triggers an MMU fault, illegal instruction, or exceeds its microsecond WCET budget
-//!        is permanently banished to SIN CITY: its CPU context & 1 MB sandbox RAM are zeroed, its crime is logged
-//!        into the immutable Sin City Tribunal Ring, and its slot is permanently sealed `.sin_city`!
+//! Foundation per-core progress mailboxes. Core 3 checks fresh, intact
+//! observations before renewing the hardware watchdog. CRC32C detects
+//! accidental damage. These are health reports, not consensus on program state.
 
 const std = @import("std");
 const hw = @import("hw.zig");
 const smp = @import("smp.zig");
 const hyp_el2 = @import("hyp_el2.zig");
 
-pub const MAX_CORES: usize = 4;
-pub const MAX_FAULT_STRIKES: u32 = 3;
+const policy = @import("foundation_policy.zig");
+pub const MAX_CORES: usize = policy.cores;
+pub const MAX_FAULT_STRIKES: u32 = policy.strikes_to_quarantine;
 pub const SIN_CITY_CAP: usize = 16;
 
 /// Single-Writer, Multi-Reader (SWMR) Quorum Mailbox — STRICTLY 64 bytes (1 Cortex-A7 L1 cache line!).
 /// Core N is the sole writer to `g_mailboxes[N]`; peer cores read after `dmb ish` with ZERO lock contention!
 pub const FoundationMailbox = extern struct {
-    frame_seq: u64 = 0, // Monotonic minor-frame sequence (written LAST after dmb ish to commit!)
+    frame_seq: u64 = 0, // Monotonic publication sequence
     commit_tick: u64 = 0, // Hardware 19.2 MHz CNTPCT 64-bit counter at vote commit
     core_status: u32 = 0, // 0 = HEALTHY, non-zero = self-check / fault code
     wcet_us: u32 = 0, // Last minor-frame execution time (us)
     telemetry_vec: [6]i32 = .{ 0, 0, 0, 0, 0, 0 }, // Fixed-point health & subsystem vector
     sin_city_strikes: u32 = 0, // Cumulative Sin City banishments observed on this core
-    crc32c: u32 = 0, // Castagnoli CRC32C over (frame_seq, core_status, wcet_us, telemetry_vec)
-    _pad: [8]u8 = @splat(0),
+    crc32c: u32 = 0, // Castagnoli CRC32C over all fields preceding this word
+    generation: u32 = 0, // Odd during a publication, even once complete.
+    _pad: u32 = 0,
 };
 
 comptime {
@@ -41,23 +32,7 @@ comptime {
     }
 }
 
-pub const QuorumVerdict = enum(u32) {
-    booting = 0,
-    unanimous_4_of_4 = 1,
-    majority_3_of_4 = 2,
-    tmr_degraded_2_of_3 = 3,
-    fail_safe_quorum_loss = 4,
-
-    pub fn label(self: QuorumVerdict) []const u8 {
-        return switch (self) {
-            .booting => "BOOTING",
-            .unanimous_4_of_4 => "4/4 UNANIMOUS",
-            .majority_3_of_4 => "3/4 MAJORITY",
-            .tmr_degraded_2_of_3 => "2/3 TMR DEGRADED",
-            .fail_safe_quorum_loss => "FAIL-SAFE LOSS!",
-        };
-    }
-};
+pub const QuorumVerdict = policy.Verdict;
 
 pub const SinCityCrime = enum(u8) {
     none = 0,
@@ -104,15 +79,14 @@ pub const SinCityRecord = struct {
 pub var g_mailboxes: [MAX_CORES]FoundationMailbox align(256) linksection(".foundation_vault.ro") = @splat(.{});
 
 // Quorum Voter Telemetry (owned by Foundation Arbiter on Core 3, read atomically by all cores!)
-pub var quorum_verdict: u32 align(32) = @intFromEnum(QuorumVerdict.booting);
-pub var quorum_rounds: u32 align(32) = 0;
-pub var quorum_agree_count: u32 align(32) = 0;
-pub var quorum_healthy_mask: u32 align(32) = 0;
-pub var strike_count: [MAX_CORES]u32 align(32) = .{ 0, 0, 0, 0 };
-pub var quarantined: [MAX_CORES]u32 align(32) = .{ 0, 0, 0, 0 };
-pub var resurrections: [MAX_CORES]u32 align(32) = .{ 0, 0, 0, 0 };
-var last_seen_seq: [MAX_CORES]u64 = .{ 0, 0, 0, 0 };
-var last_progress_tick: [MAX_CORES]u64 = .{ 0, 0, 0, 0 };
+pub var quorum_verdict: u32 align(32) linksection(".foundation_vault.ro") = @backingInt(QuorumVerdict.forming);
+pub var quorum_rounds: u32 align(32) linksection(".foundation_vault.ro") = 0;
+pub var quorum_agree_count: u32 align(32) linksection(".foundation_vault.ro") = 0;
+pub var quorum_healthy_mask: u32 align(32) linksection(".foundation_vault.ro") = 0;
+pub var strike_count: [MAX_CORES]u32 align(32) linksection(".foundation_vault.ro") = .{ 0, 0, 0, 0 };
+pub var quarantined: [MAX_CORES]u32 align(32) linksection(".foundation_vault.ro") = .{ 0, 0, 0, 0 };
+pub var resurrections: [MAX_CORES]u32 align(32) linksection(".foundation_vault.ro") = .{ 0, 0, 0, 0 };
+var progress: [MAX_CORES]policy.Progress linksection(".foundation_vault.ro") = @splat(.{});
 
 // Sin City Tribunal Ring Buffer (protected by spinlock; counter in .dma_uncached for EL2 HYP reads!)
 var sin_lock: smp.SpinLock = .{};
@@ -137,47 +111,17 @@ pub inline fn cntpctFreqHz() u64 {
     return if (hw.IS_ARMV7) @as(u64, smp.timer_freq_hz) else 1_000_000;
 }
 
-/// Castagnoli CRC32C (polynomial 0x82F63B78) — bit-identical to ARMv8 hardware `crc32cx`/`crc32cw`!
-pub fn crc32c(data: []const u8) u32 {
-    var crc: u32 = 0xFFFF_FFFF;
-    for (data) |b| {
-        crc ^= b;
-        var bit: u4 = 0;
-        while (bit < 8) : (bit += 1) {
-            if ((crc & 1) != 0) {
-                crc = (crc >> 1) ^ 0x82F6_3B78;
-            } else {
-                crc >>= 1;
-            }
-        }
-    }
-    return ~crc;
-}
+const report_crc = @import("mailbox_crc.zig");
+pub const crc32c = report_crc.hash;
+const crc32cFeedU32 = report_crc.word;
 
-inline fn crc32cFeedU32(crc_in: u32, word: u32) u32 {
-    var crc = crc_in;
-    var w = word;
-    var i: u32 = 0;
-    while (i < 4) : (i += 1) {
-        crc ^= w & 0xFF;
-        w >>= 8;
-        var bit: u32 = 0;
-        while (bit < 8) : (bit += 1) {
-            if ((crc & 1) != 0) {
-                crc = (crc >> 1) ^ 0x82F6_3B78;
-            } else {
-                crc >>= 1;
-            }
-        }
-    }
-    return crc;
-}
-
-/// Strictly aligned pure-register Castagnoli CRC32C (Strongly-Ordered EL2 HYP safe, zero stack array!).
-fn computeMailboxCrcFields(seq: u64, status: u32, wcet_us: u32, vec: [6]i32) u32 {
+fn computeMailboxCrcFields(seq: u64, tick: u64, sins: u32, status: u32, wcet_us: u32, vec: *const [6]i32) u32 {
     var crc: u32 = 0xFFFF_FFFF;
     crc = crc32cFeedU32(crc, @truncate(seq));
     crc = crc32cFeedU32(crc, @truncate(seq >> 32));
+    crc = crc32cFeedU32(crc, @truncate(tick));
+    crc = crc32cFeedU32(crc, @truncate(tick >> 32));
+    crc = crc32cFeedU32(crc, sins);
     crc = crc32cFeedU32(crc, status);
     crc = crc32cFeedU32(crc, wcet_us);
     for (0..6) |i| {
@@ -187,21 +131,20 @@ fn computeMailboxCrcFields(seq: u64, status: u32, wcet_us: u32, vec: [6]i32) u32
 }
 
 fn computeMailboxCrc(mb: *const FoundationMailbox, seq: u64) u32 {
-    return computeMailboxCrcFields(seq, mb.core_status, mb.wcet_us, mb.telemetry_vec);
+    return computeMailboxCrcFields(seq, mb.commit_tick, mb.sin_city_strikes, mb.core_status, mb.wcet_us, &mb.telemetry_vec);
 }
 
 pub fn init() void {
     const now = readCntpct();
-    const s2_locked = hyp_el2.isStage2Active();
+    if (hyp_el2.isStage2Active()) return;
     for (0..MAX_CORES) |c| {
-        if (!s2_locked) g_mailboxes[c] = .{};
+        g_mailboxes[c] = .{};
         strike_count[c] = 0;
         quarantined[c] = 0;
         resurrections[c] = 0;
-        last_seen_seq[c] = 0;
-        last_progress_tick[c] = now;
+        progress[c] = .{ .tick = now };
     }
-    @atomicStore(u32, &quorum_verdict, @intFromEnum(QuorumVerdict.booting), .release);
+    @atomicStore(u32, &quorum_verdict, @backingInt(QuorumVerdict.forming), .release);
     @atomicStore(u32, &quorum_rounds, 0, .release);
     @atomicStore(u32, &quorum_agree_count, 0, .release);
     @atomicStore(u32, &quorum_healthy_mask, 0, .release);
@@ -209,10 +152,10 @@ pub fn init() void {
     hw.dsb();
 }
 
-/// Directly commit Core `core_id`'s signed minor-frame vote into its `.dma_uncached` 64B SWMR mailbox.
+/// Directly commit Core `core_id`'s checksummed minor-frame vote into its `.dma_uncached` 64B SWMR mailbox.
 /// Called inside EL2 HYP mode by `HVC #0xF00D` (or directly in SVC fallback when HYP is inactive).
 /// Strictly 32-bit aligned, zero NEON, zero locks!
-pub fn publishVoteFromHyp(core_id: usize, status: u32, wcet_us: u32, vec: [6]i32) void {
+pub fn publishVoteFromHyp(core_id: usize, status: u32, wcet_us: u32, vec: *const [6]i32) void {
     if (core_id >= MAX_CORES) return;
     const mb = &g_mailboxes[core_id];
     const words: [*]volatile u32 = @ptrCast(mb);
@@ -220,7 +163,10 @@ pub fn publishVoteFromHyp(core_id: usize, status: u32, wcet_us: u32, vec: [6]i32
     const next_seq: u64 = cur_seq +% 1;
     const tick: u64 = readCntpct();
     const sins: u32 = @as(*const volatile u32, &sin_city_total).*;
-    const digest: u32 = computeMailboxCrcFields(next_seq, status, wcet_us, vec);
+    const digest: u32 = computeMailboxCrcFields(next_seq, tick, sins, status, wcet_us, vec);
+    const gen = words[guard_word] | 1;
+    words[guard_word] = gen;
+    hw.dmb();
 
     words[2] = @truncate(tick); // commit_tick lo
     words[3] = @truncate(tick >> 32); // commit_tick hi
@@ -238,9 +184,11 @@ pub fn publishVoteFromHyp(core_id: usize, status: u32, wcet_us: u32, vec: [6]i32
     words[1] = @truncate(next_seq >> 32);
     words[0] = @truncate(next_seq);
     hw.dmb();
+    words[guard_word] = gen +% 1;
+    hw.dmb();
 }
 
-/// Called exclusively by Core `core_id` to publish its signed minor-frame vote into its private 64B SWMR mailbox!
+/// Called exclusively by Core `core_id` to publish its checksummed minor-frame vote into its private 64B SWMR mailbox!
 /// When real ARMv7 EL2 HYP mode is active, routes through `HVC #0xF00D` + hardware `ATS1CPR` zero-trust validation!
 pub fn publishVote(core_id: usize, status: u32, wcet_us: u32, vec: [6]i32) void {
     if (core_id >= MAX_CORES) return;
@@ -250,88 +198,175 @@ pub fn publishVote(core_id: usize, status: u32, wcet_us: u32, vec: [6]i32) void 
             .wcet_us = wcet_us,
             .vec = vec,
         };
-        if (hyp_el2.callHvcVote(@intCast(core_id), &req) == 0) return;
+        // A rejected vote must never fall back to writing a sealed page at EL1.
+        _ = hyp_el2.callHvcVote(@intCast(core_id), &req);
+        return;
     }
-    publishVoteFromHyp(core_id, status, wcet_us, vec);
+    publishVoteFromHyp(core_id, status, wcet_us, &vec);
+    if (hw.IS_ARMV7) supervisorTick(core_id);
 }
 
-/// Evaluate 4-Core Byzantine Avionics Quorum (run by Core 3 Foundation Arbiter every minor frame!).
-/// Returns true when Quorum holds (4/4, 3/4, or 2/3 TMR) so BCM2836 PM_WDOG may be fed!
-pub fn evaluateQuorum() bool {
-    hw.dmb();
-    const now = readCntpct();
-    const stale_limit: u64 = cntpctFreqHz() * 3; // 3.0 seconds hard silence deadline
+const guard_word = @offsetOf(FoundationMailbox, "generation") / @sizeOf(u32);
+const max_read_attempts = 3;
+fn sample(c: usize) ?FoundationMailbox {
+    var copy: FoundationMailbox = .{};
+    return if (readReport(c, &copy)) copy else null;
+}
+// Pass an output pointer. Returning an optional 64-byte structure by
+// value makes LLVM use NEON on the Hyp stack, corrupting guest registers.
+fn readReport(c: usize, copy: *FoundationMailbox) bool {
+    const src: [*]const volatile u32 = @ptrCast(&g_mailboxes[c]);
+    for (0..max_read_attempts) |_| {
+        const before = src[guard_word];
+        if (before & 1 != 0) continue;
+        hw.dmb();
+        const words: [*]volatile u32 = @ptrCast(copy);
+        for (0..guard_word) |i| words[i] = src[i];
+        hw.dmb();
+        if (before == src[guard_word] and computeMailboxCrc(copy, copy.frame_seq) == copy.crc32c) return true;
+    }
+    return false;
+}
 
+// PL2 representatives write one word each, even if the corresponding PL1
+// worker is stalled. A case expires as a unit, including all of its votes.
+var enabled: u32 linksection(".foundation_vault.ro") = 0;
+var proposal: u32 align(32) linksection(".foundation_vault.ro") = 0;
+var ballots: [MAX_CORES]u32 align(32) linksection(".foundation_vault.ro") = @splat(0);
+var last_decision: u32 align(32) linksection(".foundation_vault.ro") = 0;
+var incident_seq: u32 linksection(".foundation_vault.ro") = 0;
+var opened_us: u32 linksection(".foundation_vault.ro") = 0;
+var recovery: policy.Recovery linksection(".foundation_vault.ro") = .{};
+var acknowledged: u32 linksection(".foundation_vault.ro") = 0;
+var supervisor_mode: u32 linksection(".foundation_vault.ro") = 0;
+var renewal_count: u32 linksection(".foundation_vault.ro") = 0;
+pub fn started() bool {
+    return @atomicLoad(u32, &enabled, .acquire) != 0;
+}
+pub fn start() void {
+    @atomicStore(u32, &enabled, 1, .release);
+}
+pub fn acknowledge() void {
+    @atomicStore(u32, &acknowledged, lastDecision().id, .release);
+}
+pub fn currentIncident() policy.Incident {
+    return policy.Incident.fromWord(@atomicLoad(u32, &proposal, .acquire));
+}
+pub fn lastDecision() policy.Incident {
+    return policy.Incident.fromWord(@atomicLoad(u32, &last_decision, .acquire));
+}
+fn failed(c: u2) bool {
+    var mb: FoundationMailbox = undefined;
+    if (!readReport(c, &mb)) return @atomicLoad(u32, &strike_count[c], .acquire) >= MAX_FAULT_STRIKES;
+    if (mb.core_status != 0) return true;
+    const now = readCntpct();
+    const timeout: u32 = if (c == 0) policy.worker_timeout_ms else policy.stale_ms;
+    return mb.commit_tick > now or now - mb.commit_tick >= (cntpctFreqHz() / 1000) * timeout;
+}
+
+fn completeIncident(target: ?u2, now_us: u32) policy.Incident {
+    var q = currentIncident();
+    if (target == null) {
+        @atomicStore(u32, &proposal, 0, .release);
+        return .{};
+    }
+    if (q.id == 0 or q.target != target.? or now_us -% opened_us >= policy.ballot_timeout_ms * 1000) {
+        incident_seq = (incident_seq + 1) & std.math.maxInt(u28);
+        if (incident_seq == 0) incident_seq = 1;
+        q = .{ .id = @intCast(incident_seq), .target = target.? };
+        opened_us = now_us;
+        @atomicStore(u32, &proposal, q.word(), .release);
+        return .{};
+    }
+    var votes: [MAX_CORES]u32 = undefined;
+    for (0..MAX_CORES) |c| votes[c] = @atomicLoad(u32, &ballots[c], .acquire);
+    const result = q.decideVotes(votes);
+    if (result == .abstain or result != policy.recommendation(q.target, failed(q.target))) return .{};
+    q.action = result;
+    if (result == .isolate) @atomicStore(u32, &quarantined[q.target], 1, .release);
+    if (result == .keep and isIsolated(q.target)) {
+        @atomicStore(u32, &quarantined[q.target], 0, .release);
+        const prev = @atomicLoad(u32, &resurrections[q.target], .monotonic);
+        @atomicStore(u32, &resurrections[q.target], prev +% 1, .release);
+    }
+    if (hyp_el2.isActive()) @import("gollum.zig").recordDecision(q);
+    @atomicStore(u32, &last_decision, q.word(), .release);
+    @atomicStore(u32, &proposal, 0, .release);
+    return q;
+}
+
+/// Runs on each physical CPU's CNTHP FIQ. Only CPU 3 sequences incidents.
+/// A timer interrupt can cast a ballot but cannot refresh a worker's report.
+pub fn supervisorTick(cid: usize) void {
+    if (!started()) return;
+    const q = currentIncident();
+    if (q.id != 0) {
+        const action = policy.recommendation(q.target, failed(q.target));
+        @atomicStore(u32, &ballots[cid], q.ballot(action), .release);
+    }
+    if (cid != 3) return;
+    const mode = asm volatile ("mrs %[r], cpsr"
+        : [r] "=r" (-> u32),
+    );
+    @atomicStore(u32, &supervisor_mode, mode & 0x1f, .release);
+    const ok = evaluateQuorum();
+    const now = hw.read32(hw.SYSTIMER_BASE + 4);
+    const target: ?u2 = if (recovery.recovering or recovery.expired) null else if (failed(0)) 0 else if (needsVote(3)) 3 else if (needsVote(1)) 1 else if (needsVote(2)) 2 else null;
+    const accepted = completeIncident(target, now);
+    const ack = @atomicLoad(u32, &acknowledged, .acquire) == lastDecision().id;
+    const allowed = recovery.update(now, accepted, ack and !failed(0));
+    const hotload = @import("hotload.zig");
+    if (allowed and ok and @atomicLoad(u32, &hotload.hw_wdog_armed, .acquire) != 0) {
+        hotload.feedWatchdog(policy.watchdog_seconds);
+        const count = @atomicLoad(u32, &renewal_count, .monotonic);
+        @atomicStore(u32, &renewal_count, count +% 1, .release);
+    }
+}
+
+pub fn isIsolated(c: usize) bool {
+    return c < MAX_CORES and @atomicLoad(u32, &quarantined[c], .acquire) != 0;
+}
+fn needsVote(c: usize) bool {
+    return isIsolated(c) != (@atomicLoad(u32, &strike_count[c], .acquire) >= MAX_FAULT_STRIKES);
+}
+
+fn evaluateQuorum() bool {
+    hw.dmb();
+    const stale_limit = cntpctFreqHz() * (policy.stale_ms / 1000);
     var healthy: u32 = 0;
     var healthy_mask: u32 = 0;
     var q_count: u32 = 0;
     const active_cores: usize = if (hw.IS_ARMV7) 4 else 1;
 
     for (0..active_cores) |c| {
-        // Snapshot Core c's 64B SWMR mailbox cleanly
-        const seq1 = @as(*const volatile u64, &g_mailboxes[c].frame_seq).*;
-        hw.dmb();
-        const snap: FoundationMailbox = g_mailboxes[c];
-        hw.dmb();
-        const seq2 = @as(*const volatile u64, &g_mailboxes[c].frame_seq).*;
+        var vote: FoundationMailbox = undefined;
+        const valid = readReport(c, &vote);
+        const now = readCntpct();
+        const ok = valid and progress[c].observe(vote.frame_seq, vote.commit_tick, now, stale_limit, vote.core_status == 0);
 
-        var ok = false;
-        if (seq1 == seq2 and seq1 > 0) {
-            const crc_ok = (computeMailboxCrc(&snap, seq1) == snap.crc32c);
-            const status_ok = (snap.core_status == 0);
-            if (seq1 != last_seen_seq[c]) {
-                last_seen_seq[c] = seq1;
-                last_progress_tick[c] = now;
-            }
-            const fresh = (now -% last_progress_tick[c]) < stale_limit;
-            ok = crc_ok and status_ok and fresh;
-        } else if (seq1 != seq2) {
-            // Torn mid-write snapshot on an active core -> treat as live on this poll!
-            last_progress_tick[c] = now;
-            ok = true;
-        }
-
+        const isolated = isIsolated(c);
         if (ok) {
-            healthy += 1;
-            healthy_mask |= (@as(u32, 1) << @intCast(c));
+            if (!isolated) {
+                healthy += 1;
+                healthy_mask |= @as(u32, 1) << @intCast(c);
+            }
             @atomicStore(u32, &strike_count[c], 0, .release);
-            if (@atomicLoad(u32, &quarantined[c], .acquire) != 0) {
-                @atomicStore(u32, &quarantined[c], 0, .release);
-                const r = @atomicLoad(u32, &resurrections[c], .monotonic);
-                @atomicStore(u32, &resurrections[c], r +% 1, .release);
-            }
-        } else if (smp.isCoreOnline(c) and (now -% last_progress_tick[c]) >= stale_limit) {
-            const st = @atomicLoad(u32, &strike_count[c], .monotonic) + 1;
+        } else if (smp.isCoreOnline(c) and now -% progress[c].tick >= stale_limit) {
+            const st = @min(MAX_FAULT_STRIKES, @atomicLoad(u32, &strike_count[c], .monotonic) +| 1);
             @atomicStore(u32, &strike_count[c], st, .release);
-            if (st >= MAX_FAULT_STRIKES) {
-                @atomicStore(u32, &quarantined[c], 1, .release);
-            }
         }
-        if (@atomicLoad(u32, &quarantined[c], .acquire) != 0) q_count += 1;
+        if (isolated) q_count += 1;
     }
 
-    const verdict: QuorumVerdict = if (!hw.IS_ARMV7)
-        (if (healthy >= 1) .unanimous_4_of_4 else .fail_safe_quorum_loss)
-    else if (healthy == 4)
-        .unanimous_4_of_4
-    else if (healthy == 3)
-        .majority_3_of_4
-    else if (healthy == 2 and q_count >= 1)
-        .tmr_degraded_2_of_3
-    else if (healthy >= 2)
-        .majority_3_of_4
-    else if (@atomicLoad(u32, &quorum_rounds, .monotonic) < 10)
-        .booting
-    else
-        .fail_safe_quorum_loss;
+    const verdict = policy.decide(healthy, q_count, !hw.IS_ARMV7);
 
     @atomicStore(u32, &quorum_agree_count, healthy, .release);
     @atomicStore(u32, &quorum_healthy_mask, healthy_mask, .release);
-    @atomicStore(u32, &quorum_verdict, @intFromEnum(verdict), .release);
+    @atomicStore(u32, &quorum_verdict, @backingInt(verdict), .release);
     const rnd = @atomicLoad(u32, &quorum_rounds, .monotonic);
     @atomicStore(u32, &quorum_rounds, rnd +% 1, .release);
 
-    return verdict != .fail_safe_quorum_loss;
+    return verdict.mayFeed();
 }
 
 pub fn currentVerdict() QuorumVerdict {
@@ -341,7 +376,8 @@ pub fn currentVerdict() QuorumVerdict {
         2 => .majority_3_of_4,
         3 => .tmr_degraded_2_of_3,
         4 => .fail_safe_quorum_loss,
-        else => .booting,
+        5 => .single_core,
+        else => .forming,
     };
 }
 
@@ -363,7 +399,7 @@ pub fn recordSinCityBanishment(
     const seq = @atomicLoad(u32, &sin_city_total, .monotonic) + 1;
     var rec: SinCityRecord = .{
         .seq = seq,
-        .frame_seq = if (core_id < MAX_CORES) g_mailboxes[core_id].frame_seq else 0,
+        .frame_seq = if (core_id < MAX_CORES) (sample(core_id) orelse FoundationMailbox{}).frame_seq else 0,
         .cntpct = readCntpct(),
         .pid = pid,
         .core_id = @truncate(core_id),
@@ -397,9 +433,9 @@ pub fn formatQuorum(out: []u8) []const u8 {
     const hdr = std.fmt.bufPrint(
         out[pos..],
         "REMOX v3.2 THE FOUNDATION // 4-CORE AVIONICS QUORUM MATRIX\n" ++
-            "  VERDICT   : {s} ({d}/4 cores agreeing, rounds={d})\n" ++
+            "  VERDICT   : {s} ({d}/4 fresh votes, rounds={d})\n" ++
             "  EL2 HYP   : {s} (HVBAR=0x{X:0>8}, HCR=0x{X:0>8}, S2_VTTBR={d}/4, HVC_VOTES={d}, FIQ={d}/{d}/{d}/{d})\n" ++
-            "  HARDWARE  : ARMv7 EL2+Stage2/SVC/USR | MMU DACR | CNTPCT={d}MHz | PM_WDOG=QUORUM-COUPLED\n" ++
+            "  SUPERVISOR mode=0x{X} ticks/s={d} CNTFRQ={d} watchdog renewals={d}\n" ++
             "  MAILBOXES : 4 x {d}B SWMR Stage-2 RO @ 0x{X:0>8} | SIN_CITY={d}\n" ++
             "  CORE  ROLE        FRAME_SEQ   AGE_MS  CRC32C      STRIKES  STATE\n",
         .{
@@ -415,7 +451,10 @@ pub fn formatQuorum(out: []u8) []const u8 {
             hyp_el2.hyp_state.fiq_ticks[1],
             hyp_el2.hyp_state.fiq_ticks[2],
             hyp_el2.hyp_state.fiq_ticks[3],
-            freq / 1_000_000,
+            @atomicLoad(u32, &supervisor_mode, .acquire),
+            freq,
+            smp.advertised_hz,
+            @atomicLoad(u32, &renewal_count, .acquire),
             @sizeOf(FoundationMailbox),
             @intFromPtr(&g_mailboxes[0]),
             sins,
@@ -423,9 +462,13 @@ pub fn formatQuorum(out: []u8) []const u8 {
     ) catch return out[0..0];
     pos += hdr.len;
 
+    const last = lastDecision();
+    const open_case = currentIncident();
+    const row = std.fmt.bufPrint(out[pos..], "  INCIDENT {d}, last decision #{d} on Matrix {d} = {s} (threshold {d}/4)\n", .{ open_case.id, last.id, last.target, @tagName(last.action), policy.required_votes }) catch return out[0..pos];
+    pos += row.len;
     const roles = [_][]const u8{ "UI/NET/V3D", "3D-COMPUTE", "AUDIO/VAULT", "FOUNDATION" };
     for (0..MAX_CORES) |c| {
-        const snap = g_mailboxes[c];
+        const snap = sample(c) orelse FoundationMailbox{};
         const crc_ok = (snap.frame_seq > 0) and (computeMailboxCrc(&snap, snap.frame_seq) == snap.crc32c);
         const age_ms: u64 = if (snap.commit_tick > 0 and now >= snap.commit_tick)
             ((now -% snap.commit_tick) * 1000) / freq
@@ -438,6 +481,8 @@ pub fn formatQuorum(out: []u8) []const u8 {
             "QUARANTINED"
         else if (!crc_ok)
             "NO-VOTE"
+        else if (snap.core_status != 0 or age_ms >= policy.stale_ms)
+            "UNHEALTHY"
         else if (res > 0)
             "HEALED-OK"
         else

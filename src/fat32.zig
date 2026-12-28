@@ -63,7 +63,7 @@ var async_data_len: usize = 0;
 var fat_io_buf: [16384]u8 align(32) = undefined; // Static 16 KB multi-block EMMC I/O buffer (zero stack pressure!)
 
 pub fn startAsyncWrite(name: []const u8, data_len: usize, crc: u32) bool {
-    if (@atomicLoad(u8, &async_state, .acquire) == @intFromEnum(AsyncState.running)) return false;
+    if (@atomicLoad(u8, &async_state, .acquire) == @backingInt(AsyncState.running)) return false;
     const n = @min(name.len, async_name.len);
     @memcpy(async_name[0..n], name[0..n]);
     async_name_len = n;
@@ -73,18 +73,18 @@ pub fn startAsyncWrite(name: []const u8, data_len: usize, crc: u32) bool {
     const total_secs: u32 = @intCast(((data_len + 511) / 512) * 2); // write + CRC read-back
     @atomicStore(u32, &async_total_sectors, @max(total_secs, 1), .release);
     hw.dsb();
-    @atomicStore(u8, &async_state, @intFromEnum(AsyncState.running), .release);
+    @atomicStore(u8, &async_state, @backingInt(AsyncState.running), .release);
     return true;
 }
 
 /// Called periodically on Physical Core 2 (`kworkerMain` in sched.zig)!
 pub fn core2VaultPump(audio_tick: ?*const fn () callconv(.c) void) void {
-    if (@atomicLoad(u8, &async_state, .acquire) != @intFromEnum(AsyncState.running)) return;
+    if (@atomicLoad(u8, &async_state, .acquire) != @backingInt(AsyncState.running)) return;
     const name = async_name[0..async_name_len];
     const data = stageSlice(async_data_len);
     const ok = writeFileEx(name, data, audio_tick);
     hw.dsb();
-    @atomicStore(u8, &async_state, if (ok) @intFromEnum(AsyncState.done_ok) else @intFromEnum(AsyncState.done_fail), .release);
+    @atomicStore(u8, &async_state, if (ok) @backingInt(AsyncState.done_ok) else @backingInt(AsyncState.done_fail), .release);
 }
 
 pub fn stageSlice(size: usize) []u8 {
@@ -535,6 +535,7 @@ fn verifyFileCrcEx(first_cluster: u32, size: usize, expected_crc: u32, audio_tic
         rem -= take;
         const prev = @atomicLoad(u32, &async_done_sectors, .monotonic);
         @atomicStore(u32, &async_done_sectors, prev +% @as(u32, @intCast(need_secs)), .monotonic);
+        @import("multikernel.zig").beat(@import("smp.zig").coreId());
         if (audio_tick) |afn| afn();
 
         if (rem == 0) break;
@@ -582,6 +583,7 @@ pub fn writeFileEx(name: []const u8, data: []const u8, audio_tick: ?*const fn ()
             done_secs += take_secs;
             const prev = @atomicLoad(u32, &async_done_sectors, .monotonic);
             @atomicStore(u32, &async_done_sectors, prev +% @as(u32, @intCast(take_secs)), .monotonic);
+            @import("multikernel.zig").beat(@import("smp.zig").coreId());
             if (audio_tick) |afn| afn();
         }
 

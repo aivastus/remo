@@ -7,6 +7,7 @@
 
 const std = @import("std");
 const hw = @import("hw.zig");
+const uhd = @import("uhd.zig");
 const mailbox = @import("mailbox.zig");
 const log_mod = @import("log.zig");
 
@@ -78,10 +79,29 @@ const QPU_SOLID_SHADER = [_]u32{
     0x009e7000, 0x500009e7, // nop; sbdone
 };
 
-// Memory map inside our 2 MB Coherent GPU Arena (Mailbox ALLOC_MEM, MEM_FLAG_DIRECT | MEM_FLAG_COHERENT = 0x0C)
+// Program launches happen only on the desktop, after the last Core 1 job.
+const layout = @import("storage_layout.zig");
+var scene_data: []const u8 = &.{};
+pub const default_program = "bin/doom3.prg";
+
+pub fn loadProgram(path: []const u8) !void {
+    if (!has_corridor) return error.NoRenderer;
+    if (@atomicLoad(u32, &corridor_mode, .acquire) != 0 or
+        @atomicLoad(u32, &c1_done_seq, .acquire) != @atomicLoad(u32, &c1_req_seq, .acquire)) return error.Busy;
+    const memory: [*]u8 = @ptrFromInt(layout.scratch);
+    const target: [*]u8 = @ptrFromInt(layout.mesh);
+    const mesh = try @import("rpg.zig").loadProgram(path, memory[0..layout.scratch_bytes], target[0..layout.mesh_bytes]);
+    if (!acquireScene()) return error.NoRenderer;
+    if (!scene_api.validate(mesh.ptr, mesh.len, vertex_bytes / @sizeOf(NvVertex))) return error.BadMesh;
+    scene_data = mesh;
+    hw.dmb();
+    log_mod.logFmt("P2D3: {s} loaded {d} mesh bytes from REMOXFS v3", .{ path, mesh.len });
+}
+
+// Memory map inside the coherent GPU arena (Mailbox ALLOC_MEM, MEM_FLAG_DIRECT | MEM_FLAG_COHERENT = 0x0C)
 pub const has_corridor = @import("build_config").corridor;
-const vertex_bytes = if (has_corridor) 1024 * 1024 else 256 * 1024;
-const ARENA_SIZE: u32 = if (has_corridor) 4 * 1024 * 1024 else 2 * 1024 * 1024;
+const vertex_bytes = if (has_corridor) 1024 * 1024 else 512 * 1024;
+const ARENA_SIZE: u32 = if (has_corridor) 4 * 1024 * 1024 else 3 * 1024 * 1024;
 pub var corridor_mode: u32 = 0;
 const OFF_TILE_ALLOC: u32 = 0x0000_0000; // 1 MB tile binning allocation pool
 const TILE_ALLOC_SIZE: u32 = 0x0010_0000;
@@ -95,15 +115,11 @@ const OFF_VERTICES_0: u32 = 0x0012_0000; // First vertex buffer
 const OFF_VERTICES_1: u32 = OFF_VERTICES_0 + vertex_bytes; // Second vertex buffer
 
 // NV Shaded Vertex format (exact 24 bytes per vertex, stride = 24, 3 varyings)
-const NvVertex = extern struct {
-    xs: i16, // 12.4 fixed-point screen X
-    ys: i16, // 12.4 fixed-point screen Y
-    zs: f32, // Depth Z in [0.0, 1.0]
-    inv_w: f32, // 1.0 / W
-    v0: f32, // Varying 0 (B channel for BGR8888 fb)
-    v1: f32, // Varying 1 (G channel)
-    v2: f32, // Varying 2 (R channel)
-};
+const abi = @import("service_abi.zig");
+const NvVertex = abi.Vertex;
+comptime {
+    if (@sizeOf(NvVertex) != 24 or OFF_VERTICES_1 + vertex_bytes > ARENA_SIZE) @compileError("bad VC4 vertex layout");
+}
 
 pub const V3dInfo = struct {
     available: bool = false,
@@ -134,6 +150,7 @@ pub const V3dInfo = struct {
     last_fdbgs: u32 = 0,
     shader_mode: u8 = 0, // 0=Gouraud(single-thread), 1=Gouraud(multi-thread), 2=Solid(0-varying)
     frames_rendered: u32 = 0,
+    geometry_reuses: u32 = 0,
     timeouts: u32 = 0,
 };
 
@@ -287,12 +304,16 @@ const ClWriter = struct {
     }
 };
 
-const Vec3 = struct { x: f32, y: f32, z: f32 };
-const TriSort = struct { z_avg: f32, v: [3]NvVertex };
+const scene_api: *const abi.Scenes = @ptrFromInt(abi.Role.scenes.constants());
 
-// Scratch buffer for Core 1 painter-sorted 3D triple-torus geometry (up to 1536 triangles!)
-const MAX_TRIS: usize = 1536;
-var tri_buf: [MAX_TRIS]TriSort align(32) = undefined;
+// A prior geometry job must finish before changing code or the mesh.
+pub fn acquireScene() bool {
+    if (!hw.IS_ARMV7) return false;
+    if (@atomicLoad(u32, &c1_done_seq, .acquire) != @atomicLoad(u32, &c1_req_seq, .acquire)) return false;
+    if (!@import("matrix_services.zig").acquire(.scenes)) return false;
+    if (@atomicLoad(u32, &corridor_mode, .acquire) == 0) return true;
+    return scene_data.len > 0 and scene_api.validate(scene_data.ptr, scene_data.len, vertex_bytes / @sizeOf(NvVertex));
+}
 
 // Lock-free Core 1 (OS-1: 3D-COMPUTE) <-> Core 0 (OS-0: V3D-SUBMIT) Geometry Pipeline!
 var c1_req_seq: u32 align(32) = 0;
@@ -304,55 +325,16 @@ var c1_job_buf: u32 align(32) = 0;
 var c1_out_tris: [2]u32 align(32) = .{ 0, 0 };
 var c1_active_buf: u32 = 0;
 var c1_primed: bool = false;
+// A fixed camera and fixed light can share the immutable VC4 vertex
+// buffer across frames. Rebuild whenever the scene or viewport changes.
+var static_view: ?struct { w: u32, h: u32, tris: u32 } = null;
 
 fn buildGeometryIntoBuf(buf_idx: u32, width: u32, height: u32, t_rad: f32) u32 {
     const t0 = hw.nowUs();
-    if (has_corridor) {
-        const mode = @atomicLoad(u32, &corridor_mode, .acquire);
-        if (mode != 0) {
-            const dst: [*]volatile NvVertex = @ptrFromInt(info.arena_arm + OFF_VERTICES_0 + (buf_idx & 1) * vertex_bytes);
-            const n = @import("p2d3").draw(NvVertex, vertex_bytes, dst, width, height, t_rad, mode);
-            hw.dsb();
-            @atomicStore(u32, &info.last_c1_geom_us, @truncate(hw.nowUs() -% t0), .monotonic);
-            return n;
-        }
-    }
-    var tri_cnt: usize = 0;
-    const focal: f32 = @as(f32, @floatFromInt(height)) * 0.88;
-    const half_w: f32 = @as(f32, @floatFromInt(width)) * 0.5;
-    const half_h: f32 = @as(f32, @floatFromInt(height)) * 0.5;
-
-    // 1. Outer surgical-vermilion sculptural torus
-    addTorus(&tri_buf, &tri_cnt, 24, 16, 1.55, 0.44, t_rad * 0.9, t_rad * 1.2, t_rad * 0.4, 5.4, focal, half_w, half_h, 0.94, 0.34, 0.20);
-    // 2. Inner sage-emerald interlocking gyro ring
-    addTorus(&tri_buf, &tri_cnt, 20, 12, 0.96, 0.21, -t_rad * 1.5, t_rad * 0.7, t_rad * 1.1, 5.4, focal, half_w, half_h, 0.36, 0.82, 0.62);
-    // 3. Innermost warm-silver core ring (spins fast on orthogonal axis!)
-    addTorus(&tri_buf, &tri_cnt, 16, 10, 0.50, 0.13, t_rad * 2.1, -t_rad * 1.7, t_rad * 0.8, 5.4, focal, half_w, half_h, 0.90, 0.86, 0.74);
-
-    // Back-to-front painter sort (fast shell sort over ~750 visible triangles = ~0.12ms on Core 1!)
-    var gap: usize = tri_cnt / 2;
-    while (gap > 0) : (gap /= 2) {
-        var i: usize = gap;
-        while (i < tri_cnt) : (i += 1) {
-            const tmp = tri_buf[i];
-            var j = i;
-            while (j >= gap and tri_buf[j - gap].z_avg < tmp.z_avg) : (j -= gap) {
-                tri_buf[j] = tri_buf[j - gap];
-            }
-            tri_buf[j] = tmp;
-        }
-    }
-
-    // Upload sorted triangles straight into coherent GPU ping-pong vertex buffer `buf_idx`
-    const vtx_off: u32 = if ((buf_idx & 1) == 0) OFF_VERTICES_0 else OFF_VERTICES_1;
-    const vdst: [*]volatile NvVertex = @ptrFromInt(info.arena_arm + vtx_off);
-    var vidx: usize = 0;
-    for (tri_buf[0..tri_cnt]) |tr| {
-        vdst[vidx] = tr.v[0];
-        vdst[vidx + 1] = tr.v[1];
-        vdst[vidx + 2] = tr.v[2];
-        vidx += 3;
-    }
+    const offset = if ((buf_idx & 1) == 0) OFF_VERTICES_0 else OFF_VERTICES_1;
+    const dst: [*]volatile NvVertex = @ptrFromInt(info.arena_arm + offset);
+    const mode = @atomicLoad(u32, &corridor_mode, .acquire);
+    const tri_cnt = scene_api.draw(dst, width, height, t_rad, mode, scene_data.ptr, scene_data.len);
     hw.dsb();
     const dt_us: u32 = @truncate(hw.nowUs() -% t0);
     @atomicStore(u32, &info.last_c1_geom_us, dt_us, .monotonic);
@@ -381,129 +363,9 @@ pub fn core1GeomPump() callconv(.c) void {
 }
 
 pub fn resetAsyncPipeline() void {
+    static_view = null;
     c1_primed = false;
     c1_active_buf = 0;
-}
-
-fn rotXYZ(p: Vec3, ax: f32, ay: f32, az: f32) Vec3 {
-    const cx = @cos(ax);
-    const sx = @sin(ax);
-    const cy = @cos(ay);
-    const sy = @sin(ay);
-    const cz = @cos(az);
-    const sz = @sin(az);
-    // Rotate X
-    const y1 = p.y * cx - p.z * sx;
-    const z1 = p.y * sx + p.z * cx;
-    // Rotate Y
-    const x2 = p.x * cy + z1 * sy;
-    const z2 = -p.x * sy + z1 * cy;
-    // Rotate Z
-    return .{
-        .x = x2 * cz - y1 * sz,
-        .y = x2 * sz + y1 * cz,
-        .z = z2,
-    };
-}
-
-fn addTorus(
-    tris: []TriSort,
-    tri_cnt: *usize,
-    seg_u: usize,
-    seg_v: usize,
-    r_maj: f32,
-    r_min: f32,
-    ax: f32,
-    ay: f32,
-    az: f32,
-    z_cam: f32,
-    focal: f32,
-    half_w: f32,
-    half_h: f32,
-    tint_r: f32,
-    tint_g: f32,
-    tint_b: f32,
-) void {
-    const two_pi: f32 = 2.0 * std.math.pi;
-    var grid_p: [24][16]Vec3 = undefined;
-    var grid_n: [24][16]Vec3 = undefined;
-
-    for (0..seg_u) |iu| {
-        const u = two_pi * @as(f32, @floatFromInt(iu)) / @as(f32, @floatFromInt(seg_u));
-        const cu = @cos(u);
-        const su = @sin(u);
-        for (0..seg_v) |iv| {
-            const v = two_pi * @as(f32, @floatFromInt(iv)) / @as(f32, @floatFromInt(seg_v));
-            const cv = @cos(v);
-            const sv = @sin(v);
-            const ring = r_maj + r_min * cv;
-            const p0: Vec3 = .{ .x = ring * cu, .y = ring * su, .z = r_min * sv };
-            const n0: Vec3 = .{ .x = cv * cu, .y = cv * su, .z = sv };
-            grid_p[iu][iv] = rotXYZ(p0, ax, ay, az);
-            grid_n[iu][iv] = rotXYZ(n0, ax, ay, az);
-        }
-    }
-
-    // Light vector (normalized upper-left key + subtle vermilion rim!)
-    const lx: f32 = -0.45;
-    const ly: f32 = -0.60;
-    const lz: f32 = -0.66;
-
-    for (0..seg_u) |iu| {
-        const iu1 = (iu + 1) % seg_u;
-        for (0..seg_v) |iv| {
-            const iv1 = (iv + 1) % seg_v;
-            const corners = [4]struct { p: Vec3, n: Vec3 }{
-                .{ .p = grid_p[iu][iv], .n = grid_n[iu][iv] },
-                .{ .p = grid_p[iu1][iv], .n = grid_n[iu1][iv] },
-                .{ .p = grid_p[iu1][iv1], .n = grid_n[iu1][iv1] },
-                .{ .p = grid_p[iu][iv1], .n = grid_n[iu][iv1] },
-            };
-
-            var nv4: [4]NvVertex = undefined;
-            var z4: [4]f32 = undefined;
-            for (corners, 0..) |c, ci| {
-                const z = c.p.z + z_cam;
-                const inv_z = 1.0 / @max(z, 0.5);
-                const sx = half_w + c.p.x * focal * inv_z;
-                const sy = half_h + c.p.y * focal * inv_z;
-                // Directional diffuse + specular highlight + rim glow
-                const ndl = @max(c.n.x * lx + c.n.y * ly + c.n.z * lz, 0.0);
-                const rim = @max(1.0 - @abs(c.n.z), 0.0);
-                const spec = ndl * ndl * ndl * ndl * ndl * ndl * 0.75;
-                const rr = std.math.clamp(0.08 * tint_r + ndl * tint_r + spec + rim * 0.25 * 0.90, 0.0, 1.0);
-                const gg = std.math.clamp(0.08 * tint_g + ndl * tint_g + spec + rim * 0.14 * 0.30, 0.0, 1.0);
-                const bb = std.math.clamp(0.10 * tint_b + ndl * tint_b + spec + rim * 0.22 * 0.95, 0.0, 1.0);
-                nv4[ci] = .{
-                    .xs = @intFromFloat(std.math.clamp(sx * 16.0, 0.0, 32700.0)),
-                    .ys = @intFromFloat(std.math.clamp(sy * 16.0, 0.0, 32700.0)),
-                    .zs = std.math.clamp(z * 0.08, 0.05, 0.99),
-                    .inv_w = 1.0,
-                    .v0 = bb, // BGR8888 byte 0 = Blue
-                    .v1 = gg, // BGR8888 byte 1 = Green
-                    .v2 = rr, // BGR8888 byte 2 = Red
-                };
-                z4[ci] = z;
-            }
-
-            const idx_pairs = [2][3]usize{ .{ 0, 1, 2 }, .{ 0, 2, 3 } };
-            for (idx_pairs) |tp| {
-                if (tri_cnt.* >= tris.len) return;
-                const a = nv4[tp[0]];
-                const b = nv4[tp[1]];
-                const c = nv4[tp[2]];
-                // 2D screen-space backface cull!
-                const cross = (@as(i32, b.xs) - @as(i32, a.xs)) * (@as(i32, c.ys) - @as(i32, a.ys)) -
-                    (@as(i32, b.ys) - @as(i32, a.ys)) * (@as(i32, c.xs) - @as(i32, a.xs));
-                if (cross >= 0) continue;
-                tris[tri_cnt.*] = .{
-                    .z_avg = (z4[tp[0]] + z4[tp[1]] + z4[tp[2]]) * 0.3333,
-                    .v = .{ a, b, c },
-                };
-                tri_cnt.* += 1;
-            }
-        }
-    }
 }
 
 /// Hardware-render one full 1920x1080 3D frame across Core 1 (geometry) + all 12 VideoCore IV QPUs!
@@ -514,7 +376,25 @@ pub fn renderHardware3DFrame(fb_bus_addr: u32, width: u32, height: u32, t_rad: f
     //    Core 1 computes frame N+1 into buffer (1 - cur) WHILE all 12 GPU QPUs rasterize frame N from buffer (cur)!
     var render_buf_idx: u32 = 0;
     var tri_cnt: u32 = 0;
-    if (!c1_primed) {
+    const pending = @atomicLoad(u32, &c1_req_seq, .acquire) != @atomicLoad(u32, &c1_done_seq, .acquire);
+    const fixed_view = has_corridor and @atomicLoad(u32, &corridor_mode, .acquire) == 6;
+    if (!fixed_view) static_view = null;
+    if (fixed_view) {
+        c1_primed = false;
+        if (pending) return false;
+        if (static_view != null and static_view.?.w == width and static_view.?.h == height) {
+            tri_cnt = static_view.?.tris;
+            info.geometry_reuses +%= 1;
+            @atomicStore(u32, &info.last_c1_geom_us, 0, .monotonic);
+        } else {
+            tri_cnt = buildGeometryIntoBuf(0, width, height, t_rad);
+            static_view = .{ .w = width, .h = height, .tris = tri_cnt };
+        }
+    } else if (!@import("smp.zig").isCoreOnline(1)) {
+        if (pending) return false;
+        tri_cnt = buildGeometryIntoBuf(0, width, height, t_rad);
+    } else if (!c1_primed) {
+        if (pending) return false;
         // Prime buffer 0 on first frame and immediately kick Core 1 for frame 1 into buffer 1!
         tri_cnt = buildGeometryIntoBuf(0, width, height, t_rad);
         c1_out_tris[0] = tri_cnt;
@@ -533,13 +413,9 @@ pub fn renderHardware3DFrame(fb_bus_addr: u32, width: u32, height: u32, t_rad: f
         const target_seq = @atomicLoad(u32, &c1_req_seq, .acquire);
         const w0 = hw.nowUs();
         while (@atomicLoad(u32, &c1_done_seq, .acquire) != target_seq) {
-            if ((hw.nowUs() -% w0) > 10_000) {
-                // Fallback if Core 1 wasn't scheduled (e.g. single-core)
-                const fb_b = @atomicLoad(u32, &c1_job_buf, .acquire) & 1;
-                c1_out_tris[fb_b] = buildGeometryIntoBuf(fb_b, width, height, t_rad);
-                @atomicStore(u32, &c1_done_seq, target_seq, .release);
-                break;
-            }
+            // The producer owns its buffer until completion. A slow job
+            // may drop a frame, but Core 0 must never write the same buffer.
+            if ((hw.nowUs() -% w0) > @import("foundation_policy.zig").geometry_timeout_us) return false;
             asm volatile ("nop");
         }
         render_buf_idx = @atomicLoad(u32, &c1_job_buf, .acquire) & 1;
@@ -555,6 +431,65 @@ pub fn renderHardware3DFrame(fb_bus_addr: u32, width: u32, height: u32, t_rad: f
         @atomicStore(u32, &c1_req_seq, target_seq +% 1, .release);
     }
 
+    return submitTriangles(fb_bus_addr, width, height, render_buf_idx, tri_cnt, 0, .{ 0, 0 });
+}
+
+/// The service may fill vertices only. Command lists, shaders, device
+/// addresses, and timeout handling remain in the Matrix driver.
+pub fn renderPlayerFrame(bus: u32, w: u32, h: u32, draw: abi.Scene) bool {
+    if (!info.available or bus == 0 or w != 1920 or h != 1080) return false;
+    if (@atomicLoad(u32, &c1_req_seq, .acquire) != @atomicLoad(u32, &c1_done_seq, .acquire)) return false;
+    resetAsyncPipeline();
+    const start = hw.nowUs();
+    const capacity = vertex_bytes / @sizeOf(NvVertex);
+    const count = draw(@ptrFromInt(info.arena_arm + OFF_VERTICES_0), capacity, w, h);
+    if (count == 0 or count > capacity or count % 3 != 0) return false;
+    hw.dsb();
+    @atomicStore(u32, &info.last_c1_geom_us, @truncate(hw.nowUs() -% start), .monotonic);
+    const saved = info.shader_mode;
+    info.shader_mode = 0;
+    defer info.shader_mode = saved;
+    return submitTriangles(bus, w, h, 0, @intCast(count / 3), (w - h * 4 / 3) / 2, .{ 0, 0 });
+}
+
+/// Render exactly one pose. Each pass covers a different 1920x1080
+/// section of the 3840x2160 camera, without resizing or reprojecting.
+pub fn renderUhdStill(vertices: []const NvVertex) bool {
+    if (!info.available or @atomicLoad(u32, &corridor_mode, .acquire) != 0) return false;
+    if (@atomicLoad(u32, &c1_req_seq, .acquire) != @atomicLoad(u32, &c1_done_seq, .acquire)) return false;
+    resetAsyncPipeline();
+    const saved = info.shader_mode;
+    info.shader_mode = 0;
+    defer info.shader_mode = saved;
+    if (vertices.len == 0 or vertices.len % 3 != 0 or vertices.len > vertex_bytes / @sizeOf(NvVertex)) return false;
+    const n: u32 = @intCast(vertices.len / 3);
+    const dst: [*]volatile NvVertex = @ptrFromInt(info.arena_arm + OFF_VERTICES_0);
+    for (vertices, 0..) |v, i| dst[i] = v;
+    hw.dsb();
+    const frame: [*]u32 = @ptrFromInt(uhd.base);
+    const scratch: [*]const u32 = @ptrFromInt(uhd.tile);
+    var bin: u32 = 0;
+    var render: u32 = 0;
+    for (0..4) |q| {
+        const origin: [2]i16 = .{
+            if (q & 1 == 0) uhd.half_w * 16 else 0,
+            if (q < 2) uhd.half_h * 16 else 0,
+        };
+        if (!submitTriangles(hw.toBusUncached(uhd.tile), uhd.half_w, uhd.half_h, 0, n, 0, origin)) return false;
+        bin += info.last_bin_us;
+        render += info.last_ren_us;
+        hw.dsb();
+        @import("multikernel.zig").beat(0);
+        uhd.store(@intCast(q), frame[0 .. uhd.page_bytes / 4], scratch[0 .. uhd.tile_bytes / 4]);
+        hw.dsb();
+    }
+    info.last_bin_us = bin;
+    info.last_ren_us = render;
+    return true;
+}
+
+fn submitTriangles(fb_bus_addr: u32, width: u32, height: u32, render_buf_idx: u32, tri_cnt: u32, margin: u32, origin: [2]i16) bool {
+    if (width > uhd.half_w or height > uhd.half_h or tri_cnt > vertex_bytes / (@sizeOf(NvVertex) * 3)) return false;
     writeNvStateForBuf(render_buf_idx);
     const vidx: usize = @as(usize, tri_cnt) * 3;
     info.last_tris = tri_cnt;
@@ -575,9 +510,9 @@ pub fn renderHardware3DFrame(fb_bus_addr: u32, width: u32, height: u32, t_rad: f
     bcl.u8v(OP_START_TILE_BINNING);
 
     bcl.u8v(OP_CLIP_WINDOW);
+    bcl.u16v(@intCast(margin));
     bcl.u16v(0);
-    bcl.u16v(0);
-    bcl.u16v(@truncate(width));
+    bcl.u16v(@truncate(width - 2 * margin));
     bcl.u16v(@truncate(height));
 
     bcl.u8v(OP_CONFIG_BITS);
@@ -586,8 +521,8 @@ pub fn renderHardware3DFrame(fb_bus_addr: u32, width: u32, height: u32, t_rad: f
     bcl.u8v(0x00);
 
     bcl.u8v(OP_VIEWPORT_OFFSET);
-    bcl.i16v(0);
-    bcl.i16v(0);
+    bcl.i16v(origin[0]);
+    bcl.i16v(origin[1]);
 
     bcl.u8v(OP_NV_SHADER_STATE);
     bcl.u32v(info.arena_bus + OFF_NV_STATE);

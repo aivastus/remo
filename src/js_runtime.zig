@@ -14,17 +14,47 @@ const log_mod = @import("log.zig");
 const multikernel = @import("multikernel.zig");
 const n7_assets = @import("nexus7_assets.zig");
 
-// Force inclusion of freestanding C libc symbols on ARMv7
-comptime {
-    if (hw.IS_ARMV7) {
-        _ = @import("js_libc.zig");
-    }
+const abi = @import("service_abi.zig");
+const services = @import("matrix_services.zig");
+const js: *const abi.Javascript = @ptrFromInt(abi.Role.quickjs.constants());
+var player_active = false;
+
+fn hostTime() callconv(.c) u64 {
+    return hw.nowUs();
+}
+fn serviceLog(data: [*]const u8, len: usize) callconv(.c) void {
+    log_mod.append(data[0..len]);
 }
 
-extern fn remox_qjs_init() callconv(.c) c_int;
-extern fn remox_qjs_eval(code: [*]const u8, code_len: u32, out_buf: [*]u8, out_cap: u32) callconv(.c) c_int;
-extern fn remox_qjs_n7_boot(engine_src: [*]const u8, engine_len: u32, err_buf: [*]u8, err_cap: u32) callconv(.c) c_int;
-extern fn remox_qjs_n7_frame(sync_word: u32, lbl_buf: [*]u8, lbl_cap: u32) callconv(.c) c_int;
+const host = abi.Host{
+    .now = hostTime,
+    .log = serviceLog,
+    .remox_js_expired = remox_js_expired,
+    .remox_js_beat = remox_js_beat,
+    .remox_js_find_asset = remox_js_find_asset,
+    .remox_js_asset_count = remox_js_asset_count,
+    .remox_js_asset_name = remox_js_asset_name,
+    .remox_js_gfx_blit_abgr = remox_js_gfx_blit_abgr,
+    .remox_js_log_out = remox_js_log_out,
+    .remox_js_getpid = remox_js_getpid,
+    .remox_js_getcpu = remox_js_getcpu,
+    .remox_js_now_ms = remox_js_now_ms,
+    .remox_js_sleep_ms = remox_js_sleep_ms,
+    .remox_js_gfx_width = remox_js_gfx_width,
+    .remox_js_gfx_height = remox_js_gfx_height,
+    .remox_js_fs_ls = remox_js_fs_ls,
+    .remox_js_fs_read = remox_js_fs_read,
+    .remox_js_fs_write = remox_js_fs_write,
+    .remox_js_fs_rm = remox_js_fs_rm,
+    .remox_js_gfx_clear = remox_js_gfx_clear,
+    .remox_js_gfx_rect = remox_js_gfx_rect,
+    .remox_js_gfx_text = remox_js_gfx_text,
+    .remox_js_gfx_flip = remox_js_gfx_flip,
+};
+
+pub fn releasePlayer() void {
+    player_active = false;
+}
 
 // Live stdout capture buffer during a JS eval call (returned straight to `./tools/remo.py js`)
 var cap_buf: [1024]u8 = undefined;
@@ -67,11 +97,30 @@ pub fn currentJsPageAddr() usize {
     return gfx_fb_base + @as(usize, gfx_page) * @as(usize, gfx_fb_h) * @as(usize, gfx_fb_pitch);
 }
 
-export fn remox_js_beat() callconv(.c) void {
-    multikernel.beat(0);
+const policy = @import("foundation_policy.zig");
+const budget_us = policy.js_budget_ms * 1000;
+var js_start_us: u64 = 0;
+var js_loading = false;
+var js_progress_us: u64 = 0;
+fn remox_js_expired() callconv(.c) c_int {
+    const now = hw.nowUs();
+    const elapsed = now -% js_start_us;
+    if (!js_loading) return @intFromBool(elapsed >= budget_us);
+    if (elapsed >= policy.js_startup_budget_ms * 1000) return 1;
+    // The VM calls this from its bytecode dispatch loop. Only report
+    // bounded startup work. Neither a script nor this poll can extend it.
+    if (now -% js_progress_us >= policy.poll_interval_ms * 1000) {
+        multikernel.beat(0);
+        js_progress_us = now;
+    }
+    return 0;
 }
 
-export fn remox_js_find_asset(name: [*]const u8, name_len: u32, out_len: *u32) callconv(.c) ?[*]const u8 {
+fn remox_js_beat() callconv(.c) void {
+    if (remox_js_expired() == 0) multikernel.beat(0);
+}
+
+fn remox_js_find_asset(name: [*]const u8, name_len: u32, out_len: *u32) callconv(.c) ?[*]const u8 {
     if (n7_assets.findAsset(name[0..name_len])) |sl| {
         out_len.* = @intCast(sl.len);
         return sl.ptr;
@@ -80,11 +129,11 @@ export fn remox_js_find_asset(name: [*]const u8, name_len: u32, out_len: *u32) c
     return null;
 }
 
-export fn remox_js_asset_count() callconv(.c) u32 {
+fn remox_js_asset_count() callconv(.c) u32 {
     return @intCast(n7_assets.assetCount());
 }
 
-export fn remox_js_asset_name(idx: u32, out_len: *u32) callconv(.c) ?[*]const u8 {
+fn remox_js_asset_name(idx: u32, out_len: *u32) callconv(.c) ?[*]const u8 {
     if (idx >= n7_assets.assetCount()) {
         out_len.* = 0;
         return null;
@@ -95,7 +144,7 @@ export fn remox_js_asset_name(idx: u32, out_len: *u32) callconv(.c) ?[*]const u8
 }
 
 /// Zero-copy ABGR -> ARGB 1:1 blit from QuickJS Uint32Array into off-screen double-buffer page + flip!
-export fn remox_js_gfx_blit_abgr(src: [*]const u32, src_len: u32, src_w: u32, src_h: u32) callconv(.c) void {
+fn remox_js_gfx_blit_abgr(src: [*]const u32, src_len: u32, src_w: u32, src_h: u32) callconv(.c) void {
     if (gfx_fb_base == 0 or src_w == 0 or src_h == 0) return;
     if (@as(u64, src_w) * @as(u64, src_h) > src_len) return;
 
@@ -133,19 +182,30 @@ export fn remox_js_gfx_blit_abgr(src: [*]const u32, src_len: u32, src_w: u32, sr
 
 pub fn bootJsNexus7(err_out: []u8) bool {
     if (!hw.IS_ARMV7) return false;
+    if (!init()) {
+        _ = std.fmt.bufPrint(err_out, "QuickJS service unavailable\x00", .{}) catch {};
+        return false;
+    }
     const src = n7_assets.getJsEngineSrc() orelse {
-        log_mod.logFmt("QuickJS: Missing /usr/share/nexus7/engine.js on REMOXFS v2!", .{});
+        log_mod.logFmt("QuickJS: Missing /usr/share/nexus7/engine.js on REMOXFS!", .{});
         return false;
     };
-    _ = n7_assets.ensurePakLoaded();
-    const rc = remox_qjs_n7_boot(src.ptr, @intCast(src.len), err_out.ptr, @intCast(err_out.len));
-    return rc == 0;
+    if (!n7_assets.ensurePakLoaded()) return false;
+    js_start_us = hw.nowUs();
+    js_progress_us = js_start_us;
+    js_loading = true;
+    defer js_loading = false;
+    const rc = js.boot(src.ptr, @intCast(src.len), err_out.ptr, @intCast(err_out.len));
+    log_mod.logFmt("Nexus 7 JS initialization {d} ms, result {d}", .{ (hw.nowUs() -% js_start_us) / 1000, rc });
+    player_active = rc == 0;
+    return player_active;
 }
 
-pub fn stepJsNexus7Frame(sync_word: u32, lbl_out: []u8) []const u8 {
+pub fn stepJsNexus7Frame(sync_word: u32, lbl_out: []u8) ?[]const u8 {
     if (!hw.IS_ARMV7) return "ARMv7 required";
     lbl_out[0] = 0;
-    _ = remox_qjs_n7_frame(sync_word, lbl_out.ptr, @intCast(lbl_out.len));
+    js_start_us = hw.nowUs();
+    if (!player_active or js.frame(sync_word, lbl_out.ptr, @intCast(lbl_out.len)) != 0) return null;
     var n: usize = 0;
     while (n < lbl_out.len and lbl_out[n] != 0) : (n += 1) {}
     return lbl_out[0..n];
@@ -173,7 +233,7 @@ inline fn drawDst() struct { ptr: [*]volatile u32, pitch_u32: usize } {
     return .{ .ptr = @ptrFromInt(gfx_fb_addr), .pitch_u32 = @as(usize, gfx_fb_pitch) / 4 };
 }
 
-export fn remox_js_log_out(ptr: [*]const u8, len: u32) callconv(.c) void {
+fn remox_js_log_out(ptr: [*]const u8, len: u32) callconv(.c) void {
     const sl = ptr[0..len];
     hw.uartPuts(sl);
     log_mod.append(sl);
@@ -185,57 +245,57 @@ export fn remox_js_log_out(ptr: [*]const u8, len: u32) callconv(.c) void {
     }
 }
 
-export fn remox_js_getpid() callconv(.c) u32 {
+fn remox_js_getpid() callconv(.c) u32 {
     return sched.posixGetPid();
 }
 
-export fn remox_js_getcpu() callconv(.c) u32 {
+fn remox_js_getcpu() callconv(.c) u32 {
     return smp.coreId();
 }
 
-export fn remox_js_now_ms() callconv(.c) u32 {
+fn remox_js_now_ms() callconv(.c) u32 {
     return @truncate(hw.nowUs() / 1000);
 }
 
-export fn remox_js_sleep_ms(ms: u32) callconv(.c) void {
-    const clamped = @min(ms, 5000);
-    hw.delayMs(clamped);
+fn remox_js_sleep_ms(ms: u32) callconv(.c) void {
+    const remaining = budget_us -| (hw.nowUs() -% js_start_us);
+    hw.delayUs(@min(@as(u64, ms) * 1000, remaining));
 }
 
-export fn remox_js_gfx_width() callconv(.c) u32 {
+fn remox_js_gfx_width() callconv(.c) u32 {
     return gfx_fb_w;
 }
 
-export fn remox_js_gfx_height() callconv(.c) u32 {
+fn remox_js_gfx_height() callconv(.c) u32 {
     return gfx_fb_h;
 }
 
-export fn remox_js_fs_ls(buf: [*]u8, cap: u32) callconv(.c) i32 {
+fn remox_js_fs_ls(buf: [*]u8, cap: u32) callconv(.c) i32 {
     const sl = remoxfs.formatLs(buf[0..cap]);
     return @intCast(sl.len);
 }
 
-export fn remox_js_fs_read(name: [*]const u8, name_len: u32, buf: [*]u8, cap: u32) callconv(.c) i32 {
+fn remox_js_fs_read(name: [*]const u8, name_len: u32, buf: [*]u8, cap: u32) callconv(.c) i32 {
     const n = remoxfs.readFile(name[0..name_len], buf[0..cap]) orelse return -1;
     return @intCast(n);
 }
 
-export fn remox_js_fs_write(name: [*]const u8, name_len: u32, data: [*]const u8, data_len: u32) callconv(.c) i32 {
+fn remox_js_fs_write(name: [*]const u8, name_len: u32, data: [*]const u8, data_len: u32) callconv(.c) i32 {
     const ok = remoxfs.writeFile(name[0..name_len], data[0..data_len], .text, "quickjs");
     return if (ok) 1 else 0;
 }
 
-export fn remox_js_fs_rm(name: [*]const u8, name_len: u32) callconv(.c) i32 {
+fn remox_js_fs_rm(name: [*]const u8, name_len: u32) callconv(.c) i32 {
     return if (remoxfs.deleteFile(name[0..name_len])) 1 else 0;
 }
 
-export fn remox_js_gfx_clear(rgb: u32) callconv(.c) void {
+fn remox_js_gfx_clear(rgb: u32) callconv(.c) void {
     if (gfx_fb_base == 0) return;
     const d = drawDst();
     console_mod.fillRect(d.ptr, d.pitch_u32, gfx_fb_w, gfx_fb_h, 0, 0, gfx_fb_w, gfx_fb_h, 0xFF00_0000 | (rgb & 0x00FF_FFFF));
 }
 
-export fn remox_js_gfx_rect(x: i32, y: i32, w: i32, h: i32, rgb: u32) callconv(.c) void {
+fn remox_js_gfx_rect(x: i32, y: i32, w: i32, h: i32, rgb: u32) callconv(.c) void {
     if (gfx_fb_base == 0 or w <= 0 or h <= 0) return;
     const x0: usize = @intCast(@max(x, 0));
     const y0: usize = @intCast(@max(y, 0));
@@ -243,7 +303,7 @@ export fn remox_js_gfx_rect(x: i32, y: i32, w: i32, h: i32, rgb: u32) callconv(.
     console_mod.fillRect(d.ptr, d.pitch_u32, gfx_fb_w, gfx_fb_h, x0, y0, @intCast(w), @intCast(h), 0xFF00_0000 | (rgb & 0x00FF_FFFF));
 }
 
-export fn remox_js_gfx_text(x: i32, y: i32, ptr: [*]const u8, len: u32, rgb: u32) callconv(.c) void {
+fn remox_js_gfx_text(x: i32, y: i32, ptr: [*]const u8, len: u32, rgb: u32) callconv(.c) void {
     if (gfx_fb_base == 0) return;
     const x0: usize = @intCast(@max(x, 0));
     const y0: usize = @intCast(@max(y, 0));
@@ -251,7 +311,7 @@ export fn remox_js_gfx_text(x: i32, y: i32, ptr: [*]const u8, len: u32, rgb: u32
     console_mod.drawStringXY(d.ptr, d.pitch_u32, gfx_fb_w, gfx_fb_h, x0, y0, ptr[0..len], 0xFF00_0000 | (rgb & 0x00FF_FFFF), null, 2, 2);
 }
 
-export fn remox_js_gfx_flip() callconv(.c) void {
+fn remox_js_gfx_flip() callconv(.c) void {
     if (gfx_fb_base == 0) return;
     if (gfx_use_shadow) {
         // 1. Burst copy completed frame into next unused Triple-Buffer page (never touches active scanout!)
@@ -283,7 +343,10 @@ export fn remox_js_gfx_flip() callconv(.c) void {
 
 pub fn init() bool {
     if (!hw.IS_ARMV7) return false;
-    return remox_qjs_init() != 0;
+    if (player_active) return true;
+    if (!services.acquire(.quickjs)) return false;
+    js_start_us = hw.nowUs();
+    return js.init(&host) != 0;
 }
 
 /// Evaluate JavaScript source and return combined console.log output + return value!
@@ -291,9 +354,11 @@ pub fn eval(code: []const u8, out: []u8) []const u8 {
     if (!hw.IS_ARMV7) {
         return std.fmt.bufPrint(out, "QuickJS requires ARMv7 (Pi 2/3)", .{}) catch out[0..0];
     }
+    if (!init()) return std.fmt.bufPrint(out, "QuickJS service unavailable", .{}) catch out[0..0];
     cap_len = 0;
     var res_buf: [512]u8 = @splat(0);
-    _ = remox_qjs_eval(code.ptr, @intCast(code.len), &res_buf, res_buf.len);
+    js_start_us = hw.nowUs();
+    _ = js.eval(code.ptr, @intCast(code.len), &res_buf, res_buf.len);
 
     var rlen: usize = 0;
     while (rlen < res_buf.len and res_buf[rlen] != 0) : (rlen += 1) {}

@@ -564,6 +564,55 @@ pub fn measureTextMono(text: []const u8, height_px: f32) i32 {
     return @intFromFloat(@ceil(@as(f32, @floatFromInt(text.len)) * MONO_CELL * scale));
 }
 
+// Only the disk desktop needs this workspace. Keep fractional advances
+// and cache rasterized coverage at half-pixel horizontal positions. The
+// underlying glyph paths, scaling and antialiasing are shared with TV Calib.
+const GlyphCache = struct {
+    const cols = 40;
+    const rows = 56;
+    const pad = 4;
+    const slots = 896;
+    const Key = struct { ch: u8, phase: u8, scale: f32, stroke: f32 };
+    var keys: [slots]Key = @splat(.{ .ch = 0, .phase = 0, .scale = 0, .stroke = 0 });
+    var masks: [slots][cols * rows]u8 = undefined;
+    var scratch: [cols * rows]u32 = undefined;
+    var replace: usize = 0;
+
+    fn coverage(key: Key) *const [cols * rows]u8 {
+        for (&keys, 0..) |*k, i| {
+            if (k.ch == key.ch and k.phase == key.phase and k.scale == key.scale and k.stroke == key.stroke) return &masks[i];
+            if (k.ch == 0) break;
+        }
+        const index = replace;
+        replace = (replace + 1) % slots;
+        @memset(&scratch, 0xff000000);
+        drawSvgPath(&scratch, cols, cols, rows, if (key.phase == 0) pad else pad + 0.5, pad, key.scale, key.stroke, 0xffffffff, GLYPHS[key.ch - 32].d);
+        for (&masks[index], &scratch) |*a, px| a.* = @truncate(px);
+        keys[index] = key;
+        return &masks[index];
+    }
+
+    fn draw(buf: [*]u32, pitch: usize, w: usize, h: usize, x: f32, y: f32, ch: u8, scale: f32, stroke: f32, color: u32) void {
+        if (scale > 3.61 or stroke > 4) return drawSvgPath(buf, pitch, w, h, x, y, scale, stroke, color, GLYPHS[ch - 32].d);
+        const half: i32 = @intFromFloat(@round(x * 2));
+        const left = @divFloor(half, 2) - pad;
+        const top = @as(i32, @intFromFloat(y)) - pad;
+        const x0 = @max(0, left);
+        const x1 = @min(@as(i32, @intCast(w)), left + cols);
+        const y0 = @max(0, top);
+        const y1 = @min(@as(i32, @intCast(h)), top + rows);
+        if (x1 <= x0 or y1 <= y0) return;
+        const mask = coverage(.{ .ch = ch, .phase = @intCast(@mod(half, 2)), .scale = scale, .stroke = stroke });
+        for (@intCast(y0)..@intCast(y1)) |py| {
+            const row = buf + py * pitch + @as(usize, @intCast(x0));
+            const offset: usize = @intCast((@as(i32, @intCast(py)) - top) * cols + x0 - left);
+            for (mask[offset..][0..@intCast(x1 - x0)], 0..) |alpha, px| {
+                if (alpha != 0) row[px] = blendPx(row[px], color, alpha);
+            }
+        }
+    }
+};
+
 /// Render crisp scalable proportional Sans-Serif vector typography at ANY pixel height!
 pub fn drawTextProp(
     buf: [*]u32,
@@ -587,7 +636,7 @@ pub fn drawTextProp(
         const gw = gl.w * scale;
         if (cx > max_x) break;
         if (gl.d.len > 0 and cx + gw >= 0) {
-            drawSvgPath(buf, pitch, fb_w, fb_h, cx, fy, scale, stroke_px, col, gl.d);
+            if (@hasDecl(@import("root"), "disk_desktop")) GlyphCache.draw(buf, pitch, fb_w, fb_h, cx, fy, ch, scale, stroke_px, col) else drawSvgPath(buf, pitch, fb_w, fb_h, cx, fy, scale, stroke_px, col, gl.d);
         }
         cx += (gl.w + TRACKING) * scale;
     }
@@ -618,8 +667,22 @@ pub fn drawTextMono(
         if (gl.d.len > 0 and cx + cell_px >= 0) {
             // Center glyph inside its fixed cell for balanced monospace rhythm
             const off_x = @max((MONO_CELL - 1.2 - gl.w) * 0.5, 0.0) * scale;
-            drawSvgPath(buf, pitch, fb_w, fb_h, cx + off_x, fy, scale, stroke_px, col, gl.d);
+            if (@hasDecl(@import("root"), "disk_desktop")) GlyphCache.draw(buf, pitch, fb_w, fb_h, cx + off_x, fy, ch, scale, stroke_px, col) else drawSvgPath(buf, pitch, fb_w, fb_h, cx + off_x, fy, scale, stroke_px, col, gl.d);
         }
         cx += cell_px;
+    }
+}
+
+test "cached glyphs preserve strokes and clip at all four sides" {
+    var a: [64 * 64]u32 = undefined;
+    var b: [64 * 64]u32 = undefined;
+    for ([_]f32{ -6, 8.5, 59 }) |x| {
+        for ([_]f32{ -12, 8, 57 }) |y| {
+            @memset(&a, 0xff000000);
+            @memset(&b, 0xff000000);
+            GlyphCache.draw(&a, 64, 64, 64, x, y, 'g', 3.5, 3.0, 0xffffffff);
+            drawSvgPath(&b, 64, 64, 64, x, y, 3.5, 3.0, 0xffffffff, GLYPHS['g' - 32].d);
+            for (a, b) |ca, cb| try std.testing.expect(@abs(@as(i32, @intCast(ca & 255)) - @as(i32, @intCast(cb & 255))) <= 1);
+        }
     }
 }

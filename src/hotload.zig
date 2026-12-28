@@ -11,7 +11,7 @@ pub const MAX_IMAGE_SIZE: usize = 12 * 1024 * 1024;
 const TRAMPOLINE_ADDR: usize = 0x01F0_0000; // 31 MB mark (untouched by 0x8000 copy)
 
 // BCM2835/2836/2837 Power Manager / Hardware Watchdog registers
-const PM_BASE: u32 = hw.PERIPH_BASE + 0x0010_0000;
+pub const PM_BASE: u32 = hw.PERIPH_BASE + 0x0010_0000;
 const PM_RSTC: u32 = PM_BASE + 0x1C;
 const PM_WDOG: u32 = PM_BASE + 0x24;
 const PM_PASSWORD: u32 = 0x5A00_0000;
@@ -31,6 +31,13 @@ pub fn stageCompSlice(size: usize) []u8 {
     return ptr[0..size];
 }
 
+// 244..256 MiB on Pi 2, above the Matrix service staging area.
+pub fn deltaScratch(size: usize) []u8 {
+    const layout = @import("service_abi.zig");
+    const ptr: [*]u8 = @ptrFromInt(layout.staging + layout.max_image);
+    return ptr[0..size];
+}
+
 pub fn crc32(data: []const u8) u32 {
     var crc: u32 = 0xFFFF_FFFF;
     for (data) |b| {
@@ -47,7 +54,7 @@ pub fn crc32(data: []const u8) u32 {
     return ~crc;
 }
 
-pub var hw_wdog_armed: u32 align(32) = 0;
+pub var hw_wdog_armed: u32 align(32) linksection(".foundation_vault.ro") = 0;
 
 /// Arm BCM hardware watchdog timer (65536 ticks/sec, max ~15s).
 /// If not fed before expiry, BCM2836 silicon performs a full hardware reboot back to golden SD ROM!
@@ -61,7 +68,7 @@ pub fn armWatchdog(seconds: u32) void {
     @atomicStore(u32, &hw_wdog_armed, 1, .release);
 }
 
-/// Feed the Always-Armed BCM Silicon Watchdog (called by Core 3 Immortal Debugger every loop!).
+/// Only the Foundation coordinator feeds the running-system watchdog.
 pub fn feedWatchdog(seconds: u32) void {
     if (@atomicLoad(u32, &hw_wdog_armed, .acquire) == 0) return;
     const secs: u32 = @min(@max(seconds, 1), 15);
@@ -79,6 +86,15 @@ pub fn disarmWatchdog() void {
 
 /// Trigger an immediate clean hardware reboot (~15ms) back to the SD card golden ROM.
 pub fn hardReboot() noreturn {
+    if (hyp_el2.isActive()) {
+        _ = hyp_el2.control(.reset);
+        while (true) {}
+    }
+    resetHardware();
+}
+
+pub fn resetHardware() noreturn {
+    @atomicStore(u32, &hw_wdog_armed, 0, .release);
     hw.write32(PM_WDOG, PM_PASSWORD | 1024); // ~15 ms
     const cur = hw.read32(PM_RSTC);
     hw.write32(PM_RSTC, PM_PASSWORD | (cur & PM_RSTC_WRCFG_CLR) | PM_RSTC_WRCFG_FULL_RESET);
@@ -96,8 +112,7 @@ fn cleanRangeToPoC(start: usize, len: usize) void {
         asm volatile ("mcr p15, 0, %[a], c7, c10, 1"
             :
             : [a] "r" (@as(u32, @truncate(addr))),
-            : .{ .memory = true }
-        );
+            : .{ .memory = true });
     }
     hw.dsb();
 }
@@ -108,10 +123,15 @@ pub fn execStagedKernel(image_size: usize) noreturn {
     // 0. Safely park secondary cores (Cores 1..3) into high-RAM stub (0x01F01000) & stop Core 0 timer!
     smp.disableIrq();
     smp.disableCoreTimer(0);
-    smp.parkSecondaryCoresForHotload();
+    if (!smp.parkSecondaryCoresForHotload()) {
+        // Other CPUs may already be parked. Recover from the SD image.
+        hardReboot();
+    }
 
     // 1. Arm Mars-Rover 15s hardware watchdog so any broken kernel auto-recovers to SD ROM!
-    armWatchdog(15);
+    if (hyp_el2.isActive()) {
+        if (!hyp_el2.control(.reload)) hardReboot();
+    } else armWatchdog(@import("foundation_policy.zig").hotload_watchdog_seconds);
 
     // 1. Copy position-independent trampoline to 0x01F00000
     const t_start = @intFromPtr(&hotload_trampoline_start);
@@ -134,8 +154,7 @@ pub fn execStagedKernel(image_size: usize) noreturn {
     asm volatile ("mcr p15, 0, %[z], c7, c5, 0"
         :
         : [z] "r" (@as(u32, 0)),
-        : .{ .memory = true }
-    );
+        : .{ .memory = true });
     hw.dsb();
     hw.isb();
 
@@ -153,8 +172,7 @@ pub fn execStagedKernel(image_size: usize) noreturn {
     asm volatile ("mcr p15, 0, %[v], c1, c0, 0"
         :
         : [v] "r" (sctlr),
-        : .{ .memory = true }
-    );
+        : .{ .memory = true });
     hw.dsb();
     hw.isb();
 

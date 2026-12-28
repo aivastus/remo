@@ -6,3 +6,11 @@ zig-out/
 firmware/*.bin
 firmware/*.elf
 firmware/*.dat
+
+# Local REMOX distributions may contain retail assets
+*.rpg
+*.prg
+*.pak
+__pycache__/
+.remox/
+*.rms

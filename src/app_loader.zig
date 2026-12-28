@@ -80,7 +80,7 @@ fn cstrLen(buf: []const u8) usize {
 }
 
 /// Flush newly written app machine code from D-cache to PoC & invalidate I-cache across all cores!
-fn syncCodeCaches(start: usize, len: usize) void {
+pub fn syncCodeCaches(start: usize, len: usize) void {
     const line: usize = 32;
     var a: usize = start & ~(line - 1);
     const end: usize = start + len + 64;
@@ -88,8 +88,7 @@ fn syncCodeCaches(start: usize, len: usize) void {
         asm volatile ("mcr p15, 0, %[addr], c7, c10, 1" // DCCMVAC
             :
             : [addr] "r" (@as(u32, @truncate(a))),
-            : .{ .memory = true }
-        );
+            : .{ .memory = true });
     }
     hw.dsb();
     // Invalidate entire instruction cache (+ Inner Shareable broadcast on ARMv7!)
@@ -97,14 +96,12 @@ fn syncCodeCaches(start: usize, len: usize) void {
         asm volatile ("mcr p15, 0, %[z], c7, c1, 0" // ICIALLUIS
             :
             : [z] "r" (@as(u32, 0)),
-            : .{ .memory = true }
-        );
+            : .{ .memory = true });
     } else {
         asm volatile ("mcr p15, 0, %[z], c7, c5, 0"
             :
             : [z] "r" (@as(u32, 0)),
-            : .{ .memory = true }
-        );
+            : .{ .memory = true });
     }
     hw.dsb();
     hw.isb();
@@ -147,6 +144,7 @@ pub fn installFromBytes(data: []const u8) ?usize {
     const slot = target orelse return null;
 
     const base_addr = APP_MEM_BASE + slot * APP_SLOT_STRIDE;
+    if (sched.sandboxBusy(base_addr)) return null;
     const dst: [*]u8 = @ptrFromInt(base_addr);
     @memcpy(dst[0..data.len], data);
     const bss_len: usize = @min(hdr.bss_size, 256 * 1024);
@@ -183,10 +181,20 @@ pub fn installFromBytes(data: []const u8) ?usize {
 
 /// Launch an installed `.rapp` app in REAL hardware-isolated ARMv7 USR mode (MMU Domain = slot + 1)!
 pub fn launchSlot(slot: usize) u32 {
+    return launchBound(slot, 0, null);
+}
+
+pub fn launchBound(slot: usize, arg: usize, bind: ?*const fn (u32) void) u32 {
+    return launchWithBudget(slot, arg, bind, 0);
+}
+
+fn launchWithBudget(slot: usize, arg: usize, bind: ?*const fn (u32) void, budget_us: u64) u32 {
+    const flags = app_lock.lockIrqSave();
+    defer app_lock.unlockIrqRestore(flags);
     if (slot >= MAX_APPS or !apps[slot].used) return 0;
     const name = apps[slot].nameSlice();
     const dom: u8 = @intCast(slot + 1);
-    const pid = sched.spawnUserSandbox(name, apps[slot].entry_addr, apps[slot].base_addr, dom, 0);
+    const pid = sched.spawnBound(name, apps[slot].entry_addr, apps[slot].base_addr, dom, arg, budget_us, bind);
     if (pid != 0) {
         log_mod.logFmt("Spawned RAPP '{s}' as PID {d} [ARMv7 USR/Domain {d} @ 0x{X:0>8}]", .{
             name, pid, dom, apps[slot].base_addr,
@@ -195,43 +203,25 @@ pub fn launchSlot(slot: usize) u32 {
     return pid;
 }
 
-/// Built-in live hardware security demonstration: spawns a real ARMv7 USR-mode exploit in Domain 8
-/// that attempts to read Kernel RAM (0x00008000) -> Cortex-A7 silicon MMU triggers immediate DABT trap!
-pub fn launchRogueExploitTest() u32 {
-    const slot: usize = MAX_APPS - 1; // Slot 7 -> Domain 8 @ 0x0670_0000
-    const base_addr = APP_MEM_BASE + slot * APP_SLOT_STRIDE;
-    const code_ptr: [*]u32 = @ptrFromInt(base_addr + 0x40);
-    code_ptr[0] = 0xE3A0_1902; // mov r1, #0x8000 (Kernel _start address — FORBIDDEN to USR mode!)
-    code_ptr[1] = 0xE591_0000; // ldr r0, [r1]    <-- SILICON HARDWARE MMU DATA ABORT FIRES HERE!
-    code_ptr[2] = 0xE3A0_7001; // mov r7, #1 (SYS_EXIT — never reached!)
-    code_ptr[3] = 0xEF00_0000; // svc #0
-    const tramp_ptr: [*]u32 = @ptrFromInt(base_addr + 0x000F_FFE0);
-    tramp_ptr[0] = 0xE3A0_7001;
-    tramp_ptr[1] = 0xEF00_0000;
-    syncCodeCaches(base_addr, 256);
-    syncCodeCaches(base_addr + 0x000F_FFE0, 64);
-
-    const pid = sched.spawnUserSandbox("rogue_exploit", base_addr + 0x40, base_addr, 8, 0);
-    log_mod.logFmt("SEC-TEST: Spawned rogue_exploit (PID {d}) in USR/Domain 8 -> targeting kernel 0x00008000", .{pid});
-    return pid;
+// Diagnostic applications use the same domain allocation and busy-slot
+// checks as any other application. Never overwrite a fixed user slot.
+fn diagnostic(comptime name: []const u8, budget_us: u64) u32 {
+    if (!hw.IS_ARMV7) return 0;
+    const disk = stageSlice(MAX_APP_SIZE);
+    const size = @import("remoxfs.zig").readFile("bin/" ++ name ++ ".rapp", disk) orelse return 0;
+    if (size < @sizeOf(RappHeader)) return 0;
+    const hdr: *align(1) const RappHeader = @ptrCast(disk.ptr);
+    if (!std.mem.eql(u8, hdr.name[0..cstrLen(&hdr.name)], name)) return 0;
+    const slot = installFromBytes(disk[0..size]) orelse return 0;
+    return launchWithBudget(slot, 0, null, budget_us);
 }
 
-/// Built-in live WCET RTOS hardware fuse test: spawns a rogue ARMv7 USR-mode infinite loop (`b .`)
-/// in Domain 7 with a strict 50 ms WCET budget -> ARMv7 CNTP Hardware Timer banishes it straight to Sin City!
-pub fn launchWcetHogTest() u32 {
-    const slot: usize = MAX_APPS - 2; // Slot 6 -> Domain 7 @ 0x0660_0000
-    const base_addr = APP_MEM_BASE + slot * APP_SLOT_STRIDE;
-    const code_ptr: [*]u32 = @ptrFromInt(base_addr + 0x40);
-    code_ptr[0] = 0xEAFF_FFFE; // b . (tight infinite CPU hog in USR mode — tries to starve the core!)
-    const tramp_ptr: [*]u32 = @ptrFromInt(base_addr + 0x000F_FFE0);
-    tramp_ptr[0] = 0xE3A0_7001;
-    tramp_ptr[1] = 0xEF00_0000;
-    syncCodeCaches(base_addr, 256);
-    syncCodeCaches(base_addr + 0x000F_FFE0, 64);
+pub fn launchRogueExploitTest() u32 {
+    return diagnostic("rogue_exploit", 0);
+}
 
-    const pid = sched.spawnUserSandboxWithWcet("wcet_hog", base_addr + 0x40, base_addr, 7, 0, 50_000);
-    log_mod.logFmt("WCET-TEST: Spawned wcet_hog (PID {d}) in USR/Domain 7 with 50ms hardware CNTP fuse!", .{pid});
-    return pid;
+pub fn launchWcetHogTest() u32 {
+    return diagnostic("wcet_hog", 50_000);
 }
 
 /// Launch an installed `.rapp` app by name (or numeric slot string "0".."7").
