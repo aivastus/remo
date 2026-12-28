@@ -5,9 +5,11 @@
 hdmi_force_hotplug=1
 hdmi_drive=2
 
-# Native 1080p @ 50Hz PAL — exact 1:1 Amiga 50Hz VBL refresh & 2x2 integer 4K scale on LG CX
+# 720p @ 120Hz (CEA VIC 47, 148.5 MHz pixel clock — 2.4x less OLED motion blur on LG CX!)
+# (Alternatives: hdmi_mode=41 = 720p@100Hz 2x PAL, hdmi_mode=31 = 1080p@50Hz, hdmi_mode=16 = 1080p@60Hz)
 hdmi_group=1
-hdmi_mode=31
+hdmi_mode=47
+hdmi_force_mode=1
 
 # Full edge-to-edge 1920x1080 (zero black border! Exact 3x3 integer scale of 640x360)
 # Tip: On LG CX OLED, set Picture -> Aspect Ratio -> Just Scan: On for 1:1 edge perfection.

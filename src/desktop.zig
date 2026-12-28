@@ -389,8 +389,8 @@ pub const Desktop = struct {
         console_mod.drawStringXY(buf_vol, pitch, DESK_W, DESK_H, lx, ly, s2, 0xFF0A_5028, null, 1, 1);
         ly += 14;
 
-        const s5 = std.fmt.bufPrint(&b, "Display  : 1080p50 PAL  Cal={d}x{d} (L={d} R={d} T={d} B={d}) HDMI={s}", .{
-            info.cal.activeW(), info.cal.activeH(),
+        const s5 = std.fmt.bufPrint(&b, "Display  : {d}x{d} HDMI  Cal={d}x{d} (L={d} R={d} T={d} B={d}) Audio={s}", .{
+            info.cal.fb_w, info.cal.fb_h, info.cal.activeW(), info.cal.activeH(),
             info.cal.left, info.cal.right, info.cal.top, info.cal.bottom, info.hdmi_status,
         }) catch b[0..0];
         console_mod.drawStringXY(buf_vol, pitch, DESK_W, DESK_H, lx, ly, s5, 0xFF18_4888, null, 1, 1);
@@ -459,9 +459,9 @@ pub const Desktop = struct {
     pub fn render(self: *Desktop, info: *const DesktopInfo, stats: *net_mod.LiveStats) void {
         if (!self.fb.ok) return;
 
-        // Pace flips to <= 50 Hz (20ms) so we NEVER overwrite a buffer still being scanned out by 1080p50 HDMI!
+        // Pace flips to <= 120 Hz (8.3ms) so cursor glides silky-smooth on 120Hz LG CX OLED!
         const now = hw.nowUs();
-        if (self.last_flip_us != 0 and (now -% self.last_flip_us) < 20_000) {
+        if (self.last_flip_us != 0 and (now -% self.last_flip_us) < 8_000) {
             return;
         }
 
@@ -470,11 +470,13 @@ pub const Desktop = struct {
         const buf_vol: [*]volatile u32 = @ptrCast(&desk_canvas);
         const pitch: usize = DESK_W;
 
-        // Calibrated safe area in 960x540 coordinates (/2 from 1920x1080)
-        const ml: i32 = @divTrunc(info.cal.left, 2);
-        const mr: i32 = @divTrunc(info.cal.right, 2);
-        const mt: i32 = @divTrunc(info.cal.top, 2);
-        const mb: i32 = @divTrunc(info.cal.bottom, 2);
+        // Calibrated safe area scaled dynamically from native display size -> 960x540!
+        const fw: i32 = @intCast(@max(info.cal.fb_w, 1));
+        const fh: i32 = @intCast(@max(info.cal.fb_h, 1));
+        const ml: i32 = @divTrunc(info.cal.left * @as(i32, DESK_W), fw);
+        const mr: i32 = @divTrunc(info.cal.right * @as(i32, DESK_W), fw);
+        const mt: i32 = @divTrunc(info.cal.top * @as(i32, DESK_H), fh);
+        const mb: i32 = @divTrunc(info.cal.bottom * @as(i32, DESK_H), fh);
         const vis_x0 = ml;
         const vis_y0 = mt;
         const vis_x1 = @as(i32, DESK_W) - mr;

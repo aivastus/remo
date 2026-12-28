@@ -112,8 +112,10 @@ pub const TestCardState = struct {
     btn_save: BtnRect = .{},
 
     pub fn enter(self: *TestCardState, initial_cal: CalibRect) bool {
-        self.fb = mailbox.initFramebuffer(1920, 1080, true);
-        if (!self.fb.ok) self.fb = mailbox.initFramebuffer(1920, 1080, false);
+        const tw: u32 = if (initial_cal.fb_w >= 640) initial_cal.fb_w else 1920;
+        const th: u32 = if (initial_cal.fb_h >= 360) initial_cal.fb_h else 1080;
+        self.fb = mailbox.initFramebuffer(tw, th, true);
+        if (!self.fb.ok) self.fb = mailbox.initFramebuffer(tw, th, false);
         if (!self.fb.ok) {
             self.fb = mailbox.initFramebuffer(640, 360, false);
             if (!self.fb.ok) return false;

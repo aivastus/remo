@@ -76,10 +76,12 @@ fn blitFrame(
 ) void {
     const dst: [*]u32 = @ptrFromInt(dst_arm_addr);
 
-    const ml: usize = @intCast(@max(@divTrunc(cal.left, 3), 0));
-    const mr: usize = @intCast(@max(@divTrunc(cal.right, 3), 0));
-    const mt: usize = @intCast(@max(@divTrunc(cal.top, 3), 0));
-    const mb: usize = @intCast(@max(@divTrunc(cal.bottom, 3), 0));
+    const fw: i32 = @intCast(@max(cal.fb_w, 1));
+    const fh: i32 = @intCast(@max(cal.fb_h, 1));
+    const ml: usize = @intCast(@max(@divTrunc(cal.left * @as(i32, FB_W), fw), 0));
+    const mr: usize = @intCast(@max(@divTrunc(cal.right * @as(i32, FB_W), fw), 0));
+    const mt: usize = @intCast(@max(@divTrunc(cal.top * @as(i32, FB_H), fh), 0));
+    const mb: usize = @intCast(@max(@divTrunc(cal.bottom * @as(i32, FB_H), fh), 0));
 
     const y_start: usize = @min(mt + (if (hud_on) HUD_H else 0), FB_H);
     const y_end: usize = if (mb < FB_H) FB_H - mb else 0;
@@ -650,14 +652,23 @@ export fn kernelMain(r0: u32, r1: u32, r2: u32, boot_cpsr: u32) callconv(.c) nor
     const core_mhz = board.clk_core / 1_000_000;
     const ram_mb = (board.arm_mem_size + board.vc_mem_size) / (1024 * 1024);
 
-    // Fresh boot respects your LG CX OLED calibration (L=38 R=39 T=22 B=22 -> 640x360 /3 margins!)
-    var cal: testcard.CalibRect = .{ .left = 38, .right = 39, .top = 22, .bottom = 22 };
+    // Auto-adapt LG CX 4% overscan calibration to native HDMI resolution (1280x720@120Hz or 1920x1080@50Hz!)
+    const nat_w: u32 = if (board.disp_w >= 640) board.disp_w else 1920;
+    const nat_h: u32 = if (board.disp_h >= 360) board.disp_h else 1080;
+    var cal: testcard.CalibRect = .{
+        .fb_w = nat_w,
+        .fb_h = nat_h,
+        .left = @divTrunc(38 * @as(i32, @intCast(nat_w)), 1920),
+        .right = @divTrunc(39 * @as(i32, @intCast(nat_w)), 1920),
+        .top = @divTrunc(22 * @as(i32, @intCast(nat_h)), 1080),
+        .bottom = @divTrunc(22 * @as(i32, @intCast(nat_h)), 1080),
+    };
     var con = console_mod.Console.initCalibrated(
         boot_fb,
-        @intCast(@divTrunc(cal.left + 2, 3)),
-        @intCast(@divTrunc(cal.right + 2, 3)),
-        @intCast(@divTrunc(cal.top + 2, 3)),
-        @intCast(@divTrunc(cal.bottom + 2, 3)),
+        @intCast(@divTrunc(cal.left * @as(i32, FB_W), @as(i32, @intCast(nat_w)))),
+        @intCast(@divTrunc(cal.right * @as(i32, FB_W), @as(i32, @intCast(nat_w)))),
+        @intCast(@divTrunc(cal.top * @as(i32, FB_H), @as(i32, @intCast(nat_h)))),
+        @intCast(@divTrunc(cal.bottom * @as(i32, FB_H), @as(i32, @intCast(nat_h)))),
     );
     con.drawHeaderBar("REMOX v1.0 - SMP MULTICORE BOOT");
     con.printLine(0xFFFF_FFFF, 1, "Hardware : {s} | {s} @ {d}MHz (CPSR=0x{X:0>8})", .{ board_name, cpu_name, arm_mhz, boot_cpsr });
