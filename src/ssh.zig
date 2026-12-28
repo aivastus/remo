@@ -591,6 +591,10 @@ pub const SshSession = struct {
                         self.closeChannelClean(conn, 0);
                         return .reboot;
                     },
+                    .crash_core0 => {
+                        self.closeChannelClean(conn, 0);
+                        return .crash_core0;
+                    },
                     .set_app => |m| {
                         self.sendPrompt(conn);
                         return .{ .set_app = m };

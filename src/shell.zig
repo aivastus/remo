@@ -11,6 +11,7 @@ const js_runtime = @import("js_runtime.zig");
 const mailbox = @import("mailbox.zig");
 const fat32 = @import("fat32.zig");
 const remoxfs = @import("remoxfs.zig");
+const multikernel = @import("multikernel.zig");
 const log_mod = @import("log.zig");
 const ipv6 = @import("ipv6.zig");
 
@@ -18,6 +19,7 @@ pub const ShellEffect = union(enum) {
     none,
     exit_session,
     reboot,
+    crash_core0,
     set_app: u8,
 };
 
@@ -68,6 +70,8 @@ pub fn execute(cmdline: []const u8, ctx: *const ShellCtx, out: []u8) ShellResult
             "  tune <ms|prio|fair> - OSDI '26 Xkernel live scheduler tuning\r\n" ++
             "  apps / run <name> / kill <pid> - Manage isolated USR-mode .rapp apps\r\n" ++
             "  exploit           - Launch rogue USR-mode exploit -> test hardware MMU trap!\r\n" ++
+            "  cores / crashdump - Show 4-Core Multikernel status & Core 3 Debugger dump\r\n" ++
+            "  crash0            - Intentionally panic Core 0 -> watch Core 3 seize control!\r\n" ++
             "  ls / cat <f> / write <f> <txt> / rm <f> - REMOXFS v1 CoW filesystem\r\n" ++
             "  fs-run <f.rapp>   - Load & launch persistent .rapp from REMOXFS v1\r\n" ++
             "  sd-info / sd-ls / sd-cat <f> - Inspect EMMC & FAT32 boot partition\r\n" ++
@@ -84,6 +88,14 @@ pub fn execute(cmdline: []const u8, ctx: *const ShellCtx, out: []u8) ShellResult
 
     if (std.mem.eql(u8, cmd, "reboot")) {
         return .{ .text = copyOut(out, "Triggering hardware watchdog reboot...\r\n"), .effect = .reboot };
+    }
+
+    if (std.mem.eql(u8, cmd, "cores") or std.mem.eql(u8, cmd, "crashdump")) {
+        return .{ .text = multikernel.formatStatus(out) };
+    }
+
+    if (std.mem.eql(u8, cmd, "crash0")) {
+        return .{ .text = copyOut(out, "Triggering intentional Core 0 panic -> OS-3 Immortal Debugger taking over!\r\n"), .effect = .crash_core0 };
     }
 
     if (std.mem.eql(u8, cmd, "uname")) {

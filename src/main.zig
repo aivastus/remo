@@ -18,6 +18,7 @@ const js_runtime = @import("js_runtime.zig");
 const emmc = @import("emmc.zig");
 const fat32 = @import("fat32.zig");
 const remoxfs = @import("remoxfs.zig");
+const multikernel = @import("multikernel.zig");
 
 const OsMode = enum { desktop, nexus7, testcard };
 
@@ -37,13 +38,55 @@ var net_stack: net_mod.NetStack = .{};
 var tc_state: testcard.TestCardState = .{};
 var desk: desktop_mod.Desktop = .{};
 
-pub fn panic(msg: []const u8, _: ?*std.builtin.StackTrace, _: ?usize) noreturn {
+pub fn panic(msg: []const u8, _: ?*std.builtin.StackTrace, ret_addr: ?usize) noreturn {
     hw.uartPuts("\n!!! REMO KERNEL PANIC: ");
     hw.uartPuts(msg);
     hw.uartPuts(" !!!\n");
     log_mod.append("PANIC: ");
     log_mod.appendLine(msg);
-    while (true) {}
+    const sp_val = asm volatile ("mov %[r], sp"
+        : [r] "=r" (-> u32),
+    );
+    const lr_val = asm volatile ("mov %[r], lr"
+        : [r] "=r" (-> u32),
+    );
+    const cpsr_val = asm volatile ("mrs %[r], cpsr"
+        : [r] "=r" (-> u32),
+    );
+    const pc_val: u32 = if (ret_addr) |ra| @truncate(ra) else lr_val;
+    if (smp.coreId() == 0) {
+        // Hand control to OS-3 Immortal Debugger on Core 3!
+        multikernel.reportCore0Crash(msg, pc_val, lr_val, sp_val, cpsr_val, 0, 0);
+        smp.disableIrq();
+        smp.disableCoreTimer(0);
+    }
+    while (true) {
+        asm volatile ("wfi");
+    }
+}
+
+/// Runs on Physical Core 3 (OS-3 Immortal Debugger) after Core 0 crashes or hangs!
+/// Seizes LAN9514 Ethernet so SSH (`crashdump`, `log`, `reboot`) & `remo.py` stay 100% online!
+fn core3RescueNetLoop() callconv(.c) noreturn {
+    smp.disableCoreTimer(0);
+    var rescue_stats: net_mod.LiveStats = .{
+        .arm_mhz = 1000,
+        .fps_x10 = 0,
+        .hdmi_status = "core3-rescue",
+        .stage_label = "OS-3 IMMORTAL DEBUGGER (Core 0 Halted)",
+        .fb_base_addr = multikernel.rescue_fb_addr,
+        .fb_arm_addr = multikernel.rescue_fb_addr,
+        .fb_width = multikernel.rescue_fb_w,
+        .fb_height = multikernel.rescue_fb_h,
+        .fb_virt_height = multikernel.rescue_fb_h,
+        .fb_pitch = multikernel.rescue_fb_pitch,
+    };
+    while (true) {
+        multikernel.beat(3);
+        const act = net_stack.poll(&rescue_stats);
+        if (act == .reboot) doReboot();
+        hw.delayUs(500);
+    }
 }
 
 fn mixEngineAudio(eng: *engine.DemoEngine, out: []i16) void {
@@ -55,6 +98,7 @@ fn mixSilence(_: *engine.DemoEngine, out: []i16) void {
 }
 
 fn doHotload(sz: usize) noreturn {
+    multikernel.disarmCore0Watchdog();
     hw.delayMs(25);
     audio_dev.stop();
     net_stack.eth.shutdown();
@@ -62,6 +106,7 @@ fn doHotload(sz: usize) noreturn {
 }
 
 fn doReboot() noreturn {
+    multikernel.disarmCore0Watchdog();
     hw.delayMs(25);
     audio_dev.stop();
     net_stack.eth.shutdown();
@@ -220,22 +265,15 @@ fn drawExitPill(dst: [*]volatile u32, pitch_u32: usize, taps: u8, cal: *const te
     console_mod.drawStringXY(dst, pitch_u32, FB_W, FB_H, px + 8, py + 5, txt, 0xFFFF_E080, 0xFF28_1018, 1, 1);
 }
 
-fn drawUploadOverlay(fb: mailbox.Framebuffer, page: u32, up: *const net_mod.UploadState) void {
+/// Flicker-free double-buffered Swiss Modernist hot-reload progress card!
+fn drawUploadOverlay(fb: mailbox.Framebuffer, page_ptr: *u32, up: *const net_mod.UploadState) void {
     if (!fb.ok) return;
-    const dst = fb.backBuffer(page);
-    const pitch_u32: usize = @as(usize, fb.pitch) / 4;
     const fw: usize = fb.width;
     const fh: usize = fb.height;
-
-    const bw: usize = @min(500, fw - 40);
-    const bh: usize = 88;
+    const bw: usize = @min(480, fw - 40);
+    const bh: usize = 92;
     const bx: usize = (fw - bw) / 2;
     const by: usize = (fh - bh) / 2;
-    console_mod.fillRect(dst, pitch_u32, fw, fh, bx, by, bw, bh, 0xFF0D_1C3A);
-    console_mod.fillRect(dst, pitch_u32, fw, fh, bx, by, bw, 2, 0xFF40_C8FF);
-    console_mod.fillRect(dst, pitch_u32, fw, fh, bx, by + bh - 2, bw, 2, 0xFF40_C8FF);
-
-    console_mod.drawStringXY(dst, pitch_u32, fw, fh, bx + 18, by + 12, "REMO-NET LIVE OS HOT-RELOAD", 0xFFFF_F080, null, 2, 2);
 
     const pct: u32 = if (up.total_size > 0) @intCast((@as(u64, up.bytes_written) * 100) / up.total_size) else 0;
     var msg: [80]u8 = undefined;
@@ -245,16 +283,65 @@ fn drawUploadOverlay(fb: mailbox.Framebuffer, page: u32, up: *const net_mod.Uplo
         pct,
         up.chunks_rx,
     }) catch msg[0..];
-    console_mod.drawStringXY(dst, pitch_u32, fw, fh, bx + 18, by + 38, txt, 0xFF80_FF90, 0xFF0D_1C3A, 1, 1);
 
-    const bar_x = bx + 18;
-    const bar_y = by + 56;
-    const bar_w = bw - 36;
-    console_mod.fillRect(dst, pitch_u32, fw, fh, bar_x, bar_y, bar_w, 16, 0xFF1A_2A4A);
-    const fill_w = (bar_w * @min(pct, 100)) / 100;
-    if (fill_w > 0) {
-        console_mod.fillRect(dst, pitch_u32, fw, fh, bar_x, bar_y, fill_w, 16, 0xFF40_C8FF);
+    // If on Desktop (960x540), composite cleanly into cached desk_canvas & flip to off-screen Triple-Buffer page!
+    if (fw == desktop_mod.DESK_W and fh == desktop_mod.DESK_H) {
+        const buf: [*]u32 = &desktop_mod.desk_canvas;
+        const p32: usize = desktop_mod.DESK_W;
+        const bvol: [*]volatile u32 = @ptrCast(buf);
+        // Offset shadow + Swiss Archival Paper card + solid Ink Black frame + Swiss Red progress bar
+        console_mod.fillRect(bvol, p32, fw, fh, bx + 4, by + 4, bw, bh, 0xFF2B_2926);
+        console_mod.fillRect(bvol, p32, fw, fh, bx, by, bw, bh, 0xFFF4_F0E8);
+        console_mod.fillRect(bvol, p32, fw, fh, bx, by, bw, 2, 0xFF14_1413);
+        console_mod.fillRect(bvol, p32, fw, fh, bx, by + bh - 2, bw, 2, 0xFF14_1413);
+        console_mod.fillRect(bvol, p32, fw, fh, bx, by, 2, bh, 0xFF14_1413);
+        console_mod.fillRect(bvol, p32, fw, fh, bx + bw - 2, by, 2, bh, 0xFF14_1413);
+        console_mod.fillRect(bvol, p32, fw, fh, bx + 2, by + 2, bw - 4, 24, 0xFF14_1413);
+        console_mod.drawStringSans(buf, p32, fw, fh, @intCast(bx + 14), @intCast(by + 7), "REMOX // LIVE KERNEL HOT-RELOAD", 0xFFF4_F0E8, 1);
+        console_mod.drawStringSans(buf, p32, fw, fh, @intCast(bx + 14), @intCast(by + 36), txt, 0xFF14_1413, 1);
+
+        const bar_x = bx + 14;
+        const bar_y = by + 58;
+        const bar_w = bw - 28;
+        console_mod.fillRect(bvol, p32, fw, fh, bar_x, bar_y, bar_w, 18, 0xFFD8_D2C6);
+        const fill_w = (bar_w * @min(pct, 100)) / 100;
+        if (fill_w > 0) console_mod.fillRect(bvol, p32, fw, fh, bar_x, bar_y, fill_w, 18, 0xFFD6_2828);
+
+        const num_pages: u32 = if (fb.virt_height >= fb.height * 3) 3 else if (fb.virt_height >= fb.height * 2) 2 else 1;
+        const next_page: u32 = (page_ptr.* + 1) % num_pages;
+        const page_addr = fb.arm_addr + @as(usize, next_page) * @as(usize, fb.height) * @as(usize, fb.pitch);
+        const fb_dst: [*]u32 = @ptrFromInt(page_addr);
+        const fb_p32: usize = @as(usize, fb.pitch) / 4;
+        if (fb_p32 == desktop_mod.DESK_W) {
+            @memcpy(fb_dst[0 .. desktop_mod.DESK_W * desktop_mod.DESK_H], &desktop_mod.desk_canvas);
+        } else {
+            var ry: usize = 0;
+            while (ry < desktop_mod.DESK_H) : (ry += 1) {
+                @memcpy(fb_dst[ry * fb_p32 ..][0..desktop_mod.DESK_W], desktop_mod.desk_canvas[ry * desktop_mod.DESK_W ..][0..desktop_mod.DESK_W]);
+            }
+        }
+        hw.dsb();
+        if (num_pages > 1) {
+            page_ptr.* = next_page;
+            _ = mailbox.setVirtualOffset(0, next_page * fb.height);
+        }
+        return;
     }
+
+    // Fallback for non-desktop modes (TestCard / Nexus7)
+    const dst = fb.backBuffer(page_ptr.*);
+    const pitch_u32: usize = @as(usize, fb.pitch) / 4;
+    console_mod.fillRect(dst, pitch_u32, fw, fh, bx, by, bw, bh, 0xFFF4_F0E8);
+    console_mod.fillRect(dst, pitch_u32, fw, fh, bx, by, bw, 2, 0xFF14_1413);
+    console_mod.fillRect(dst, pitch_u32, fw, fh, bx, by + bh - 2, bw, 2, 0xFF14_1413);
+    console_mod.drawStringXY(dst, pitch_u32, fw, fh, bx + 16, by + 12, "REMOX LIVE HOT-RELOAD", 0xFFD6_2828, 0xFFF4_F0E8, 2, 2);
+    console_mod.drawStringXY(dst, pitch_u32, fw, fh, bx + 16, by + 38, txt, 0xFF14_1413, 0xFFF4_F0E8, 1, 1);
+    const bar_x = bx + 16;
+    const bar_y = by + 58;
+    const bar_w = bw - 32;
+    console_mod.fillRect(dst, pitch_u32, fw, fh, bar_x, bar_y, bar_w, 16, 0xFFD8_D2C6);
+    const fill_w = (bar_w * @min(pct, 100)) / 100;
+    if (fill_w > 0) console_mod.fillRect(dst, pitch_u32, fw, fh, bar_x, bar_y, fill_w, 16, 0xFFD6_2828);
     hw.dsb();
 }
 
@@ -299,6 +386,7 @@ fn syncFbStats(stats: *net_mod.LiveStats, fb: mailbox.Framebuffer, page: u32) vo
     stats.fb_height = fb.height;
     stats.fb_virt_height = fb.virt_height;
     stats.fb_pitch = fb.pitch;
+    multikernel.publishFb(stats.fb_arm_addr, fb.width, fb.height, fb.pitch);
 }
 
 /// Mode 1: Xerox-inspired REMO Desktop Windowing GUI (960x540, 2x2 integer scale -> 1080p)
@@ -319,18 +407,19 @@ noinline fn runDesktopLoop(
     var last_upload_ui_us: u64 = 0;
 
     while (true) {
+        multikernel.beat(0);
         audio_dev.pumpEngine(&demo_engine, mixSilence);
 
         if (net_stack.upload.active) {
             const act = net_stack.poll(stats);
             if (act == .exec_hotload) {
-                drawUploadOverlay(desk.fb, desk.page, &net_stack.upload);
+                drawUploadOverlay(desk.fb, &desk.page, &net_stack.upload);
                 doHotload(act.exec_hotload);
             }
             const now = hw.nowUs();
             if (now -% last_upload_ui_us >= 80_000) {
                 last_upload_ui_us = now;
-                drawUploadOverlay(desk.fb, desk.page, &net_stack.upload);
+                drawUploadOverlay(desk.fb, &desk.page, &net_stack.upload);
             }
             continue;
         }
@@ -368,6 +457,7 @@ noinline fn runDesktopLoop(
                 desk.dirty = true;
             },
             .reboot => doReboot(),
+            .crash_core0 => panic("Intentional Core 0 Panic Test (OS-3 Rescue Active!)", null, null),
             .exec_hotload => |sz| doHotload(sz),
             else => {},
         }
@@ -392,6 +482,7 @@ noinline fn runDesktopLoop(
                 .cal = cal.*,
             };
             desk.render(&dinfo, stats);
+            multikernel.publishFb(stats.fb_arm_addr, stats.fb_width, stats.fb_height, stats.fb_pitch);
         }
     }
 }
@@ -409,18 +500,19 @@ noinline fn runTestCardLoop(cal: *testcard.CalibRect, stats: *net_mod.LiveStats)
     var last_upload_ui_us: u64 = 0;
 
     while (true) {
+        multikernel.beat(0);
         audio_dev.pumpEngine(&demo_engine, mixSilence);
 
         if (net_stack.upload.active) {
             const act = net_stack.poll(stats);
             if (act == .exec_hotload) {
-                drawUploadOverlay(tc_state.fb, tc_state.page, &net_stack.upload);
+                drawUploadOverlay(tc_state.fb, &tc_state.page, &net_stack.upload);
                 doHotload(act.exec_hotload);
             }
             const now = hw.nowUs();
             if (now -% last_upload_ui_us >= 80_000) {
                 last_upload_ui_us = now;
-                drawUploadOverlay(tc_state.fb, tc_state.page, &net_stack.upload);
+                drawUploadOverlay(tc_state.fb, &tc_state.page, &net_stack.upload);
             }
             continue;
         }
@@ -509,17 +601,18 @@ noinline fn runNexus7Loop(cal: *testcard.CalibRect, stats: *net_mod.LiveStats) O
     var both_btns_down = false;
 
     while (true) {
+        multikernel.beat(0);
         if (net_stack.upload.active) {
             audio_dev.pumpEngine(&demo_engine, mixSilence);
             const act = net_stack.poll(stats);
             if (act == .exec_hotload) {
-                drawUploadOverlay(fb, cur_page, &net_stack.upload);
+                drawUploadOverlay(fb, &cur_page, &net_stack.upload);
                 doHotload(act.exec_hotload);
             }
             const now_u = hw.nowUs();
             if (now_u -% last_upload_ui_us >= 80_000) {
                 last_upload_ui_us = now_u;
-                drawUploadOverlay(fb, cur_page, &net_stack.upload);
+                drawUploadOverlay(fb, &cur_page, &net_stack.upload);
             }
             last_tick_us = now_u;
             continue;
@@ -611,6 +704,7 @@ noinline fn runNexus7Loop(cal: *testcard.CalibRect, stats: *net_mod.LiveStats) O
                     syncCalStats(stats, cal);
                 },
                 .reboot => doReboot(),
+                .crash_core0 => panic("Core 0 Panic inside Nexus 7 (OS-3 Rescue Active!)", null, null),
                 .exec_hotload => |sz| doHotload(sz),
             }
             if (net_stack.upload.active) break;
@@ -734,7 +828,9 @@ export fn kernelMain(r0: u32, r1: u32, r2: u32, boot_cpsr: u32) callconv(.c) nor
         cal.left, cal.right, cal.top, cal.bottom, cal.activeW(), cal.activeH(),
     });
 
-    // Wake up Cores 1, 2, 3 + install ARMv7 Exception Vectors + 100 Hz Preemptive Scheduler!
+    // Wake up Cores 1, 2, 3 + install ARMv7 Exception Vectors + 4-Core Barrelfish Multikernel!
+    multikernel.init();
+    multikernel.rescue_net_loop = core3RescueNetLoop;
     sched.init();
     smp.initTimerFreq();
     smp.installVectors();
@@ -812,7 +908,10 @@ export fn kernelMain(r0: u32, r1: u32, r2: u32, boot_cpsr: u32) callconv(.c) nor
         hotload.disarmWatchdog();
     }
 
-    // Master OS mode loop: boot straight into the Xerox-inspired REMO Desktop GUI!
+    // Arm Core 3 Immortal Debugger watchdog for Core 0 now that boot is complete!
+    multikernel.armCore0Watchdog();
+
+    // Master OS mode loop: boot straight into the Swiss Modernist REMOX Desktop!
     var mode: OsMode = .desktop;
     while (true) {
         mode = switch (mode) {

@@ -38,6 +38,7 @@ pub const ControlAction = union(enum) {
     set_app: u8, // 0=desktop, 1=nexus7, 2=testcard
     set_calib: struct { left: i16, right: i16, top: i16, bottom: i16 },
     reboot,
+    crash_core0,
     exec_hotload: usize, // verified image_size ready at 0x02000000
 };
 
@@ -1137,6 +1138,7 @@ pub const NetStack = struct {
 
         return switch (eff) {
             .reboot => .reboot,
+            .crash_core0 => .crash_core0,
             .set_app => |m| .{ .set_app = m },
             else => .none,
         };

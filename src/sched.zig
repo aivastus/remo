@@ -9,6 +9,7 @@ const std = @import("std");
 const hw = @import("hw.zig");
 const mmu = @import("mmu.zig");
 const smp = @import("smp.zig");
+const multikernel = @import("multikernel.zig");
 const log_mod = @import("log.zig");
 
 pub const MAX_PROCS: usize = 16;
@@ -442,7 +443,9 @@ pub fn spawn(name: []const u8, entry: ProcFn, arg: usize, priority: u8, affinity
 /// Start built-in SMP background daemon(s) after secondary cores are awake.
 pub fn startSystemDaemons() void {
     if (!hw.IS_ARMV7) return;
-    _ = spawn("kworker-smp", kworkerMain, 0, 2, -1, true);
+    _ = spawn("os2-vault", kworkerMain, 0, 2, 2, true);
+    // Dedicated OS-3 Immortal Debugger & Watchdog pinned EXCLUSIVELY to Core 3!
+    _ = spawn("os3-debugger", multikernel.core3ImmortalDebuggerMain, 0, 0, 3, true);
 }
 
 /// Terminate a user/background process by PID (cannot kill PID 0 or PID 1!).
@@ -501,9 +504,11 @@ fn pickNextSlotLocked(cid: u32, prev_slot: usize) usize {
     var step: usize = 1;
     while (step <= MAX_PROCS) : (step += 1) {
         const idx = (prev_slot + step) % MAX_PROCS;
-        if (idx == 0) continue; // Slot 0 is Core 0's UI thread
+        if (idx == 0) continue; // Slot 0 is Core 0's UI OS
         const p = &procs[idx];
         if (p.state != .ready) continue;
+        // Core 3 is reserved EXCLUSIVELY for OS-3 Immortal Debugger (affinity == 3)!
+        if (cid == 3 and p.core_affinity != 3) continue;
         if (p.core_affinity >= 0 and @as(u32, @intCast(p.core_affinity)) != cid) continue;
         const eff_prio: u8 = if (sched_policy == 1 and p.priority < 3) 1 else p.priority;
         if (eff_prio < best_prio) {
@@ -579,6 +584,7 @@ export fn remoxIrqPreempt(cid: u32, cur_sp: usize) callconv(.c) usize {
 
     const cs = &core_stats[cid];
     cs.ticks_total +%= 1;
+    if (cid == 1 or cid == 2) multikernel.beat(cid);
     const cur_slot = cs.cur_slot;
     if (cur_slot < MAX_PROCS) procs[cur_slot].ticks_total +%= 1;
 
@@ -746,6 +752,14 @@ export fn remoxSecurityTrap(kind: u32, fsr: u32, far: u32, fault_pc: u32) callco
         }
     }
     recordSecurityTrapLocked(kname, pid, pname_buf[0..pname_len], dom, fsr, far, fault_pc);
+
+    // If Core 0 itself hit a fatal kernel fault, hand control directly to Core 3 Immortal Debugger!
+    if (cid == 0) {
+        multikernel.reportCore0Crash(kname, fault_pc, 0, 0, 0x13, fsr, far);
+        smp.disableIrq();
+        smp.disableCoreTimer(0);
+        while (true) asm volatile ("wfi");
+    }
 
     // Pick next healthy task on this core and switch DACR!
     const next_slot = if (cid != 0) pickNextSlotLocked(cid, cur_slot) else 0;

@@ -1,7 +1,8 @@
-//! REMOX MovieOS Tactical Workstation GUI (960x540 -> 2x2 crisp 1080p on 65" LG CX OLED!).
-//! Powered by our original clean-room `REMOX Sans` 8x14 geometric typeface (zero Klingon!)
-//! and 100% REAL hardware telemetry: ARMv7 USR/SVC isolation, 16-domain MMU DACR traps,
-//! 4-core SMP load meters, REMOXFS v1 CoW vault, and SSH-2 Curve25519/ChaCha20 status.
+//! REMOX Swiss Modernist Paper Workstation GUI (960x540 -> 2x2 crisp 1080p on 65" LG CX OLED).
+//! Inspired by Bauhaus / Josef Muller-Brockmann Swiss Grid / Xerox Alto:
+//!   - Warm Archival Gallery Paper (#F4F0E8), Matte Stone Canvas (#DDD7CC), Deep Ink Black (#141413)
+//!   - Disciplined 3-ink accents: Swiss International Red (#D62828), Blueprint Cobalt (#1B4D7A), Pine (#1D6A4A)
+//!   - Original clean-room `REMOX Sans` 8x14 typeface — zero dark-mode neon clichés!
 
 const std = @import("std");
 const hw = @import("hw.zig");
@@ -14,6 +15,7 @@ const smp = @import("smp.zig");
 const sched = @import("sched.zig");
 const app_loader = @import("app_loader.zig");
 const remoxfs = @import("remoxfs.zig");
+const multikernel = @import("multikernel.zig");
 
 pub const DESK_W: u32 = 960;
 pub const DESK_H: u32 = 540;
@@ -21,20 +23,22 @@ pub const DESK_H: u32 = 540;
 // Cached ARM RAM shadow framebuffer (~2 MB) -> single atomic burst copy, zero flicker!
 pub var desk_canvas: [DESK_W * DESK_H]u32 align(32) = undefined;
 
-// OLED Tactical MovieOS Palette
-const COL_BG: u32 = 0xFF06_0A10;
-const COL_GRID: u32 = 0xFF10_1C2B;
-const COL_PANEL: u32 = 0xFF0B_121E;
-const COL_PANEL_HI: u32 = 0xFF10_1B2C;
-const COL_BAR: u32 = 0xFF0E_1726;
-const COL_BORDER_ACT: u32 = 0xFF22_D3EE; // Electric cyan hairline
-const COL_BORDER_DIM: u32 = 0xFF24_364D;
-const COL_INK: u32 = 0xFFE8_F2FF;
-const COL_MUTED: u32 = 0xFF7B_96B4;
-const COL_CYAN: u32 = 0xFF22_D3EE;
-const COL_EMERALD: u32 = 0xFF34_D399;
-const COL_AMBER: u32 = 0xFFF5_9E0B;
-const COL_CRIMSON: u32 = 0xFFFB_4868;
+// Swiss Modernist Print Palette (Gallery Paper + Deep Ink + 3 Bauhaus Inks)
+const COL_STONE: u32 = 0xFFDD_D7CC; // Warm architectural matte stone desk
+const COL_TICK: u32 = 0xFFC2_BBB0; // Subtle registration marks
+const COL_PAPER: u32 = 0xFFF4_F0E8; // Warm archival gallery paper
+const COL_PAPER_ALT: u32 = 0xFFE9_E3D7; // Recessed paper tray
+const COL_SHADOW: u32 = 0xFF2B_2926; // Hard architectural ink shadow
+const COL_INK: u32 = 0xFF14_1413; // Deep typographic ink black
+const COL_MUTED: u32 = 0xFF60_5B52; // Warm graphite secondary ink
+const COL_RULE: u32 = 0xFFC5_BEB1; // Crisp hairline divider
+const COL_RED: u32 = 0xFFD6_2828; // Swiss International Red
+const COL_RED_TINT: u32 = 0xFFF7_E3E1; // Soft rose paper tint for alert card
+const COL_COBALT: u32 = 0xFF1B_4D7A; // Blueprint Cobalt ink
+const COL_COBALT_TINT: u32 = 0xFFE2_EAF0; // Selected plate tint
+const COL_PINE: u32 = 0xFF1D_6A4A; // Botanical Pine ink (USR sandbox / OK)
+const COL_PINE_TINT: u32 = 0xFFE2_EFE8; // Clean vault paper tint
+const COL_OCHRE: u32 = 0xFFC9_7E12; // Bauhaus Ochre
 
 pub const AppChoice = enum {
     none,
@@ -63,12 +67,12 @@ const IconDef = struct {
 const ICONS = [_]IconDef{
     .{ .id = 0, .label = "Nexus 7", .desc = "Andromeda 1994 Amiga demo (5x ESC or 5x L+R exit)", .rel_x = 24, .rel_y = 36 },
     .{ .id = 1, .label = "TV Calib", .desc = "1080p broadcast test card (1px green/red border)", .rel_x = 132, .rel_y = 36 },
-    .{ .id = 2, .label = "Sec Mon", .desc = "Focus Tactical Security & 4-Core SMP Monitor", .rel_x = 240, .rel_y = 36 },
+    .{ .id = 2, .label = "Monitor", .desc = "Focus 4-Core Multikernel & Security Vault", .rel_x = 240, .rel_y = 36 },
     .{ .id = 3, .label = "Exploit", .desc = "Test ARMv7 USR/MMU trap (targets kernel 0x8000)", .rel_x = 348, .rel_y = 36 },
     .{ .id = 4, .label = "Reboot", .desc = "Clean hardware watchdog reboot to SD ROM", .rel_x = 456, .rel_y = 36 },
 };
 
-// Sleek high-contrast tactical arrow cursor (12x18)
+// Crisp Swiss Black-Ink / White-Core Arrow Cursor (12x18)
 const CURSOR_W: usize = 12;
 const CURSOR_H: usize = 18;
 const CURSOR_BMP = [CURSOR_H][CURSOR_W]u8{
@@ -120,8 +124,8 @@ pub const Desktop = struct {
     last_click_us: u64 = 0,
     last_click_icon: u8 = 255,
 
-    win_apps: Window = .{ .x = 30, .y = 46, .w = 576, .h = 196, .title = "COMMAND DECK // APPS & SANDBOX", .visible = true },
-    win_sys: Window = .{ .x = 30, .y = 252, .w = 880, .h = 256, .title = "SECURITY VAULT & 4-CORE SMP MONITOR", .visible = true },
+    win_apps: Window = .{ .x = 30, .y = 46, .w = 576, .h = 196, .title = "01 / APPLICATIONS & SANDBOX", .visible = true },
+    win_sys: Window = .{ .x = 30, .y = 252, .w = 880, .h = 256, .title = "02 / 4-CORE MULTIKERNEL & SECURITY VAULT", .visible = true },
     front_win: u8 = 0,
     dragging_win: ?u8 = null,
     drag_off_x: i32 = 0,
@@ -148,7 +152,6 @@ pub const Desktop = struct {
         const vis_w: i32 = @as(i32, DESK_W) - ml - mr;
         const vis_h: i32 = @as(i32, DESK_H) - mt - mb;
 
-        // Always reset clean geometry & selection on first init (eliminates any stale state!)
         if (!self.initialized) {
             self.initialized = true;
             self.selected_icon = 0;
@@ -157,21 +160,21 @@ pub const Desktop = struct {
             self.last_click_icon = 255;
             self.cursor_x = ml + @divTrunc(vis_w, 2);
             self.cursor_y = mt + @divTrunc(vis_h, 2);
-            const panel_w = @min(vis_w - 24, 886);
+            const panel_w = @min(vis_w - 28, 886);
             self.win_apps = .{
-                .x = ml + 12,
-                .y = mt + 34,
+                .x = ml + 14,
+                .y = mt + 36,
                 .w = @min(panel_w, 578),
                 .h = 194,
-                .title = "COMMAND DECK // APPS & USR SANDBOX",
+                .title = "01 / APPLICATIONS & USR SANDBOX",
                 .visible = true,
             };
             self.win_sys = .{
-                .x = ml + 12,
-                .y = mt + 238,
+                .x = ml + 14,
+                .y = mt + 242,
                 .w = panel_w,
-                .h = @min(vis_h - 246, 260),
-                .title = "TACTICAL SECURITY VAULT & 4-CORE SMP MONITOR",
+                .h = @min(vis_h - 252, 260),
+                .title = "02 / 4-CORE MULTIKERNEL & SECURITY VAULT",
                 .visible = true,
             };
         }
@@ -207,92 +210,85 @@ pub const Desktop = struct {
         console_mod.drawStringSans(buf, pitch, DESK_W, DESK_H, x, y, txt, col, 1);
     }
 
-    /// Sleek geometric OLED icons (48x48)
+    /// Bauhaus / Swiss Poster Geometric Print Icons (48x48)
     fn drawAppIcon(buf: [*]u32, pitch: usize, icon_id: u8, ix: i32, iy: i32) void {
         const sz: i32 = 48;
-        fillBox(buf, pitch, ix, iy, sz, sz, 0xFF09_101B);
-        strokeBox(buf, pitch, ix, iy, sz, sz, 0xFF1F_344D);
+        fillBox(buf, pitch, ix, iy, sz, sz, COL_PAPER);
+        strokeBox(buf, pitch, ix, iy, sz, sz, COL_INK);
 
         switch (icon_id) {
             0 => {
-                // Nexus 7: Andromeda glowing cyan/violet prism
+                // Nexus 7: Bold Blueprint Cobalt triangle prism on Ink-Black print block
+                fillBox(buf, pitch, ix + 3, iy + 3, sz - 6, sz - 6, COL_INK);
                 var ty: i32 = 0;
                 while (ty < 24) : (ty += 1) {
                     const half = @divTrunc(ty * 15, 24);
                     const y = iy + 11 + ty;
-                    putPx(buf, pitch, ix + 24 - half, y, COL_CYAN);
-                    putPx(buf, pitch, ix + 24 - half + 1, y, 0xFF81_8CF8);
-                    putPx(buf, pitch, ix + 24 + half, y, COL_CYAN);
-                    putPx(buf, pitch, ix + 24 + half - 1, y, 0xFF81_8CF8);
+                    putPx(buf, pitch, ix + 24 - half, y, COL_PAPER);
+                    putPx(buf, pitch, ix + 24 - half + 1, y, COL_COBALT);
+                    putPx(buf, pitch, ix + 24 + half, y, COL_PAPER);
+                    putPx(buf, pitch, ix + 24 + half - 1, y, COL_COBALT);
                 }
-                fillBox(buf, pitch, ix + 9, iy + 35, 31, 2, COL_CYAN);
+                fillBox(buf, pitch, ix + 9, iy + 35, 31, 2, COL_RED);
             },
             1 => {
-                // TV Calib: 1px red/green precision frame + color bars
-                strokeBox(buf, pitch, ix + 4, iy + 4, sz - 8, sz - 8, 0xFFFF_0000);
-                strokeBox(buf, pitch, ix + 5, iy + 5, sz - 10, sz - 10, 0xFF00_FF00);
-                const bars = [_]u32{ 0xFFE2_E8F0, 0xFFFACC15, 0xFF22_D3EE, 0xFF34_D399, 0xFFE8_79F9, 0xFFFB_4868, 0xFF3B_82F6 };
+                // TV Calib: Crisp Swiss Red outer / Pine Green inner border + Bauhaus bars
+                strokeBox(buf, pitch, ix + 4, iy + 4, sz - 8, sz - 8, COL_RED);
+                strokeBox(buf, pitch, ix + 5, iy + 5, sz - 10, sz - 10, COL_PINE);
+                const bars = [_]u32{ COL_INK, COL_OCHRE, COL_COBALT, COL_PINE, COL_RED, COL_PAPER_ALT };
                 var bx: i32 = 0;
                 while (bx < 34) : (bx += 1) {
-                    const col = bars[@min(@as(usize, @intCast(@divTrunc(bx * 7, 34))), 6)];
+                    const col = bars[@min(@as(usize, @intCast(@divTrunc(bx * 6, 34))), 5)];
                     fillBox(buf, pitch, ix + 7 + bx, iy + 12, 1, 24, col);
                 }
             },
             2 => {
-                // Sec Mon: emerald tactical shield + 4-core telemetry bars
-                fillBox(buf, pitch, ix + 9, iy + 26, 6, 12, COL_CYAN);
-                fillBox(buf, pitch, ix + 18, iy + 18, 6, 20, COL_EMERALD);
-                fillBox(buf, pitch, ix + 27, iy + 12, 6, 26, COL_EMERALD);
-                fillBox(buf, pitch, ix + 36, iy + 22, 5, 16, COL_AMBER);
-                fillBox(buf, pitch, ix + 7, iy + 39, 34, 1, COL_MUTED);
+                // Monitor: 4-Core Multikernel Swiss bar diagram (Core 3 highlighted in Swiss Red!)
+                fillBox(buf, pitch, ix + 8, iy + 24, 6, 15, COL_INK);
+                fillBox(buf, pitch, ix + 17, iy + 16, 6, 23, COL_COBALT);
+                fillBox(buf, pitch, ix + 26, iy + 20, 6, 19, COL_PINE);
+                fillBox(buf, pitch, ix + 35, iy + 10, 6, 29, COL_RED);
+                fillBox(buf, pitch, ix + 6, iy + 40, 36, 2, COL_INK);
             },
             3 => {
-                // Exploit Test: crimson tactical target reticle (tests real hardware MMU trap!)
-                strokeBox(buf, pitch, ix + 10, iy + 10, 28, 28, COL_CRIMSON);
-                strokeBox(buf, pitch, ix + 16, iy + 16, 16, 16, COL_AMBER);
-                fillBox(buf, pitch, ix + 23, iy + 6, 2, 36, COL_CRIMSON);
-                fillBox(buf, pitch, ix + 6, iy + 23, 36, 2, COL_CRIMSON);
-                fillBox(buf, pitch, ix + 21, iy + 21, 6, 6, 0xFFFF_FFFF);
+                // Exploit Test: Swiss Red architectural crosshair emblem
+                strokeBox(buf, pitch, ix + 10, iy + 10, 28, 28, COL_RED);
+                strokeBox(buf, pitch, ix + 11, iy + 11, 26, 26, COL_RED);
+                fillBox(buf, pitch, ix + 23, iy + 6, 2, 36, COL_INK);
+                fillBox(buf, pitch, ix + 6, iy + 23, 36, 2, COL_INK);
+                fillBox(buf, pitch, ix + 20, iy + 20, 8, 8, COL_RED);
             },
             else => {
-                // Reboot: sleek amber power arc
-                strokeBox(buf, pitch, ix + 13, iy + 13, 22, 22, COL_AMBER);
-                strokeBox(buf, pitch, ix + 14, iy + 14, 20, 20, COL_AMBER);
-                fillBox(buf, pitch, ix + 20, iy + 10, 8, 8, 0xFF09_101B);
-                fillBox(buf, pitch, ix + 23, iy + 8, 2, 14, COL_INK);
+                // Reboot: Braun/Bauhaus bold geometric power ring
+                strokeBox(buf, pitch, ix + 12, iy + 12, 24, 24, COL_INK);
+                strokeBox(buf, pitch, ix + 13, iy + 13, 22, 22, COL_INK);
+                fillBox(buf, pitch, ix + 19, iy + 9, 10, 8, COL_PAPER);
+                fillBox(buf, pitch, ix + 23, iy + 7, 2, 16, COL_OCHRE);
             },
         }
     }
 
     fn drawWindowChrome(buf: [*]u32, pitch: usize, win: *const Window, active: bool) void {
-        // Dark translucent-feel OLED panel body
-        fillBox(buf, pitch, win.x, win.y, win.w, win.h, COL_PANEL);
-        const bcol = if (active) COL_BORDER_ACT else COL_BORDER_DIM;
-        strokeBox(buf, pitch, win.x, win.y, win.w, win.h, bcol);
+        // Hard 4px architectural ink drop-shadow (pure Swiss print depth!)
+        fillBox(buf, pitch, win.x + 4, win.y + 4, win.w, win.h, COL_SHADOW);
+        // Warm archival gallery paper sheet
+        fillBox(buf, pitch, win.x, win.y, win.w, win.h, COL_PAPER);
+        // Crisp 2px solid Ink Black outer border
+        strokeBox(buf, pitch, win.x, win.y, win.w, win.h, COL_INK);
+        strokeBox(buf, pitch, win.x + 1, win.y + 1, win.w - 2, win.h - 2, COL_INK);
 
-        // MovieOS tactical corner brackets (6px bright L-accents on all 4 corners!)
-        const ccol = if (active) COL_CYAN else 0xFF3E_5878;
-        fillBox(buf, pitch, win.x, win.y, 8, 2, ccol);
-        fillBox(buf, pitch, win.x, win.y, 2, 8, ccol);
-        fillBox(buf, pitch, win.x + win.w - 8, win.y, 8, 2, ccol);
-        fillBox(buf, pitch, win.x + win.w - 2, win.y, 2, 8, ccol);
-        fillBox(buf, pitch, win.x, win.y + win.h - 2, 8, 2, ccol);
-        fillBox(buf, pitch, win.x, win.y + win.h - 8, 2, 8, ccol);
-        fillBox(buf, pitch, win.x + win.w - 8, win.y + win.h - 2, 8, 2, ccol);
-        fillBox(buf, pitch, win.x + win.w - 2, win.y + win.h - 8, 2, 8, ccol);
+        // Bold Swiss typographic title band (24px)
+        const tb_col: u32 = if (active) COL_INK else 0xFF7B_756B;
+        fillBox(buf, pitch, win.x + 2, win.y + 2, win.w - 4, 23, tb_col);
+        // Surgical 6px Swiss Red active square mark!
+        if (active) fillBox(buf, pitch, win.x + 9, win.y + 9, 8, 8, COL_RED);
+        drawText(buf, pitch, win.x + 24, win.y + 6, win.title, COL_PAPER);
 
-        // Header strip (24px)
-        fillBox(buf, pitch, win.x + 1, win.y + 1, win.w - 2, 23, if (active) COL_PANEL_HI else 0xFF0D_1522);
-        fillBox(buf, pitch, win.x + 1, win.y + 24, win.w - 2, 1, bcol);
-        // Active status indicator dot
-        fillBox(buf, pitch, win.x + 10, win.y + 9, 6, 6, if (active) COL_EMERALD else COL_MUTED);
-        drawText(buf, pitch, win.x + 22, win.y + 6, win.title, if (active) COL_INK else COL_MUTED);
-
-        // Close button [X]
+        // Close box [x]
         const cx = win.x + win.w - 22;
         const cy = win.y + 5;
-        fillBox(buf, pitch, cx, cy, 16, 15, 0xFF16_2234);
-        strokeBox(buf, pitch, cx, cy, 16, 15, bcol);
+        fillBox(buf, pitch, cx, cy, 16, 15, COL_PAPER);
+        strokeBox(buf, pitch, cx, cy, 16, 15, COL_INK);
         drawText(buf, pitch, cx + 4, cy + 1, "x", COL_INK);
     }
 
@@ -303,7 +299,6 @@ pub const Desktop = struct {
 
         const sel_idx: usize = @min(@as(usize, self.selected_icon), ICONS.len - 1);
 
-        // 5 sleek geometric icons
         for (ICONS) |ic| {
             const bx = w.x + ic.rel_x;
             const by = w.y + ic.rel_y;
@@ -311,21 +306,22 @@ pub const Desktop = struct {
             const is_hov = (self.hover_icon != null and self.hover_icon.? == ic.id);
 
             if (is_sel) {
-                fillBox(buf, pitch, bx - 8, by - 6, 86, 76, 0xFF13_2840);
-                strokeBox(buf, pitch, bx - 8, by - 6, 86, 76, COL_CYAN);
+                fillBox(buf, pitch, bx - 8, by - 6, 86, 76, COL_COBALT_TINT);
+                strokeBox(buf, pitch, bx - 8, by - 6, 86, 76, COL_COBALT);
+                fillBox(buf, pitch, bx - 8, by - 6, 86, 3, COL_RED);
             } else if (is_hov) {
-                fillBox(buf, pitch, bx - 8, by - 6, 86, 76, 0xFF0F_1D30);
-                strokeBox(buf, pitch, bx - 8, by - 6, 86, 76, 0xFF34_5478);
+                fillBox(buf, pitch, bx - 8, by - 6, 86, 76, COL_PAPER_ALT);
+                strokeBox(buf, pitch, bx - 8, by - 6, 86, 76, COL_MUTED);
             }
 
             drawAppIcon(buf, pitch, ic.id, bx + 11, by);
             const lbl_w: i32 = @intCast(ic.label.len * 8);
             const lx = bx + 35 - @divTrunc(lbl_w, 2);
-            drawText(buf, pitch, lx, by + 53, ic.label, if (is_sel) COL_CYAN else COL_INK);
+            drawText(buf, pitch, lx, by + 53, ic.label, if (is_sel) COL_COBALT else COL_INK);
         }
 
-        // Sandbox `.rapp` chips row
-        fillBox(buf, pitch, w.x + 10, w.y + w.h - 68, w.w - 20, 1, 0xFF1A_2C42);
+        // Sandbox `.rapp` strip
+        fillBox(buf, pitch, w.x + 12, w.y + w.h - 68, w.w - 24, 1, COL_RULE);
         const rapp_y = w.y + w.h - 62;
         var chip_x = w.x + 14;
         var any_rapp = false;
@@ -336,23 +332,23 @@ pub const Desktop = struct {
             const ctxt = std.fmt.bufPrint(&cb, "> {s} v{d}", .{ a.nameSlice(), a.version }) catch a.nameSlice();
             const cw: i32 = @intCast(ctxt.len * 8 + 14);
             if (chip_x + cw > w.x + w.w - 14) break;
-            fillBox(buf, pitch, chip_x, rapp_y, cw, 20, 0xFF0C_2A22);
-            strokeBox(buf, pitch, chip_x, rapp_y, cw, 20, COL_EMERALD);
-            drawText(buf, pitch, chip_x + 7, rapp_y + 3, ctxt, COL_EMERALD);
+            fillBox(buf, pitch, chip_x, rapp_y, cw, 20, COL_PINE_TINT);
+            strokeBox(buf, pitch, chip_x, rapp_y, cw, 20, COL_PINE);
+            drawText(buf, pitch, chip_x + 7, rapp_y + 3, ctxt, COL_PINE);
             chip_x += cw + 8;
         }
         if (!any_rapp) {
-            drawText(buf, pitch, w.x + 14, rapp_y + 3, "USR Sandbox: ready (ssh remox@remox.local -> fs-run / exploit)", COL_MUTED);
+            drawText(buf, pitch, w.x + 14, rapp_y + 3, "USR Sandbox ready  |  ssh remox@remox.local -> fs-run / exploit", COL_MUTED);
         }
 
-        // Bottom context bar + crisp Launch button (guaranteed non-overlapping!)
+        // Contextual footer + bold Ink-Black LAUNCH button (zero overlap!)
         const sel = ICONS[sel_idx];
         const btn_w: i32 = 86;
         const btn_x = w.x + w.w - btn_w - 14;
         const btn_y = w.y + w.h - 32;
-        fillBox(buf, pitch, btn_x, btn_y, btn_w, 24, 0xFF0E_3A52);
-        strokeBox(buf, pitch, btn_x, btn_y, btn_w, 24, COL_CYAN);
-        drawText(buf, pitch, btn_x + 19, btn_y + 5, "LAUNCH", COL_INK);
+        fillBox(buf, pitch, btn_x, btn_y, btn_w, 24, COL_INK);
+        fillBox(buf, pitch, btn_x, btn_y, 5, 24, COL_RED);
+        drawText(buf, pitch, btn_x + 21, btn_y + 5, "LAUNCH", COL_PAPER);
 
         const max_chars = @min(sel.desc.len, 54);
         drawText(buf, pitch, w.x + 14, w.y + w.h - 27, sel.desc[0..max_chars], COL_INK);
@@ -367,83 +363,85 @@ pub const Desktop = struct {
         var ly = w.y + 34;
         var b: [128]u8 = undefined;
 
-        // === TOP ROW: Live 4-Core SMP Telemetry Bars ===
-        const smp_hdr = std.fmt.bufPrint(&b, "SMP CORES: {d}/4 ONLINE  |  QUANTUM: {d}ms  |  SYSCALLS: {d}  |  REMOXFS txg=#{d} ({d} files)", .{
-            smp.online_core_count, smp.quantum_ms, sched.syscall_count, remoxfs.fs.sb.txg, remoxfs.fs.sb.file_count,
+        // === TOP BAND: 4-Core Barrelfish Multikernel Telemetry ===
+        const mk_hdr = std.fmt.bufPrint(&b, "MULTIKERNEL 4-OS  |  QUANTUM {d}ms  |  SYSCALLS {d}  |  REMOXFS txg=#{d} ({d} files)", .{
+            smp.quantum_ms, sched.syscall_count, remoxfs.fs.sb.txg, remoxfs.fs.sb.file_count,
         }) catch b[0..0];
-        drawText(buf, pitch, lx, ly, smp_hdr, COL_CYAN);
+        drawText(buf, pitch, lx, ly, mk_hdr, COL_INK);
         ly += 20;
 
+        const tags = [_][]const u8{ "C0:UI ", "C1:USR", "C2:VLT", "C3:DBG" };
         var c: usize = 0;
         while (c < 4) : (c += 1) {
             const bx: i32 = lx + @as(i32, @intCast(c * 212));
             const online = smp.isCoreOnline(c);
             const pct = sched.core_stats[c].load_pct;
-            const bar_w: i32 = 132;
-            const clbl = std.fmt.bufPrint(&b, "C{d} {d: >3}%", .{ c, pct }) catch "C?";
-            drawText(buf, pitch, bx, ly, clbl, if (online) COL_INK else COL_MUTED);
-            fillBox(buf, pitch, bx + 62, ly + 2, bar_w, 10, 0xFF0E_1928);
-            strokeBox(buf, pitch, bx + 62, ly + 2, bar_w, 10, 0xFF22_3852);
+            const bar_w: i32 = 104;
+            const clbl = std.fmt.bufPrint(&b, "{s} {d: >3}%", .{ tags[c], pct }) catch "C?";
+            const tcol: u32 = if (c == 3) COL_RED else if (online) COL_INK else COL_MUTED;
+            drawText(buf, pitch, bx, ly, clbl, tcol);
+            fillBox(buf, pitch, bx + 90, ly + 2, bar_w, 10, COL_PAPER_ALT);
+            strokeBox(buf, pitch, bx + 90, ly + 2, bar_w, 10, COL_INK);
             if (online) {
-                const fill_w: i32 = @divTrunc(@as(i32, pct) * (bar_w - 2), 100);
-                const col: u32 = if (pct > 75) COL_CRIMSON else if (pct > 30) COL_CYAN else COL_EMERALD;
-                if (fill_w > 0) fillBox(buf, pitch, bx + 63, ly + 3, fill_w, 8, col);
+                const fill_w: i32 = if (c == 3) (bar_w - 2) else @divTrunc(@as(i32, pct) * (bar_w - 2), 100);
+                const col: u32 = if (c == 3) COL_RED else if (pct > 75) COL_RED else if (pct > 25) COL_COBALT else COL_PINE;
+                if (fill_w > 0) fillBox(buf, pitch, bx + 91, ly + 3, fill_w, 8, col);
             }
         }
         ly += 20;
 
-        fillBox(buf, pitch, w.x + 12, ly, w.w - 24, 1, 0xFF1A_2C42);
+        fillBox(buf, pitch, w.x + 12, ly, w.w - 24, 1, COL_INK);
         ly += 8;
 
-        // === SPLIT VIEW: Left = Security Vault, Right = Live Process Table ===
+        // === SPLIT GRID: Left = Hardware Security Vault, Right = Process Table ===
         const split_x = w.x + 414;
-        fillBox(buf, pitch, split_x, ly, 1, w.y + w.h - ly - 10, 0xFF1A_2C42);
+        fillBox(buf, pitch, split_x, ly, 1, w.y + w.h - ly - 10, COL_RULE);
 
-        // Left: Hardware Security Vault
         var sy = ly;
-        drawText(buf, pitch, lx, sy, "HARDWARE SECURITY VAULT", COL_EMERALD);
+        drawText(buf, pitch, lx, sy, "SECURITY VAULT & CORE 3 WATCHDOG", COL_COBALT);
         sy += 18;
         drawText(buf, pitch, lx, sy, "ISOLATION : ARMv7 USR/SVC + 16 MMU DOMAINS", COL_INK);
         sy += 16;
         drawText(buf, pitch, lx, sy, "SSH-2     : CURVE25519 + ED25519 + CHACHA20", COL_INK);
         sy += 16;
-        const net_s = std.fmt.bufPrint(&b, "NETWORK   : remox.local ({d}.{d}.{d}.{d} / IPv6)", .{
-            info.ip[0], info.ip[1], info.ip[2], info.ip[3],
-        }) catch b[0..0];
-        drawText(buf, pitch, lx, sy, net_s, COL_MUTED);
+        const dbg_hb = @atomicLoad(u32, &multikernel.core_ticks[3], .acquire);
+        const net_s = std.fmt.bufPrint(&b, "CORE 3 OS : IMMORTAL DEBUGGER ARMED (hb={d})", .{dbg_hb}) catch b[0..0];
+        drawText(buf, pitch, lx, sy, net_s, COL_RED);
         sy += 16;
-        const disp_s = std.fmt.bufPrint(&b, "DISPLAY   : {d}x{d} OLED  AUDIO:{s}  {d}MHz", .{
-            info.cal.activeW(), info.cal.activeH(), info.hdmi_status, info.arm_mhz,
+        const disp_s = std.fmt.bufPrint(&b, "NET/DISP  : remox.local ({d}.{d}.{d}.{d}) {d}x{d}", .{
+            info.ip[0], info.ip[1], info.ip[2], info.ip[3], info.cal.activeW(), info.cal.activeH(),
         }) catch b[0..0];
         drawText(buf, pitch, lx, sy, disp_s, COL_MUTED);
         sy += 20;
 
-        // Live Intrusion Trap Box (turns crimson when Cortex-A7 silicon kills a rogue process!)
+        // Live Perimeter / Hardware MMU Trap Card
         const box_w: i32 = split_x - lx - 14;
         if (sched.sec_faults_blocked == 0) {
-            fillBox(buf, pitch, lx, sy, box_w, 42, 0xFF0A_241C);
-            strokeBox(buf, pitch, lx, sy, box_w, 42, COL_EMERALD);
-            drawText(buf, pitch, lx + 10, sy + 5, "PERIMETER STATUS: CLEAN (0 TRAPS)", COL_EMERALD);
-            drawText(buf, pitch, lx + 10, sy + 22, "Click [Exploit] icon to test MMU fault trap", COL_MUTED);
+            fillBox(buf, pitch, lx, sy, box_w, 42, COL_PINE_TINT);
+            strokeBox(buf, pitch, lx, sy, box_w, 42, COL_PINE);
+            fillBox(buf, pitch, lx, sy, 5, 42, COL_PINE);
+            drawText(buf, pitch, lx + 12, sy + 5, "PERIMETER CLEAN  (0 HARDWARE TRAPS)", COL_PINE);
+            drawText(buf, pitch, lx + 12, sy + 22, "Click [Exploit] or run ssh -> crash0 / exploit", COL_MUTED);
         } else {
-            fillBox(buf, pitch, lx, sy, box_w, 42, 0xFF2B_0D18);
-            strokeBox(buf, pitch, lx, sy, box_w, 42, COL_CRIMSON);
+            fillBox(buf, pitch, lx, sy, box_w, 42, COL_RED_TINT);
+            strokeBox(buf, pitch, lx, sy, box_w, 42, COL_RED);
+            fillBox(buf, pitch, lx, sy, 6, 42, COL_RED);
             const kstr = sched.sec_last_kind[0..sched.sec_last_kind_len];
             const pstr = sched.sec_last_proc[0..sched.sec_last_proc_len];
             const t1 = std.fmt.bufPrint(&b, "TRAP x{d}: {s} KILLED PID {d} ({s})", .{
                 sched.sec_faults_blocked, kstr, sched.sec_last_pid, pstr,
             }) catch b[0..0];
-            drawText(buf, pitch, lx + 10, sy + 5, t1, COL_CRIMSON);
-            const t2 = std.fmt.bufPrint(&b, "USR/D{d} -> DFAR=0x{X:0>8} FSR=0x{X:0>4} BLOCKED!", .{
+            drawText(buf, pitch, lx + 14, sy + 5, t1, COL_RED);
+            const t2 = std.fmt.bufPrint(&b, "USR/D{d} -> DFAR=0x{X:0>8} FSR=0x{X:0>4} BLOCKED", .{
                 sched.sec_last_domain, sched.sec_last_addr, sched.sec_last_fsr & 0xFFFF,
             }) catch b[0..0];
-            drawText(buf, pitch, lx + 10, sy + 22, t2, COL_AMBER);
+            drawText(buf, pitch, lx + 14, sy + 22, t2, COL_INK);
         }
 
-        // Right: Live Process Table with Ring/Domain Badges!
+        // Right Column: Live Process Table
         const rx = split_x + 14;
         var py = ly;
-        drawText(buf, pitch, rx, py, "PID  ST   RING    CPU  C  PROCESS", COL_CYAN);
+        drawText(buf, pitch, rx, py, "PID  ST   RING    CPU  C  PROCESS", COL_COBALT);
         py += 18;
         var shown: usize = 0;
         for (&sched.procs) |*p| {
@@ -451,11 +449,16 @@ pub const Desktop = struct {
             if (shown >= 7) break;
             const core_ch: u8 = if (p.running_core < 4) ('0' + p.running_core) else '-';
             var rbuf: [8]u8 = undefined;
-            const ring = if (p.is_kernel) "KRN/D0" else (std.fmt.bufPrint(&rbuf, "USR/D{d}", .{p.domain_id}) catch "USR   ");
+            const ring = if (p.core_affinity == 3)
+                "OS3/DB"
+            else if (p.is_kernel)
+                "KRN/D0"
+            else
+                (std.fmt.bufPrint(&rbuf, "USR/D{d}", .{p.domain_id}) catch "USR   ");
             const pl = std.fmt.bufPrint(&b, "{d: >3}  {s} {s:<6} {d: >3}%  {c}  {s}", .{
                 p.pid, p.state.shortName(), ring, p.cpu_pct, core_ch, p.nameSlice(),
             }) catch b[0..0];
-            const pcol: u32 = if (p.state == .zombie) COL_CRIMSON else if (!p.is_kernel) COL_EMERALD else if (p.state == .running) COL_INK else COL_MUTED;
+            const pcol: u32 = if (p.state == .zombie) COL_RED else if (p.core_affinity == 3) COL_RED else if (!p.is_kernel) COL_PINE else COL_INK;
             drawText(buf, pitch, rx, py, pl, pcol);
             py += 16;
             shown += 1;
@@ -469,7 +472,7 @@ pub const Desktop = struct {
             while (cx < CURSOR_W) : (cx += 1) {
                 const v = CURSOR_BMP[cy][cx];
                 if (v == 0) continue;
-                const col: u32 = if (v == 1) 0xFF00_0000 else COL_CYAN;
+                const col: u32 = if (v == 1) COL_INK else COL_PAPER;
                 putPx(buf, pitch, self.cursor_x + @as(i32, @intCast(cx)), self.cursor_y + @as(i32, @intCast(cy)), col);
             }
         }
@@ -495,7 +498,7 @@ pub const Desktop = struct {
         const vis_x1 = @as(i32, DESK_W) - mr;
         const vis_y1 = @as(i32, DESK_H) - mb;
 
-        // 1. Deep Obsidian OLED Canvas with subtle 24px tactical precision grid
+        // 1. Warm Matte Stone Architectural Desk (pure OLED black outside calibrated margins)
         var y: i32 = 0;
         while (y < DESK_H) : (y += 1) {
             const row = buf[@as(usize, @intCast(y)) * pitch ..][0..DESK_W];
@@ -505,28 +508,29 @@ pub const Desktop = struct {
             }
             if (vis_x0 > 0) @memset(row[0..@intCast(vis_x0)], 0xFF00_0000);
             if (vis_x1 < DESK_W) @memset(row[@intCast(vis_x1)..DESK_W], 0xFF00_0000);
-            const grid_y = (@rem(y - vis_y0, 24) == 0);
+            const tick_y = (@rem(y - vis_y0, 32) == 0);
             var x = vis_x0;
             while (x < vis_x1) : (x += 1) {
-                row[@intCast(x)] = if (grid_y and @rem(x - vis_x0, 24) == 0) COL_GRID else COL_BG;
+                row[@intCast(x)] = if (tick_y and @rem(x - vis_x0, 32) == 0) COL_TICK else COL_STONE;
             }
         }
 
-        // 2. Top Tactical Command Bar (26px tall, REMOX Sans 8x14!)
+        // 2. Bold Swiss Modernist Ink-Black Top Bar (26px tall, single Swiss Red emblem!)
         const bar_h: i32 = 26;
-        fillBox(buf, pitch, vis_x0, vis_y0, vis_x1 - vis_x0, bar_h, COL_BAR);
-        fillBox(buf, pitch, vis_x0, vis_y0 + bar_h - 1, vis_x1 - vis_x0, 1, COL_CYAN);
+        fillBox(buf, pitch, vis_x0, vis_y0, vis_x1 - vis_x0, bar_h, COL_INK);
+        fillBox(buf, pitch, vis_x0, vis_y0, 8, bar_h, COL_RED);
+        fillBox(buf, pitch, vis_x0, vis_y0 + bar_h - 1, vis_x1 - vis_x0, 1, COL_INK);
 
         var b: [140]u8 = undefined;
-        drawText(buf, pitch, vis_x0 + 10, vis_y0 + 6, "REMOX v1.6  |  [Deck]  [Monitor]  [Calib]  [Nexus 7]", COL_INK);
+        drawText(buf, pitch, vis_x0 + 16, vis_y0 + 6, "REMOX 1.7  |  [Deck]  [Monitor]  [Calib]  [Nexus 7]", COL_PAPER);
 
-        const right_bar = std.fmt.bufPrint(&b, "remox.local  |  SSH-2  |  MMU:LOCKED  |  {d}s", .{
+        const right_bar = std.fmt.bufPrint(&b, "remox.local  |  4-OS  |  SSH-2  |  {d}s", .{
             now / 1_000_000,
         }) catch b[0..0];
-        const rx = @max(vis_x1 - @as(i32, @intCast(right_bar.len * 8)) - 12, vis_x0 + 440);
-        drawText(buf, pitch, rx, vis_y0 + 6, right_bar, COL_EMERALD);
+        const rx = @max(vis_x1 - @as(i32, @intCast(right_bar.len * 8)) - 14, vis_x0 + 440);
+        drawText(buf, pitch, rx, vis_y0 + 6, right_bar, COL_PAPER);
 
-        // 3. Draw windows in Z-order
+        // 3. Draw Swiss Paper sheets in Z-order
         if (self.front_win == 0) {
             self.drawSysWindow(buf, pitch, false, info);
             self.drawAppsWindow(buf, pitch, true);
@@ -535,7 +539,7 @@ pub const Desktop = struct {
             self.drawSysWindow(buf, pitch, true, info);
         }
 
-        // 4. Crisp Cyan Pointer on top
+        // 4. Crisp Ink-Black Pointer
         self.drawCursor(buf, pitch);
 
         // 5. Atomic Triple-Buffer copy + flip!
@@ -584,7 +588,6 @@ pub const Desktop = struct {
                 return .none;
             },
             3 => {
-                // Live hardware security test: launch USR-mode exploit -> instant silicon MMU trap!
                 self.last_spawn_pid = app_loader.launchRogueExploitTest();
                 self.win_sys.visible = true;
                 self.dirty = true;
@@ -621,8 +624,8 @@ pub const Desktop = struct {
             0x1E => return self.activateIcon(0),
             0x1F, 0x06, 0x3A => return self.activateIcon(1),
             0x20 => return self.activateIcon(2),
-            0x21 => return self.activateIcon(3), // '4' -> Live Exploit MMU Trap Test!
-            0x22 => return self.activateIcon(4), // '5' -> Reboot
+            0x21 => return self.activateIcon(3),
+            0x22 => return self.activateIcon(4),
             else => {},
         }
 
@@ -662,7 +665,6 @@ pub const Desktop = struct {
             const mx = self.cursor_x;
             const my = self.cursor_y;
 
-            // Top Command Bar quick actions
             if (my >= mt and my < mt + 26) {
                 if (mx >= ml + 125 and mx < ml + 190) {
                     self.win_apps.visible = true;
