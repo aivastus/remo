@@ -7,10 +7,11 @@ const hw = @import("hw.zig");
 const usb_eth = @import("usb_eth.zig");
 const ipv6 = @import("ipv6.zig");
 
-pub const MAX_CONNS: usize = 4;
-pub const BUF_SIZE: usize = 8192;
+pub const MAX_CONNS: usize = 6;
+pub const BUF_SIZE: usize = 32768;
 pub const MAX_SEG_DATA: usize = 1360;
 pub const SSH_PORT: u16 = 22;
+pub const HTTP_PORT: u16 = 80;
 
 const FLAG_FIN: u8 = 0x01;
 const FLAG_SYN: u8 = 0x02;
@@ -342,8 +343,8 @@ pub const TcpStack = struct {
             return;
         }
 
-        // New incoming connection on listening port (SSH Port 22!)
-        if ((flags & FLAG_SYN) != 0 and (flags & FLAG_ACK) == 0 and dst_port == SSH_PORT) {
+        // New incoming connection on listening ports (SSH Port 22 & Direct HTTP Stream Port 80!)
+        if ((flags & FLAG_SYN) != 0 and (flags & FLAG_ACK) == 0 and (dst_port == SSH_PORT or dst_port == HTTP_PORT)) {
             const slot = self.allocConn() orelse return;
             const c = &self.conns[slot];
             c.reset();
@@ -398,9 +399,9 @@ pub const TcpStack = struct {
             }
 
             if (c.state == .established) {
-                // Send any unsent buffered TX data (up to 2 MSS burst per poll)
+                // Send any unsent buffered TX data (up to 8 MSS = 10.8 KB burst per poll for full line speed!)
                 var burst: u32 = 0;
-                while (c.tx_sent < c.tx_len and burst < 2) : (burst += 1) {
+                while (c.tx_sent < c.tx_len and burst < 8) : (burst += 1) {
                     const chunk = @min(c.tx_len - c.tx_sent, MAX_SEG_DATA);
                     const seg_seq = c.snd_una +% @as(u32, @intCast(c.tx_sent));
                     self.sendSegment(eth, my_ip4, v6, c, seg_seq, c.rcv_nxt, FLAG_ACK | FLAG_PSH, c.tx_buf[c.tx_sent .. c.tx_sent + chunk]);

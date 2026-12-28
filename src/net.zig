@@ -16,12 +16,14 @@ const ipv6 = @import("ipv6.zig");
 const mdns = @import("mdns.zig");
 const tcp = @import("tcp.zig");
 const ssh = @import("ssh.zig");
+const http_stream = @import("http_stream.zig");
 const shell = @import("shell.zig");
 const multikernel = @import("multikernel.zig");
 
-// Keep large TCP/SSH buffers in static .bss (zero SVC stack pressure!)
+// Keep large TCP/SSH/HTTP buffers in static .bss (zero SVC stack pressure!)
 var tcp_stack: tcp.TcpStack = .{};
 var ssh_srv: ssh.SshServer = .{};
+var http_srv: http_stream.HttpServer = .{};
 
 pub const REMO_UDP_PORT: u16 = 7777;
 pub const REMO_BEACON_PORT: u16 = 7778;
@@ -119,6 +121,7 @@ pub const NetStack = struct {
         self.dhcp_xid = 0x5245_0000 | (@as(u32, self.eth.mac[4]) << 8) | self.eth.mac[5];
         self.v6.init(self.eth.mac);
         tcp_stack = .{};
+        http_srv = .{};
         ssh_srv.init(self.eth.mac);
 
         // Start DHCP handshake and wait briefly during boot so IP prints on screen
@@ -1176,9 +1179,11 @@ pub const NetStack = struct {
             .fb_virt_height = stats.fb_virt_height,
             .fb_pitch = stats.fb_pitch,
         };
-        const eff = ssh_srv.pollAll(&tcp_stack, &sctx);
+        const eff_ssh = ssh_srv.pollAll(&tcp_stack, &sctx);
+        const eff_http = http_srv.pollAll(&tcp_stack);
         tcp_stack.flush(&self.eth, self.ip, &self.v6);
 
+        const eff = if (eff_ssh != .none) eff_ssh else eff_http;
         return switch (eff) {
             .reboot => .reboot,
             .crash_core0 => .crash_core0,

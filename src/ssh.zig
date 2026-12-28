@@ -747,6 +747,7 @@ pub const SshServer = struct {
     pub fn pollAll(self: *SshServer, tcp_stack: *tcp.TcpStack, sctx: *const shell.ShellCtx) shell.ShellEffect {
         if (!self.ready) return .none;
         for (&tcp_stack.conns, 0..) |*conn, idx| {
+            if (conn.state != .closed and conn.local_port != tcp.SSH_PORT) continue;
             const eff = self.sessions[idx].poll(conn, &self.host_kp, sctx);
             if (eff != .none) return eff;
         }

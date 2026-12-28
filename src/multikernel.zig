@@ -522,7 +522,7 @@ pub fn core3ImmortalDebuggerMain(_: usize) callconv(.c) void {
         const last_req = @atomicLoad(u32, &stream_last_req_ms, .acquire);
         if (last_req != 0 and (nowMs32() -% last_req) < 10_000) {
             captureStreamFrameOnCore3();
-            hw.delayMs(8); // ~30-45 FPS 640x360 HD capture on Core 3 while keeping watchdog alive!
+            hw.delayMs(2); // Max-speed Core 3 capture (~20+ FPS 640x360 HD) while keeping watchdog alive!
         } else {
             hw.delayMs(25);
         }
