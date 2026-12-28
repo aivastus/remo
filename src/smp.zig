@@ -317,8 +317,9 @@ export fn secondaryCoreMain(cid: u32) callconv(.c) noreturn {
     hw.dsb();
     asm volatile ("sev" ::: .{ .memory = true });
 
-    // 3. Start per-core 100 Hz SVC Timer IRQ + 50 Hz un-maskable EL2 CNTHP FIQ, then enter scheduler!
+    // 3. Start per-core 100 Hz SVC Timer IRQ + 50 Hz un-maskable EL2 CNTHP FIQ + Stage-2 VTTBR wall!
     initCoreTimer(cid);
     _ = hyp_el2.armCnthpOnThisCore();
+    _ = hyp_el2.armStage2OnThisCore();
     sched.enterSecondaryScheduler(cid);
 }

@@ -99,9 +99,9 @@ pub const SinCityRecord = struct {
     }
 };
 
-// 256-byte aligned 4x64B SWMR Quorum Mailbox Bank in `.dma_uncached` so EL2 HYP (HSCTLR.M=0)
-// and EL1 SVC (SCTLR.M=1, Non-Cacheable) share 100% cache-coherent votes across all 4 cores!
-pub var g_mailboxes: [MAX_CORES]FoundationMailbox align(256) linksection(".dma_uncached") = @splat(.{});
+// 256-byte aligned 4x64B SWMR Quorum Mailbox Bank in `.foundation_vault.ro`:
+// Stage-2 VTTBR maps this page READ-ONLY (S2AP=0b01) to EL1/EL0 — ONLY EL2 (HVC #0xF00D) can write votes!
+pub var g_mailboxes: [MAX_CORES]FoundationMailbox align(256) linksection(".foundation_vault.ro") = @splat(.{});
 
 // Quorum Voter Telemetry (owned by Foundation Arbiter on Core 3, read atomically by all cores!)
 pub var quorum_verdict: u32 align(32) = @intFromEnum(QuorumVerdict.booting);
@@ -192,8 +192,9 @@ fn computeMailboxCrc(mb: *const FoundationMailbox, seq: u64) u32 {
 
 pub fn init() void {
     const now = readCntpct();
+    const s2_locked = hyp_el2.isStage2Active();
     for (0..MAX_CORES) |c| {
-        g_mailboxes[c] = .{};
+        if (!s2_locked) g_mailboxes[c] = .{};
         strike_count[c] = 0;
         quarantined[c] = 0;
         resurrections[c] = 0;
@@ -392,13 +393,14 @@ pub fn formatQuorum(out: []u8) []const u8 {
 
     var pos: usize = 0;
     const hyp_on = hyp_el2.isActive();
+    const s2_cnt: u32 = @popCount(hyp_el2.stage2Mask() & 0xF);
     const hdr = std.fmt.bufPrint(
         out[pos..],
-        "REMOX v3.1 THE FOUNDATION // 4-CORE AVIONICS QUORUM MATRIX\n" ++
+        "REMOX v3.2 THE FOUNDATION // 4-CORE AVIONICS QUORUM MATRIX\n" ++
             "  VERDICT   : {s} ({d}/4 cores agreeing, rounds={d})\n" ++
-            "  EL2 HYP   : {s} (HVBAR=0x{X:0>8}, HCR=0x{X:0>8}, HVC_VOTES={d}, EL2_FIQ={d}/{d}/{d}/{d})\n" ++
-            "  HARDWARE  : ARMv7 EL2/SVC/USR | MMU DACR | CNTPCT={d}MHz | PM_WDOG=QUORUM-COUPLED\n" ++
-            "  MAILBOXES : 4 x {d}B SWMR L1-isolated @ 0x{X:0>8} | SIN_CITY={d}\n" ++
+            "  EL2 HYP   : {s} (HVBAR=0x{X:0>8}, HCR=0x{X:0>8}, S2_VTTBR={d}/4, HVC_VOTES={d}, FIQ={d}/{d}/{d}/{d})\n" ++
+            "  HARDWARE  : ARMv7 EL2+Stage2/SVC/USR | MMU DACR | CNTPCT={d}MHz | PM_WDOG=QUORUM-COUPLED\n" ++
+            "  MAILBOXES : 4 x {d}B SWMR Stage-2 RO @ 0x{X:0>8} | SIN_CITY={d}\n" ++
             "  CORE  ROLE        FRAME_SEQ   AGE_MS  CRC32C      STRIKES  STATE\n",
         .{
             v.label(),
@@ -407,6 +409,7 @@ pub fn formatQuorum(out: []u8) []const u8 {
             if (hyp_on) "ACTIVE (REAL HYP 0x1A)" else "INACTIVE (SVC)",
             hyp_el2.hyp_state.hvbar,
             hyp_el2.hyp_state.hcr,
+            s2_cnt,
             hyp_el2.hyp_state.vote_hvcs,
             hyp_el2.hyp_state.fiq_ticks[0],
             hyp_el2.hyp_state.fiq_ticks[1],

@@ -88,6 +88,14 @@ in_svc:
     strlo   r2, [r0], #4
     blo     2b
 
+    /* Clear active pages of .foundation_vault (before Stage-2 VTTBR seals them!) */
+    ldr     r0, =__hyp_vault_start
+    ldr     r1, =__hyp_vault_used_end
+3:
+    cmp     r0, r1
+    strlo   r2, [r0], #4
+    blo     3b
+
     /* Set up Core 0 IRQ stack (4KB) */
     cpsid   aif, #0x12              /* IRQ mode */
     ldr     sp, =remox_irq_stacks_top
@@ -229,7 +237,8 @@ remox_hyp_trap_entry:
     pop     {r4-r6}
     mov     r4, #0
     mcr     p15, 4, r4, c14, c2, 1  /* Disable CNTHP EL2 timer */
-    mcr     p15, 4, r4, c1, c1, 0   /* Clear HCR (FMO=0) */
+    mcr     p15, 4, r4, c1, c1, 0   /* Clear HCR (VM=0, FMO=0) */
+    mcr     p15, 4, r4, c8, c7, 4   /* TLBIALLNSNH: flush all Stage-1+Stage-2 TLBs */
     /* Disable SVC MMU & caches (already cleaned by Core 0!) */
     mrc     p15, 0, r4, c1, c0, 0
     bic     r4, r4, #0x1000
@@ -248,7 +257,8 @@ hyp_check_park:
     pop     {r4-r6}
     mov     r4, #0
     mcr     p15, 4, r4, c14, c2, 1  /* Disable CNTHP EL2 timer */
-    mcr     p15, 4, r4, c1, c1, 0   /* Clear HCR */
+    mcr     p15, 4, r4, c1, c1, 0   /* Clear HCR (VM=0, FMO=0) */
+    mcr     p15, 4, r4, c8, c7, 4   /* TLBIALLNSNH: flush all Stage-1+Stage-2 TLBs */
     dsb     sy
     isb     sy
     bx      r0                      /* Jump to 0x01F01000 park stub STILL IN HYP MODE (0x1A)! */
@@ -522,9 +532,9 @@ smp_park_stub_start:
     bx      r0                      /* Jump into new kernel's secondary_entry! */
 smp_park_stub_end:
 
-/* Dedicated per-core private EL2 HYP stacks (4 x 8KB in uncached coherent RAM — zero cache conflict!) */
-.section .dma_uncached, "aw", %nobits
-.balign 64
+/* Dedicated per-core private EL2 HYP stacks (4 x 8KB inside Stage-2 sealed .foundation_vault!) */
+.section .foundation_vault.stacks, "aw", %nobits
+.balign 4096
 remox_hyp_stacks:
     .space  4 * 8192
 remox_hyp_stacks_top:

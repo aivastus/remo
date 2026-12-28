@@ -50,9 +50,9 @@ pub fn banner(ctx: *const ShellCtx, out: []u8) []const u8 {
     const v6_str = ctx.v6.formatLinkLocal(&v6_buf);
     return std.fmt.bufPrint(
         out,
-        "\x1b[1;36m=== REMOX OS v3.1 (The Foundation EL2 HYP | 4-Core Quorum | The Matrix | Sin City) ===\x1b[0m\r\n" ++
+        "\x1b[1;36m=== REMOX OS v3.2 (The Foundation EL2 HYP + Stage-2 VTTBR | 4-Core Quorum | Sin City) ===\x1b[0m\r\n" ++
             "Host: \x1b[1;33mremox.local\x1b[0m  IPv4: {d}.{d}.{d}.{d}  IPv6: {s}  CPU: {d}MHz ({d} cores, EL2={s})\r\n" ++
-            "Type \x1b[1;32mhyp\x1b[0m / \x1b[1;32mhyp-test\x1b[0m / \x1b[1;32mquorum\x1b[0m / \x1b[1;32msincity\x1b[0m / \x1b[1;32mhelp\x1b[0m, \x1b[1;32mexit\x1b[0m to disconnect.\r\n",
+            "Type \x1b[1;32mhyp\x1b[0m / \x1b[1;32mhyp-test\x1b[0m / \x1b[1;32ms2-test\x1b[0m / \x1b[1;32mquorum\x1b[0m / \x1b[1;32msincity\x1b[0m / \x1b[1;32mhelp\x1b[0m.\r\n",
         .{
             ctx.ip4[0],
             ctx.ip4[1],
@@ -61,7 +61,7 @@ pub fn banner(ctx: *const ShellCtx, out: []u8) []const u8 {
             v6_str,
             ctx.arm_mhz,
             smp.online_core_count,
-            if (hyp_el2.isActive()) "HYP-0x1A" else "SVC",
+            if (hyp_el2.isStage2Active()) "HYP+S2" else if (hyp_el2.isActive()) "HYP-0x1A" else "SVC",
         },
     ) catch out[0..0];
 }
@@ -84,7 +84,7 @@ pub fn execute(cmdline: []const u8, ctx: *const ShellCtx, out: []u8) ShellResult
             "  tune <ms|prio|fair> - OSDI '26 Xkernel live scheduler tuning\r\n" ++
             "  apps / run <name> / kill <pid> - Manage isolated USR-mode .rapp apps\r\n" ++
             "  quorum / sincity  - The Foundation 4-Core Quorum Matrix & Sin City Tribunal\r\n" ++
-            "  hyp / hyp-test    - ARMv7 EL2 HYP Hypervisor status & live silicon proof suite!\r\n" ++
+            "  hyp / hyp-test / s2-test - EL2 HYP + LPAE Stage-2 VTTBR hardware wall proofs!\r\n" ++
             "  exploit / wcet-test - Test hardware MMU Data Abort & CNTP WCET Sin City banishment!\r\n" ++
             "  cores / crashdump - Show 4-Core Multikernel status & Core 3 Debugger dump\r\n" ++
             "  crash0            - Intentionally panic Core 0 -> watch Core 3 seize control!\r\n" ++
@@ -271,6 +271,10 @@ pub fn execute(cmdline: []const u8, ctx: *const ShellCtx, out: []u8) ShellResult
 
     if (std.mem.eql(u8, cmd, "hyp-test") or std.mem.eql(u8, cmd, "el2-test")) {
         return .{ .text = hyp_el2.runHypSelfTest(out) };
+    }
+
+    if (std.mem.eql(u8, cmd, "s2-test") or std.mem.eql(u8, cmd, "stage2-test")) {
+        return .{ .text = hyp_el2.runStage2SelfTest(out) };
     }
 
     if (std.mem.eql(u8, cmd, "sincity")) {

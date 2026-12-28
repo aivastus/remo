@@ -2,6 +2,8 @@ const hw = @import("hw.zig");
 
 extern const __dma_start: u8;
 extern const __dma_end: u8;
+extern const __hyp_vault_start: u8;
+extern const __hyp_vault_end: u8;
 
 // 16KB-aligned L1 translation table: 4096 x 1MB flat sections covering 4GB
 var l1_table: [4096]u32 align(16384) linksection(".mmu_table") = undefined;
@@ -165,6 +167,8 @@ pub fn enable(vc_mem_base: usize, vc_mem_size: usize) MmuReport {
 
     const dma_mb_start: u32 = @truncate(@intFromPtr(&__dma_start) >> 20);
     const dma_mb_end: u32 = @truncate((@intFromPtr(&__dma_end) + 0xFFFFF) >> 20);
+    const vault_mb_start: u32 = @truncate(@intFromPtr(&__hyp_vault_start) >> 20);
+    const vault_mb_end: u32 = @truncate((@intFromPtr(&__hyp_vault_end) + 0xFFFFF) >> 20);
     const fb_mb_start: u32 = @truncate(vc_mem_base >> 20);
     const fb_mb_end: u32 = if (vc_mem_size > 0) @truncate((vc_mem_base + vc_mem_size + 0xFFFFF) >> 20) else fb_mb_start;
     const periph_mb: u32 = hw.PERIPH_BASE >> 20;
@@ -182,6 +186,9 @@ pub fn enable(vc_mem_base: usize, vc_mem_size: usize) MmuReport {
             attrs = ATTR_DEVICE;
         } else if (mb >= dma_mb_start and mb < dma_mb_end) {
             // Uncached DMA & Mailbox buffer region — Kernel-ONLY!
+            attrs = ATTR_NORMAL_NC | share_bit;
+        } else if (mb >= vault_mb_start and mb < vault_mb_end) {
+            // EL2 Foundation Vault (Stage-2 VTTBR hardware-sealed! Non-Cacheable so HYP & SVC stay coherent)
             attrs = ATTR_NORMAL_NC | share_bit;
         } else if (vc_mem_size > 0 and mb >= fb_mb_start and mb < fb_mb_end) {
             // Entire VideoCore RAM aperture — Kernel-ONLY!

@@ -1568,7 +1568,7 @@ export fn kernelMain(r0: u32, r1: u32, r2: u32, boot_cpsr: u32) callconv(.c) nor
         @intCast(@divTrunc(cal.top * @as(i32, @intCast(boot_fb.height)), @as(i32, @intCast(nat_h)))),
         @intCast(@divTrunc(cal.bottom * @as(i32, @intCast(boot_fb.height)), @as(i32, @intCast(nat_h)))),
     );
-    con.drawHeaderBar("REMOX v3.1  //  THE FOUNDATION (EL2 HYP) + MATRIX + SIN CITY");
+    con.drawHeaderBar("REMOX v3.2  //  THE FOUNDATION (EL2 HYP + STAGE-2 VTTBR) + MATRIX");
     con.printLine(0xFFFF_FFFF, 1, "Hardware : {s} | {s} @ {d}MHz (CPSR=0x{X:0>8})", .{ board_name, cpu_name, arm_mhz, boot_cpsr });
     con.printLine(
         if (hyp_ok) 0xFF6D_A37E else 0xFFFF_9080,
@@ -1591,11 +1591,24 @@ export fn kernelMain(r0: u32, r1: u32, r2: u32, boot_cpsr: u32) callconv(.c) nor
     sched.init();
     smp.initTimerFreq();
     smp.installVectors();
+    // Arm ARMv7 LPAE Stage-2 Hardware Memory Wall (`VTTBR` + `HCR.VM=1`) on Core 0 BEFORE waking Cores 1..3!
+    const s2_ok = hyp_el2.armStage2OnThisCore();
     const cores_up = smp.bootSecondaryCores();
     smp.initCoreTimer(0);
     _ = hyp_el2.armCnthpOnThisCore();
     smp.enableIrq();
     sched.startSystemDaemons();
+    con.printLine(
+        if (s2_ok) 0xFF6D_A37E else 0xFFFF_9080,
+        1,
+        "Stage-2  : {s} | VTTBR=0x{X:0>8} | HCR=0x{X:0>8} (mask=0x{X:0>2})",
+        .{
+            if (s2_ok) "SEALED (LPAE VTTBR + HCR.VM=1)" else "OFF (SVC-only)",
+            hyp_el2.hyp_state.vttbr_lo,
+            hyp_el2.hyp_state.hcr,
+            hyp_el2.stage2Mask(),
+        },
+    );
     con.printLine(0xFF90_FFB0, 1, "SMP/Sched: {d}/{d} cores ONLINE | 100Hz Preemptive RR | POSIX SVC #0", .{
         cores_up, smp.MAX_CORES,
     });

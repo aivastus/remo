@@ -541,7 +541,9 @@ pub const Desktop = struct {
             pitch,
             val_x,
             sy,
-            if (hyp_el2.isActive())
+            if (hyp_el2.isStage2Active())
+                ":  EL2 HYP + STAGE-2 VTTBR SEALED (4/4) + DACR"
+            else if (hyp_el2.isActive())
                 ":  EL2 HYP (0x1A) + CNTHP FIQ + 16 MMU DOMAINS"
             else
                 ":  ARMv7 USR/SVC + 16 MMU DOMAINS + CNTP WCET",
