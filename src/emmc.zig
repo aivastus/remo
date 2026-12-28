@@ -37,6 +37,10 @@ const GPPUDCLK1: u32 = hw.GPIO_BASE + 0x9C;
 const SR_CMD_INHIBIT: u32 = 1 << 0;
 const SR_DAT_INHIBIT: u32 = 1 << 1;
 
+// CONTROL0 bits
+const C0_HCTL_DWIDTH: u32 = 1 << 1; // 4-bit SD bus width
+const C0_HCTL_HS_EN: u32 = 1 << 2; // High-Speed mode
+
 // CONTROL1 bits
 const C1_CLK_INTLEN: u32 = 1 << 0;
 const C1_CLK_STABLE: u32 = 1 << 1;
@@ -63,8 +67,10 @@ const CMD_CRCCHK_EN: u32 = 1 << 19;
 const CMD_IXCHK_EN: u32 = 1 << 20;
 const CMD_ISDATA: u32 = 1 << 21;
 const TM_BLKCNT_EN: u32 = 1 << 1;
+const TM_AUTO_CMD12: u32 = 1 << 2;
 const TM_DAT_DIR_READ: u32 = 1 << 4;
 const TM_DAT_DIR_WRITE: u32 = 0 << 4;
+const TM_MULTI_BLOCK: u32 = 1 << 5;
 
 fn makeCmd(idx: u32, flags: u32) u32 {
     return (idx << 24) | flags;
@@ -76,16 +82,21 @@ const CMD3_SEND_REL_ADDR = makeCmd(3, CMD_RSPNS_48 | CMD_CRCCHK_EN | CMD_IXCHK_E
 const CMD7_SELECT_CARD = makeCmd(7, CMD_RSPNS_48B | CMD_CRCCHK_EN | CMD_IXCHK_EN);
 const CMD8_SEND_IF_COND = makeCmd(8, CMD_RSPNS_48 | CMD_CRCCHK_EN | CMD_IXCHK_EN);
 const CMD9_SEND_CSD = makeCmd(9, CMD_RSPNS_136 | CMD_CRCCHK_EN);
+const CMD12_STOP_TRANS = makeCmd(12, CMD_RSPNS_48B | CMD_CRCCHK_EN | CMD_IXCHK_EN);
 const CMD13_SEND_STATUS = makeCmd(13, CMD_RSPNS_48 | CMD_CRCCHK_EN | CMD_IXCHK_EN);
 const CMD16_SET_BLOCKLEN = makeCmd(16, CMD_RSPNS_48 | CMD_CRCCHK_EN | CMD_IXCHK_EN);
 const CMD17_READ_SINGLE = makeCmd(17, CMD_RSPNS_48 | CMD_CRCCHK_EN | CMD_IXCHK_EN | CMD_ISDATA | TM_DAT_DIR_READ | TM_BLKCNT_EN);
+const CMD18_READ_MULTI = makeCmd(18, CMD_RSPNS_48 | CMD_CRCCHK_EN | CMD_IXCHK_EN | CMD_ISDATA | TM_DAT_DIR_READ | TM_BLKCNT_EN | TM_MULTI_BLOCK | TM_AUTO_CMD12);
 const CMD24_WRITE_SINGLE = makeCmd(24, CMD_RSPNS_48 | CMD_CRCCHK_EN | CMD_IXCHK_EN | CMD_ISDATA | TM_DAT_DIR_WRITE | TM_BLKCNT_EN);
+const CMD25_WRITE_MULTI = makeCmd(25, CMD_RSPNS_48 | CMD_CRCCHK_EN | CMD_IXCHK_EN | CMD_ISDATA | TM_DAT_DIR_WRITE | TM_BLKCNT_EN | TM_MULTI_BLOCK | TM_AUTO_CMD12);
 const CMD55_APP_CMD = makeCmd(55, CMD_RSPNS_48 | CMD_CRCCHK_EN | CMD_IXCHK_EN);
+const ACMD6_SET_BUS_WIDTH = makeCmd(6, CMD_RSPNS_48 | CMD_CRCCHK_EN | CMD_IXCHK_EN);
 const ACMD41_SD_SEND_OP = makeCmd(41, CMD_RSPNS_48);
 
 pub const CardInfo = struct {
     ready: bool = false,
     is_sdhc: bool = false,
+    bus_width: u8 = 1,
     sdhci_ver: u8 = 0,
     rca: u32 = 0,
     ocr: u32 = 0,
@@ -388,18 +399,31 @@ pub fn init() bool {
         if (!issueCmd(CMD16_SET_BLOCKLEN, 512)) return false;
     }
 
-    // 11. Bump SD clock to 12.5 MHz (conservative high-margin speed on 1-bit bus, >1 MB/s!)
+    // 11. Upgrade to 4-bit wide SD bus (ACMD6 arg=2 -> 4x throughput!) with automatic 1-bit fallback
+    card.last_stage = "bus_4bit";
+    card.bus_width = 1;
+    if (issueAppCmd(ACMD6_SET_BUS_WIDTH, 2)) {
+        const c0 = hw.read32(EMMC_CONTROL0);
+        hw.write32(EMMC_CONTROL0, c0 | C0_HCTL_DWIDTH);
+        hw.dsb();
+        card.bus_width = 4;
+    }
+
+    // 12. Bump SD clock to 25 MHz (standard full SD 25MHz x 4-bit = 12.5 MB/s bus!)
     card.last_stage = "clk_fast";
-    _ = setClock(12_500_000);
+    if (!setClock(25_000_000)) {
+        _ = setClock(12_500_000);
+    }
 
     card.ready = true;
     card.last_stage = "ok";
-    log_mod.logFmt("EMMC: {s} ({s}) '{s}' {d} MB ({d} sectors) clk={d}MHz", .{
+    log_mod.logFmt("EMMC: {s} ({s}) '{s}' {d} MB ({d} sectors) {d}-bit @ {d}MHz", .{
         if (card.is_sdhc) "SDHC/XC" else "SDSC",
         card.last_stage,
         &card.product_name,
         (card.total_sectors * 512) / (1024 * 1024),
         card.total_sectors,
+        card.bus_width,
         card.sd_clk_hz / 1_000_000,
     });
     return true;
@@ -504,22 +528,151 @@ pub fn writeBlock(lba: u32, buf: *const [512]u8) bool {
     return false;
 }
 
+fn waitCardReady() void {
+    var tries: u32 = 0;
+    while (tries < 600) : (tries += 1) {
+        if (issueCmd(CMD13_SEND_STATUS, card.rca << 16)) {
+            const st = hw.read32(EMMC_RESP0);
+            if ((st & (1 << 8)) != 0 and ((st >> 9) & 0xF) == 4) break; // tran + ready
+        }
+        hw.delayUs(400);
+    }
+}
+
+/// High-speed Multi-Block Read (`CMD18` + hardware `AUTO_CMD12`, up to 32 sectors = 16 KB per burst!).
+fn readMultiUnlocked(start_lba: u32, dst: []u8) bool {
+    if (!card.ready) return false;
+    const count: u32 = @intCast(dst.len / 512);
+    if (count == 0) return true;
+    if (count == 1) return readBlockUnlocked(start_lba, dst[0..512]);
+    const addr: u32 = if (card.is_sdhc) start_lba else start_lba * 512;
+
+    hw.write32(EMMC_BLKSIZECNT, (count << 16) | 512);
+    if (!issueCmd(CMD18_READ_MULTI, addr)) return false;
+
+    var blk: u32 = 0;
+    while (blk < count) : (blk += 1) {
+        const irpt = waitInterrupt(INT_READ_RDY, 500_000);
+        card.last_irpt = irpt;
+        if ((irpt & INT_ERROR_MASK) != 0 or (irpt & INT_READ_RDY) == 0) {
+            _ = issueCmd(CMD12_STOP_TRANS, 0);
+            resetCmdDat();
+            return false;
+        }
+        hw.write32(EMMC_INTERRUPT, INT_READ_RDY);
+        const boff: usize = @as(usize, blk) * 512;
+        var i: usize = 0;
+        while (i < 128) : (i += 1) {
+            const w = hw.read32(EMMC_DATA);
+            std.mem.writeInt(u32, dst[boff + i * 4 ..][0..4], w, .little);
+        }
+    }
+
+    const irpt2 = waitInterrupt(INT_DATA_DONE, 500_000);
+    card.last_irpt = irpt2;
+    hw.write32(EMMC_INTERRUPT, INT_DATA_DONE | INT_ERROR_MASK);
+    if ((irpt2 & INT_ERROR_MASK) != 0) {
+        _ = issueCmd(CMD12_STOP_TRANS, 0);
+        resetCmdDat();
+        return false;
+    }
+
+    card.reads +%= count;
+    return true;
+}
+
+/// High-speed Multi-Block Write (`CMD25` + hardware `AUTO_CMD12`, up to 32 sectors = 16 KB per burst!).
+fn writeMultiUnlocked(start_lba: u32, src: []const u8) bool {
+    if (!card.ready) return false;
+    const count: u32 = @intCast(src.len / 512);
+    if (count == 0) return true;
+    if (count == 1) return writeBlockUnlocked(start_lba, src[0..512]);
+    const addr: u32 = if (card.is_sdhc) start_lba else start_lba * 512;
+
+    hw.write32(EMMC_BLKSIZECNT, (count << 16) | 512);
+    if (!issueCmd(CMD25_WRITE_MULTI, addr)) return false;
+
+    var blk: u32 = 0;
+    while (blk < count) : (blk += 1) {
+        const irpt = waitInterrupt(INT_WRITE_RDY, 500_000);
+        card.last_irpt = irpt;
+        if ((irpt & INT_ERROR_MASK) != 0 or (irpt & INT_WRITE_RDY) == 0) {
+            _ = issueCmd(CMD12_STOP_TRANS, 0);
+            resetCmdDat();
+            return false;
+        }
+        hw.write32(EMMC_INTERRUPT, INT_WRITE_RDY);
+        const boff: usize = @as(usize, blk) * 512;
+        var i: usize = 0;
+        while (i < 128) : (i += 1) {
+            const w = std.mem.readInt(u32, src[boff + i * 4 ..][0..4], .little);
+            hw.write32(EMMC_DATA, w);
+        }
+        hw.dsb();
+    }
+
+    const irpt2 = waitInterrupt(INT_DATA_DONE, 1_500_000);
+    card.last_irpt = irpt2;
+    hw.write32(EMMC_INTERRUPT, INT_DATA_DONE | INT_ERROR_MASK);
+    if ((irpt2 & INT_ERROR_MASK) != 0 or (irpt2 & INT_DATA_DONE) == 0) {
+        _ = issueCmd(CMD12_STOP_TRANS, 0);
+        resetCmdDat();
+        return false;
+    }
+
+    waitCardReady();
+    card.writes +%= count;
+    return true;
+}
+
 pub fn readBlocks(start_lba: u32, dst: []u8) bool {
     if ((dst.len % 512) != 0) return false;
-    const n = dst.len / 512;
-    var i: usize = 0;
-    while (i < n) : (i += 1) {
-        if (!readBlock(start_lba + @as(u32, @intCast(i)), dst[i * 512 ..][0..512])) return false;
+    const total = dst.len / 512;
+    var done: usize = 0;
+    while (done < total) {
+        const chunk: usize = @min(@as(usize, 32), total - done);
+        const slice = dst[done * 512 .. (done + chunk) * 512];
+        const lba = start_lba + @as(u32, @intCast(done));
+
+        lock.lock();
+        const ok = readMultiUnlocked(lba, slice);
+        lock.unlock();
+        if (ok) {
+            done += chunk;
+            continue;
+        }
+        // Safe automatic single-block fallback
+        var k: usize = 0;
+        while (k < chunk) : (k += 1) {
+            if (!readBlock(lba + @as(u32, @intCast(k)), slice[k * 512 ..][0..512])) return false;
+        }
+        done += chunk;
     }
     return true;
 }
 
 pub fn writeBlocks(start_lba: u32, src: []const u8) bool {
     if ((src.len % 512) != 0) return false;
-    const n = src.len / 512;
-    var i: usize = 0;
-    while (i < n) : (i += 1) {
-        if (!writeBlock(start_lba + @as(u32, @intCast(i)), src[i * 512 ..][0..512])) return false;
+    const total = src.len / 512;
+    var done: usize = 0;
+    while (done < total) {
+        const chunk: usize = @min(@as(usize, 32), total - done);
+        const slice = src[done * 512 .. (done + chunk) * 512];
+        const lba = start_lba + @as(u32, @intCast(done));
+
+        lock.lock();
+        const ok = writeMultiUnlocked(lba, slice);
+        lock.unlock();
+        if (ok) {
+            done += chunk;
+            continue;
+        }
+        // Safe automatic single-block fallback
+        var k: usize = 0;
+        while (k < chunk) : (k += 1) {
+            if (!writeBlock(lba + @as(u32, @intCast(k)), slice[k * 512 ..][0..512])) return false;
+        }
+        done += chunk;
     }
     return true;
 }

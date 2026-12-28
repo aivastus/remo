@@ -248,6 +248,38 @@ pub fn execute(cmdline: []const u8, ctx: *const ShellCtx, out: []u8) ShellResult
         return .{ .text = vchiq.formatInfo(out) };
     }
 
+    if (std.mem.eql(u8, cmd, "fs-snap")) {
+        if (rest.len == 0) return .{ .text = copyOut(out, "Usage: fs-snap <name>\n") };
+        if (remoxfs.createSnapshot(rest)) {
+            return .{ .text = remoxfs.formatSnaps(out) };
+        }
+        return .{ .text = copyOut(out, "Snapshot failed (full or not mounted)\n") };
+    }
+
+    if (std.mem.eql(u8, cmd, "fs-snaps")) {
+        return .{ .text = remoxfs.formatSnaps(out) };
+    }
+
+    if (std.mem.eql(u8, cmd, "fs-rollback")) {
+        if (rest.len == 0) return .{ .text = copyOut(out, "Usage: fs-rollback <name>\n") };
+        if (remoxfs.rollbackSnapshot(rest)) {
+            return .{ .text = remoxfs.formatLs(out) };
+        }
+        return .{ .text = copyOut(out, "Rollback failed (snapshot not found)\n") };
+    }
+
+    if (std.mem.eql(u8, cmd, "fs-scrub")) {
+        return .{ .text = remoxfs.scrub(out) };
+    }
+
+    if (std.mem.eql(u8, cmd, "fs-rot")) {
+        if (rest.len == 0) return .{ .text = copyOut(out, "Usage: fs-rot <filename> (inject simulated bit-rot to test ZFS ditto self-heal!)\n") };
+        if (remoxfs.injectBitRot(rest)) {
+            return .{ .text = copyOut(out, "Injected bit-rot into Primary SD block! Run `fs-scrub` or read file to watch ZFS ditto self-heal!\n") };
+        }
+        return .{ .text = copyOut(out, "fs-rot failed (file not found)\n") };
+    }
+
     if (std.mem.eql(u8, cmd, "rex")) {
         if (rest.len == 0) return .{ .text = copyOut(out, "Usage: rex <expr_or_fn>  (e.g. rex fn f(n){ let s=0; while(n>0){ s=s+n; n=n-1; } return s; })\n") };
         const cr = rex_lang.compile(rest);

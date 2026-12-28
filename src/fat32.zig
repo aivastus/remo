@@ -3,6 +3,7 @@
 //! over Ethernet without ever pulling the microSD card!
 
 const std = @import("std");
+const hw = @import("hw.zig");
 const emmc = @import("emmc.zig");
 const hotload = @import("hotload.zig");
 const log_mod = @import("log.zig");
@@ -45,9 +46,46 @@ pub const ContiguousExtent = struct {
 
 pub var vol: Fat32Volume = .{};
 
-// Shared staging RAM buffer for remote file uploads (at 64 MB mark, 16 MB max — clear of kernel/hotload/JS!)
-pub const STAGE_ADDR: usize = 0x0400_0000;
+// Dedicated 16 MB staging RAM buffer for remote SD/REMOXFS uploads (128..144 MB — 100% clear of desktop 0x0400_0000, stream 0x0500_0000 & sandboxes 0x0600_0000!)
+pub const STAGE_ADDR: usize = 0x0800_0000;
 pub const MAX_STAGE_SIZE: usize = 16 * 1024 * 1024;
+
+// Core 2 (OS-2: AUDIO/VAULT) Asynchronous Non-Blocking SD Card Flasher!
+// Keeps Core 0's 500 Hz USB mouse, 1080p GUI, V3D 60 FPS & Port 80 live stream 100% responsive during multi-MB SD writes!
+pub const AsyncState = enum(u8) { idle = 0, running = 1, done_ok = 2, done_fail = 3 };
+pub var async_state: u8 align(32) = 0;
+pub var async_done_sectors: u32 align(32) = 0;
+pub var async_total_sectors: u32 align(32) = 0;
+pub var async_crc: u32 align(32) = 0;
+var async_name: [64]u8 = @splat(0);
+var async_name_len: usize = 0;
+var async_data_len: usize = 0;
+var fat_io_buf: [16384]u8 align(32) = undefined; // Static 16 KB multi-block EMMC I/O buffer (zero stack pressure!)
+
+pub fn startAsyncWrite(name: []const u8, data_len: usize, crc: u32) bool {
+    if (@atomicLoad(u8, &async_state, .acquire) == @intFromEnum(AsyncState.running)) return false;
+    const n = @min(name.len, async_name.len);
+    @memcpy(async_name[0..n], name[0..n]);
+    async_name_len = n;
+    async_data_len = data_len;
+    @atomicStore(u32, &async_crc, crc, .release);
+    @atomicStore(u32, &async_done_sectors, 0, .release);
+    const total_secs: u32 = @intCast(((data_len + 511) / 512) * 2); // write + CRC read-back
+    @atomicStore(u32, &async_total_sectors, @max(total_secs, 1), .release);
+    hw.dsb();
+    @atomicStore(u8, &async_state, @intFromEnum(AsyncState.running), .release);
+    return true;
+}
+
+/// Called periodically on Physical Core 2 (`kworkerMain` in sched.zig)!
+pub fn core2VaultPump(audio_tick: ?*const fn () callconv(.c) void) void {
+    if (@atomicLoad(u8, &async_state, .acquire) != @intFromEnum(AsyncState.running)) return;
+    const name = async_name[0..async_name_len];
+    const data = stageSlice(async_data_len);
+    const ok = writeFileEx(name, data, audio_tick);
+    hw.dsb();
+    @atomicStore(u8, &async_state, if (ok) @intFromEnum(AsyncState.done_ok) else @intFromEnum(AsyncState.done_fail), .release);
+}
 
 pub fn stageSlice(size: usize) []u8 {
     const clamped = @min(size, MAX_STAGE_SIZE);
@@ -450,44 +488,55 @@ pub fn readFile(name: []const u8, dst: []u8) ?usize {
     return written;
 }
 
-/// Read-back CRC32 verification directly from a file's cluster chain on SD card!
-fn verifyFileCrc(first_cluster: u32, file_size: usize, expected_crc: u32) bool {
-    var crc: u32 = 0xFFFF_FFFF;
+/// Verify read-back CRC32 of a freshly written cluster chain using fast 16 KB multi-block CMD18 bursts!
+fn verifyFileCrcEx(first_cluster: u32, size: usize, expected_crc: u32, audio_tick: ?*const fn () callconv(.c) void) bool {
     var cl = first_cluster;
-    var rem = file_size;
-    var sec: [512]u8 = undefined;
+    var rem = size;
+    var crc: u32 = 0xFFFF_FFFF;
     var guard: u32 = 0;
 
-    while (rem > 0 and cl >= 2 and cl < vol.total_clusters + 2 and guard < 65536) : (guard += 1) {
-        const base_lba = clusterToLba(cl);
-        var s: u32 = 0;
-        while (s < vol.sectors_per_cluster and rem > 0) : (s += 1) {
-            if (!emmc.readBlock(base_lba + s, &sec)) return false;
-            const n = @min(@as(usize, 512), rem);
-            for (sec[0..n]) |b| {
-                crc ^= @as(u32, b);
-                var bit: u32 = 0;
-                while (bit < 8) : (bit += 1) {
-                    if ((crc & 1) != 0) {
-                        crc = (crc >> 1) ^ 0xEDB8_8320;
-                    } else {
-                        crc >>= 1;
-                    }
-                }
-            }
-            rem -= n;
+    while (rem > 0 and cl >= 2 and cl < vol.total_clusters + 2 and guard < 32768) : (guard += 1) {
+        // Coalesce contiguous clusters up to 32 sectors (16 KB) for single CMD18 multi-block read!
+        var run_secs: usize = vol.sectors_per_cluster;
+        var last_cl = cl;
+        while (run_secs + vol.sectors_per_cluster <= 32 and run_secs * 512 < rem) {
+            const nxt = readFatEntry(last_cl) orelse break;
+            if (isEoc(nxt) or nxt != last_cl + 1) break;
+            last_cl = nxt;
+            run_secs += vol.sectors_per_cluster;
         }
+        const need_secs = @min(run_secs, (rem + 511) / 512);
+        const read_bytes = need_secs * 512;
+        if (!emmc.readBlocks(clusterToLba(cl), fat_io_buf[0..read_bytes])) return false;
+
+        const take = @min(read_bytes, rem);
+        for (fat_io_buf[0..take]) |b| {
+            crc ^= b;
+            var bit: u4 = 0;
+            while (bit < 8) : (bit += 1) {
+                crc = if ((crc & 1) != 0) (crc >> 1) ^ 0xEDB8_8320 else (crc >> 1);
+            }
+        }
+        rem -= take;
+        const prev = @atomicLoad(u32, &async_done_sectors, .monotonic);
+        @atomicStore(u32, &async_done_sectors, prev +% @as(u32, @intCast(need_secs)), .monotonic);
+        if (audio_tick) |afn| afn();
+
         if (rem == 0) break;
-        const next = readFatEntry(cl) orelse return false;
+        const next = readFatEntry(last_cl) orelse return false;
         if (isEoc(next)) break;
         cl = next;
     }
     return rem == 0 and (~crc) == expected_crc;
 }
 
-/// CoW-safe FAT32 write: allocates fresh clusters, writes all data, verifies CRC32 read-back,
-/// atomically updates the single directory sector, and ONLY THEN frees old clusters!
 pub fn writeFile(name: []const u8, data: []const u8) bool {
+    return writeFileEx(name, data, null);
+}
+
+/// CoW-safe FAT32 write: allocates fresh contiguous clusters, writes in 16 KB multi-block CMD25 bursts,
+/// verifies CRC32 read-back with CMD18 bursts, atomically updates the directory sector, then frees old chain!
+pub fn writeFileEx(name: []const u8, data: []const u8, audio_tick: ?*const fn () callconv(.c) void) bool {
     if (!vol.mounted) return false;
     const fat_name = toFat83(name) orelse return false;
 
@@ -498,29 +547,32 @@ pub fn writeFile(name: []const u8, data: []const u8) bool {
     if (clusters_needed > 0) {
         new_first_cl = allocContiguousClusters(clusters_needed) orelse return false;
 
-        var sec: [512]u8 = undefined;
+        const total_sectors: usize = @as(usize, clusters_needed) * @as(usize, vol.sectors_per_cluster);
+        const start_lba = clusterToLba(new_first_cl);
+        var done_secs: usize = 0;
         var off: usize = 0;
-        var k: u32 = 0;
-        while (k < clusters_needed) : (k += 1) {
-            const base_lba = clusterToLba(new_first_cl + k);
-            var s: u32 = 0;
-            while (s < vol.sectors_per_cluster) : (s += 1) {
-                @memset(&sec, 0);
-                if (off < data.len) {
-                    const n = @min(@as(usize, 512), data.len - off);
-                    @memcpy(sec[0..n], data[off .. off + n]);
-                    off += n;
-                }
-                if (!emmc.writeBlock(base_lba + s, &sec)) {
-                    freeClusterChain(new_first_cl);
-                    return false;
-                }
+
+        while (done_secs < total_sectors) {
+            const take_secs: usize = @min(@as(usize, 32), total_sectors - done_secs);
+            const byte_len: usize = take_secs * 512;
+            const copy_len = if (off < data.len) @min(byte_len, data.len - off) else 0;
+            if (copy_len > 0) @memcpy(fat_io_buf[0..copy_len], data[off .. off + copy_len]);
+            if (copy_len < byte_len) @memset(fat_io_buf[copy_len..byte_len], 0);
+            off += copy_len;
+
+            if (!emmc.writeBlocks(start_lba + @as(u32, @intCast(done_secs)), fat_io_buf[0..byte_len])) {
+                freeClusterChain(new_first_cl);
+                return false;
             }
+            done_secs += take_secs;
+            const prev = @atomicLoad(u32, &async_done_sectors, .monotonic);
+            @atomicStore(u32, &async_done_sectors, prev +% @as(u32, @intCast(take_secs)), .monotonic);
+            if (audio_tick) |afn| afn();
         }
 
         // Verify read-back CRC32 BEFORE pointing the directory entry to the new clusters!
         const exp_crc = hotload.crc32(data);
-        if (!verifyFileCrc(new_first_cl, data.len, exp_crc)) {
+        if (!verifyFileCrcEx(new_first_cl, data.len, exp_crc, audio_tick)) {
             freeClusterChain(new_first_cl);
             return false;
         }

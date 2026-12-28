@@ -518,17 +518,33 @@ def upload_file_stage(ip: str, data: bytes, label: str) -> int:
     if resp[4] != 0xB3:
         raise RuntimeError(f"FILE_PUT_BEGIN rejected: 0x{resp[4]:02X}")
 
-    chunk_sz = 1280
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.settimeout(0.30)
+    chunk_sz = 1360
     off = 0
     seq = 2
-    while off < total:
-        chunk = data[off : off + chunk_sz]
-        r = send_cmd(ip, 0x34, struct.pack("<I", off) + chunk, seq=seq, retries=6, timeout=0.5)
-        if r[4] != 0xB4:
-            raise RuntimeError(f"FILE_PUT_CHUNK rejected at {off}")
-        off += len(chunk)
-        seq = (seq + 1) & 0xFFFF
-    print(f"  staged in {(time.time() - t0) * 1000:.0f} ms")
+    try:
+        while off < total:
+            chunk = data[off : off + chunk_sz]
+            pkt = MAGIC + struct.pack("<BHBI", 0x34, seq & 0xFFFF, 0, off) + chunk
+            acked = False
+            for _ in range(10):
+                sock.sendto(pkt, (ip, REMO_PORT))
+                try:
+                    r, _ = sock.recvfrom(256)
+                    if r.startswith(MAGIC) and len(r) >= 12 and r[4] == 0xB4:
+                        if struct.unpack_from("<I", r, 8)[0] == off:
+                            acked = True
+                            break
+                except socket.timeout:
+                    continue
+            if not acked:
+                raise RuntimeError(f"FILE_PUT_CHUNK timed out at {off}")
+            off += len(chunk)
+            seq = (seq + 1) & 0xFFFF
+    finally:
+        sock.close()
+    print(f"  staged in {(time.time() - t0) * 1000:.0f} ms ({total / 1024.0 / max(time.time() - t0, 0.001):.0f} KB/s)")
     return seq
 
 
@@ -701,11 +717,31 @@ def main() -> None:
         data = open(args.local_path, "rb").read()
         rname = args.remote_name or os.path.basename(args.local_path)
         seq = upload_file_stage(ip, data, f"FAT32:{rname}")
-        r = send_cmd(ip, 0x35, rname.encode("utf-8"), seq=seq, retries=1, timeout=45.0)
-        if r[4] != 0xB5 or len(r) < 13 or r[8] != 1:
+        r = send_cmd(ip, 0x35, rname.encode("utf-8"), seq=seq, retries=3, timeout=15.0)
+        if r[4] != 0xB5 or len(r) < 13 or r[8] == 0:
             sys.exit(f"FAT32 write failed (reply=0x{r[4]:02X})")
         crc = struct.unpack_from("<I", r, 9)[0]
-        print(f"[{ip}] FAT32 CoW-wrote '{rname}' ({len(data)} B, read-back CRC32=0x{crc:08X} OK)! 💾")
+        if r[8] == 2:
+            # Core 2 (OS-2) asynchronous non-blocking SD write — poll live progress while Core 0 mouse/UI stays 100% live!
+            t_wr = time.time()
+            while True:
+                time.sleep(0.25)
+                st = send_cmd(ip, 0x3C, b"", seq=seq, retries=4, timeout=1.0)
+                seq = (seq + 1) & 0xFFFF
+                if st[4] == 0xBC and len(st) >= 21:
+                    code = st[8]
+                    done_s, tot_s, crc = struct.unpack_from("<III", st, 9)
+                    pct = min(100.0, (done_s * 100.0) / max(tot_s, 1))
+                    print(f"\r  Core 2 SD CoW flash: {done_s:5d} / {tot_s} sectors ({pct:5.1f}%)  [UI/Mouse 100% LIVE!]", end="", flush=True)
+                    if code == 2:
+                        print()
+                        print(f"[{ip}] Core 2 CoW-wrote '{rname}' ({len(data)} B, read-back CRC32=0x{crc:08X} OK in {time.time()-t_wr:.1f}s)! 💾⚡")
+                        break
+                    elif code == 3:
+                        print()
+                        sys.exit("FAT32 async write failed on Core 2!")
+        else:
+            print(f"[{ip}] FAT32 CoW-wrote '{rname}' ({len(data)} B, read-back CRC32=0x{crc:08X} OK)! 💾")
     elif args.cmd == "fs-format":
         r = send_cmd(ip, 0x36, struct.pack("<H", args.mb), retries=1, timeout=15.0)
         ok = (r[4] == 0xB6 and len(r) >= 9 and r[8] == 1)

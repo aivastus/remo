@@ -824,7 +824,7 @@ pub const NetStack = struct {
                 return .none;
             },
             0x35 => {
-                // FAT_PUT_COMMIT <name...> -> verify CRC32 & CoW-write to FAT32 Boot Partition!
+                // FAT_PUT_COMMIT <name...> -> verify CRC32 & dispatch CoW write to Core 2 (non-blocking on SMP!)
                 if (!self.file_upload.active or body.len < 1) return .none;
                 const staged = fat32.stageSlice(self.file_upload.total_size);
                 const actual_crc = hotload.crc32(staged);
@@ -835,6 +835,15 @@ pub const NetStack = struct {
                     self.sendUdp(src_mac, self.ip, src_ip, REMO_UDP_PORT, src_port, reply[0..12]);
                     return .none;
                 }
+                if (hw.IS_ARMV7 and smp.isCoreOnline(2)) {
+                    // Dispatch asynchronously to Physical Core 2 (OS-2: AUDIO/VAULT) -> ZERO freeze on Core 0 mouse/UI!
+                    const queued = fat32.startAsyncWrite(body, staged.len, actual_crc);
+                    reply[4] = 0xB5;
+                    reply[8] = if (queued) 2 else 0; // 2 = async in progress on Core 2!
+                    std.mem.writeInt(u32, reply[9..13], actual_crc, .little);
+                    self.sendUdp(src_mac, self.ip, src_ip, REMO_UDP_PORT, src_port, reply[0..13]);
+                    return .none;
+                }
                 multikernel.disarmCore0Watchdog();
                 const ok = fat32.writeFile(body, staged);
                 multikernel.beat(0);
@@ -843,6 +852,16 @@ pub const NetStack = struct {
                 reply[8] = if (ok) 1 else 0;
                 std.mem.writeInt(u32, reply[9..13], actual_crc, .little);
                 self.sendUdp(src_mac, self.ip, src_ip, REMO_UDP_PORT, src_port, reply[0..13]);
+                return .none;
+            },
+            0x3C => {
+                // SD_JOB_STATUS -> poll Core 2 non-blocking background SD flash progress!
+                reply[4] = 0xBC;
+                reply[8] = @atomicLoad(u8, &fat32.async_state, .acquire);
+                std.mem.writeInt(u32, reply[9..13], @atomicLoad(u32, &fat32.async_done_sectors, .acquire), .little);
+                std.mem.writeInt(u32, reply[13..17], @atomicLoad(u32, &fat32.async_total_sectors, .acquire), .little);
+                std.mem.writeInt(u32, reply[17..21], @atomicLoad(u32, &fat32.async_crc, .acquire), .little);
+                self.sendUdp(src_mac, self.ip, src_ip, REMO_UDP_PORT, src_port, reply[0..21]);
                 return .none;
             },
             0x36 => {

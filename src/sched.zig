@@ -10,6 +10,7 @@ const hw = @import("hw.zig");
 const mmu = @import("mmu.zig");
 const smp = @import("smp.zig");
 const multikernel = @import("multikernel.zig");
+const fat32 = @import("fat32.zig");
 const log_mod = @import("log.zig");
 const hdmi_audio = @import("hdmi_audio.zig");
 
@@ -260,7 +261,7 @@ fn core1ComputeMain(_: usize) callconv(.c) void {
 /// Keeps 44.1 kHz HDMI MAI DMA ring buffer 100% fed even when Core 0 runs 10 FPS QuickJS!
 pub var core2_audio_pump: ?*const fn () callconv(.c) void = null;
 
-/// Built-in REMOX SMP Core 2 Real-Time Audio DSP & Vault worker (pinned to Core 2!)
+/// Built-in REMOX SMP Core 2 Real-Time Audio DSP & Non-Blocking SD Vault Worker (pinned to Core 2!)
 fn kworkerMain(_: usize) callconv(.c) void {
     while (true) {
         if (smp.isParkRequested()) smp.enterParkStub(2);
@@ -268,6 +269,8 @@ fn kworkerMain(_: usize) callconv(.c) void {
         if (core2_audio_pump) |pump_fn| {
             pump_fn();
         }
+        // Run any queued background SD card CoW flash on Core 2 (zero freeze on Core 0 UI/mouse/network!)
+        fat32.core2VaultPump(core2_audio_pump);
         hw.delayMs(4); // 250 Hz audio DMA top-up on dedicated Core 2 -> zero music jamming!
     }
 }
