@@ -1327,8 +1327,49 @@ noinline fn runV3dDemoLoop(cal: *testcard.CalibRect, stats: *net_mod.LiveStats) 
             cur_page = draw_page;
             _ = mailbox.setVirtualOffset(0, cur_page * fb.height);
         }
-        // Wait for HVS VBlank AFTER requesting flip so next frame NEVER overwrites active scanout (zero tears!)
-        _ = mailbox.waitVSync();
+        // Wait for HVS VBlank WHILE servicing Ethernet/UDP packets at full line speed (~0.4ms RTT -> 20-30 FPS live stream!)
+        if (mailbox.currentHvsFrame()) |start_f| {
+            const vt0 = hw.nowUs();
+            while ((hw.nowUs() -% vt0) < 35_000) {
+                if (mailbox.currentHvsFrame()) |cf| {
+                    if (cf != start_f) {
+                        mailbox.vsync_hw_count +%= 1;
+                        break;
+                    }
+                } else break;
+                const vact = net_stack.poll(stats);
+                if (net_stack.upload.active) {
+                    while (net_stack.upload.active) {
+                        multikernel.beat(0);
+                        const uact = net_stack.poll(stats);
+                        if (uact == .exec_hotload) doHotload(uact.exec_hotload);
+                    }
+                    break;
+                }
+                switch (vact) {
+                    .none => {},
+                    .set_app => |m| switch (m) {
+                        0 => {
+                            setCore2AudioMode(0);
+                            return .desktop;
+                        },
+                        1 => return .nexus7,
+                        2 => {
+                            setCore2AudioMode(0);
+                            return .testcard;
+                        },
+                        3 => return .js_nexus7,
+                        4 => return .rex_demo,
+                        else => {},
+                    },
+                    .reboot => doReboot(),
+                    .exec_hotload => |sz| doHotload(sz),
+                    else => {},
+                }
+            }
+        } else {
+            _ = mailbox.waitVSync();
+        }
         syncFbStats(stats, fb, cur_page);
         angle += 0.025;
 

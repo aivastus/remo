@@ -479,6 +479,14 @@ fn activeHvsDispstatReg() ?u32 {
     return null;
 }
 
+/// Read current 6-bit HVS hardware frame counter (or null in QEMU) so loops can poll net/HID during VSync wait!
+pub fn currentHvsFrame() ?u32 {
+    if (activeHvsDispstatReg()) |reg| {
+        return (hw.read32(reg) >> 12) & 0x3F;
+    }
+    return null;
+}
+
 /// Wait for the exact hardware HDMI VBlank edge via BCM283x HVS Frame Counter (Amiga WAITVBL!).
 /// Falls back cleanly to a 20ms software timer in QEMU where HVS isn't emulated.
 pub fn waitVSync() bool {

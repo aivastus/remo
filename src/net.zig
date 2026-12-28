@@ -479,39 +479,44 @@ pub const NetStack = struct {
                 return .{ .set_app = body[0] };
             },
             0x09 => {
-                // CORE 3 LIVE VIDEO STREAMER <start_chunk:u16> [<count:u16>]
-                // start_chunk == 0xFFFF: wakes Core 3 streamer & returns [w:u16, h:u16, seq:u32, cap_us:u32]
-                // start_chunk 0..89: bursts `count` (1..6) chunks of 2 scanlines (1280B RGB565 each) from Core 3!
+                // CORE 3 HD RLE16 LIVE VIDEO STREAMER <start_chunk:u16> [<count:u16>]
+                // start_chunk == 0xFFFF: latches triple-buffered snapshot & returns [w:u16, h:u16, seq:u32, cap_us:u32, byte_len:u32, flags:u16]
+                // start_chunk 0..N-1: bursts up to 16 chunks of 1360 bytes each (21.7 KB/RTT -> ~15-30 FPS 640x360 HD!)
                 multikernel.touchVideoStream();
                 const req_chunk: u16 = if (body.len >= 2) std.mem.readInt(u16, body[0..2], .little) else 0xFFFF;
                 reply[4] = 0x89;
                 if (req_chunk == 0xFFFF) {
-                    // Ensure at least one frame exists immediately if Core 3 hasn't ticked yet (e.g. single-core Pi 1)
                     if (@atomicLoad(u32, &multikernel.stream_frame_seq, .acquire) == 0) {
                         multikernel.captureStreamFrameOnCore3();
                     }
+                    const tx_slot = multikernel.latchStreamTxSlot();
+                    const blen = @atomicLoad(u32, &multikernel.stream_rle_bytes[tx_slot], .acquire);
                     std.mem.writeInt(u16, reply[8..10], @truncate(multikernel.STREAM_W), .little);
                     std.mem.writeInt(u16, reply[10..12], @truncate(multikernel.STREAM_H), .little);
                     std.mem.writeInt(u32, reply[12..16], @atomicLoad(u32, &multikernel.stream_frame_seq, .acquire), .little);
                     std.mem.writeInt(u32, reply[16..20], @atomicLoad(u32, &multikernel.stream_capture_us, .monotonic), .little);
-                    self.sendUdp(src_mac, self.ip, src_ip, REMO_UDP_PORT, src_port, reply[0..20]);
+                    std.mem.writeInt(u32, reply[20..24], blen, .little);
+                    std.mem.writeInt(u16, reply[24..26], 1, .little); // flags=1 -> RLE16!
+                    self.sendUdp(src_mac, self.ip, src_ip, REMO_UDP_PORT, src_port, reply[0..26]);
                     return .none;
                 }
-                const total_chunks: u16 = @intCast(multikernel.STREAM_H / 2); // 90 chunks of 2 rows (1280 B each)
-                const burst_cnt: u16 = if (body.len >= 4) @min(@as(u16, 6), @max(@as(u16, 1), std.mem.readInt(u16, body[2..4], .little))) else 1;
-                const ridx: usize = @atomicLoad(u32, &multikernel.stream_ready_idx, .acquire) & 1;
+                const tx_slot: usize = @atomicLoad(u32, &multikernel.stream_tx_idx, .acquire) % 3;
+                const total_bytes: usize = @atomicLoad(u32, &multikernel.stream_rle_bytes[tx_slot], .acquire);
+                const chunk_sz: usize = 1360;
+                const total_chunks: u16 = @intCast((total_bytes + chunk_sz - 1) / chunk_sz);
+                const burst_cnt: u16 = if (body.len >= 4) @min(@as(u16, 16), @max(@as(u16, 1), std.mem.readInt(u16, body[2..4], .little))) else 1;
                 const fseq: u16 = @truncate(@atomicLoad(u32, &multikernel.stream_frame_seq, .acquire));
-                const src_bytes: [*]const u8 = @ptrCast(&multikernel.stream_buf[ridx]);
-                const row2_bytes: usize = multikernel.STREAM_W * 2 * 2; // 1280 bytes!
+                const src_bytes: [*]const u8 = @ptrCast(&multikernel.stream_rle[tx_slot]);
                 var ci: u16 = 0;
                 while (ci < burst_cnt) : (ci += 1) {
                     const ch = req_chunk + ci;
                     if (ch >= total_chunks) break;
+                    const off: usize = @as(usize, ch) * chunk_sz;
+                    const take: usize = @min(chunk_sz, total_bytes - off);
                     std.mem.writeInt(u16, reply[8..10], ch, .little);
                     std.mem.writeInt(u16, reply[10..12], fseq, .little);
-                    const off: usize = @as(usize, ch) * row2_bytes;
-                    @memcpy(reply[12 .. 12 + row2_bytes], src_bytes[off .. off + row2_bytes]);
-                    self.sendUdp(src_mac, self.ip, src_ip, REMO_UDP_PORT, src_port, reply[0 .. 12 + row2_bytes]);
+                    @memcpy(reply[12 .. 12 + take], src_bytes[off .. off + take]);
+                    self.sendUdp(src_mac, self.ip, src_ip, REMO_UDP_PORT, src_port, reply[0 .. 12 + take]);
                 }
                 return .none;
             },

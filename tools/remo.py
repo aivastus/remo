@@ -93,52 +93,51 @@ def fetch_log(ip: str) -> str:
     return out.decode("utf-8", errors="replace")
 
 
-def fetch_core3_frame(ip: str, sock: socket.socket, seq_box: list[int]) -> tuple[int, int, int, int, bytes]:
-    """Fetch one live 320x180 RGB565 frame from Core 3 (OS-3) via 6-packet UDP micro-bursts (~15-30ms!)."""
-    sock.settimeout(0.25)
-    # Wake Core 3 streamer & query geometry
+def fetch_core3_rle_frame(ip: str, sock: socket.socket, seq_box: list[int]) -> tuple[int, int, int, int, bytes]:
+    """Fetch one triple-buffered 640x360 HD RLE16 frame from Core 3 via 16-packet UDP bursts (~15-30 FPS!)."""
+    sock.settimeout(0.20)
     info_pkt = MAGIC + struct.pack("<BHBH", 0x09, seq_box[0] & 0xFFFF, 0, 0xFFFF)
     seq_box[0] += 1
-    w = h = fseq = cap_us = 0
+    w = h = fseq = cap_us = byte_len = 0
     for _ in range(6):
         sock.sendto(info_pkt, (ip, REMO_PORT))
         try:
             r, _ = sock.recvfrom(1500)
-            if r.startswith(MAGIC) and len(r) >= 20 and r[4] == 0x89:
-                w, h, fseq, cap_us = struct.unpack_from("<HHII", r, 8)
+            if r.startswith(MAGIC) and len(r) >= 26 and r[4] == 0x89:
+                w, h, fseq, cap_us, byte_len, _flags = struct.unpack_from("<HHIIIH", r, 8)
                 break
         except socket.timeout:
             continue
-    if w == 0 or h == 0:
-        raise TimeoutError("Core 3 video streamer did not respond")
+    if w == 0 or h == 0 or byte_len == 0:
+        raise TimeoutError("Core 3 HD RLE16 video streamer did not respond")
 
-    total_chunks = h // 2
-    chunk_bytes = w * 2 * 2
-    buf = bytearray(total_chunks * chunk_bytes)
+    chunk_sz = 1360
+    total_chunks = (byte_len + chunk_sz - 1) // chunk_sz
+    buf = bytearray(byte_len)
     got = [False] * total_chunks
-    burst = 6
+    burst = 16
 
-    # First pass: micro-burst 6 chunks at a time!
     for base in range(0, total_chunks, burst):
         cnt = min(burst, total_chunks - base)
         pkt = MAGIC + struct.pack("<BHBHH", 0x09, seq_box[0] & 0xFFFF, 0, base, cnt)
         seq_box[0] += 1
         sock.sendto(pkt, (ip, REMO_PORT))
-        sock.settimeout(0.06)
+        sock.settimeout(0.035)
         for _ in range(cnt):
             try:
                 r, _ = sock.recvfrom(1500)
-                if r.startswith(MAGIC) and r[4] == 0x89 and len(r) >= 12 + chunk_bytes:
+                if r.startswith(MAGIC) and r[4] == 0x89 and len(r) > 12:
                     ch = struct.unpack_from("<H", r, 8)[0]
                     if ch < total_chunks:
-                        off = ch * chunk_bytes
-                        buf[off : off + chunk_bytes] = r[12 : 12 + chunk_bytes]
+                        off = ch * chunk_sz
+                        take = min(len(r) - 12, byte_len - off)
+                        buf[off : off + take] = r[12 : 12 + take]
                         got[ch] = True
             except socket.timeout:
                 break
 
     # Retry any dropped chunks individually
-    sock.settimeout(0.08)
+    sock.settimeout(0.05)
     for ch in range(total_chunks):
         if got[ch]:
             continue
@@ -148,11 +147,12 @@ def fetch_core3_frame(ip: str, sock: socket.socket, seq_box: list[int]) -> tuple
             sock.sendto(pkt, (ip, REMO_PORT))
             try:
                 r, _ = sock.recvfrom(1500)
-                if r.startswith(MAGIC) and r[4] == 0x89 and len(r) >= 12 + chunk_bytes:
+                if r.startswith(MAGIC) and r[4] == 0x89 and len(r) > 12:
                     rch = struct.unpack_from("<H", r, 8)[0]
                     if rch == ch:
-                        off = ch * chunk_bytes
-                        buf[off : off + chunk_bytes] = r[12 : 12 + chunk_bytes]
+                        off = ch * chunk_sz
+                        take = min(len(r) - 12, byte_len - off)
+                        buf[off : off + take] = r[12 : 12 + take]
                         got[ch] = True
                         break
             except socket.timeout:
@@ -161,26 +161,49 @@ def fetch_core3_frame(ip: str, sock: socket.socket, seq_box: list[int]) -> tuple
     return w, h, fseq, cap_us, bytes(buf)
 
 
-def rgb565_to_rgb888(raw565: bytes) -> bytes:
-    n = len(raw565) // 2
-    vals = struct.unpack(f"<{n}H", raw565)
-    out = bytearray(n * 3)
+def decode_rle16_to_rgb888(w: int, h: int, raw_rle: bytes) -> bytes:
+    n_words = len(raw_rle) // 2
+    words = struct.unpack(f"<{n_words}H", raw_rle[: n_words * 2])
+    out = bytearray(w * h * 3)
     oi = 0
-    for v in vals:
-        out[oi] = ((v >> 11) & 0x1F) * 255 // 31
-        out[oi + 1] = ((v >> 5) & 0x3F) * 255 // 63
-        out[oi + 2] = (v & 0x1F) * 255 // 31
-        oi += 3
+    max_o = len(out)
+    i = 0
+    while i < n_words and oi < max_o:
+        hdr = words[i]
+        i += 1
+        cnt = (hdr & 0x7FFF) + 1
+        if hdr & 0x8000:
+            if i >= n_words:
+                break
+            v = words[i]
+            i += 1
+            r = ((v >> 11) & 0x1F) * 255 // 31
+            g = ((v >> 5) & 0x3F) * 255 // 63
+            b = (v & 0x1F) * 255 // 31
+            px3 = bytes((r, g, b))
+            take = min(cnt, (max_o - oi) // 3)
+            out[oi : oi + take * 3] = px3 * take
+            oi += take * 3
+        else:
+            take = min(cnt, n_words - i, (max_o - oi) // 3)
+            for k in range(take):
+                v = words[i + k]
+                out[oi] = ((v >> 11) & 0x1F) * 255 // 31
+                out[oi + 1] = ((v >> 5) & 0x3F) * 255 // 63
+                out[oi + 2] = (v & 0x1F) * 255 // 31
+                oi += 3
+            i += cnt
     return bytes(out)
 
 
 def run_live_stream(ip: str, port: int, once_path: str | None) -> None:
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 256 * 1024)
     seq_box = [1]
     if once_path:
         t0 = time.time()
-        w, h, fseq, cap_us, raw565 = fetch_core3_frame(ip, sock, seq_box)
-        rgb = rgb565_to_rgb888(raw565)
+        w, h, fseq, cap_us, rle = fetch_core3_rle_frame(ip, sock, seq_box)
+        rgb = decode_rle16_to_rgb888(w, h, rle)
         ppm_path = once_path if once_path.endswith(".ppm") else once_path + ".ppm"
         with open(ppm_path, "wb") as f:
             f.write(f"P6\n{w} {h}\n255\n".encode("ascii"))
@@ -188,56 +211,78 @@ def run_live_stream(ip: str, port: int, once_path: str | None) -> None:
         if once_path.endswith(".png"):
             subprocess.run(["sips", "-s", "format", "png", ppm_path, "--out", once_path], check=True, stdout=subprocess.DEVNULL)
             os.remove(ppm_path)
-        print(f"Core 3 Live Stream snapshot {w}x{h} (frame #{fseq}, core3_cap={cap_us}us) -> {once_path} in {(time.time() - t0)*1000:.0f} ms! 🎥")
+        print(f"Core 3 HD RLE16 snapshot {w}x{h} ({len(rle)/1024:.1f} KB, frame #{fseq}, core3_cap={cap_us}us) -> {once_path} in {(time.time() - t0)*1000:.0f} ms! 🎥")
         sock.close()
         return
 
-    from http.server import BaseHTTPRequestHandler, HTTPServer
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
     import threading
 
-    latest = {"w": 320, "h": 180, "seq": 0, "cap_us": 0, "fps": 0.0, "rgb": bytes(320 * 180 * 3)}
-    lock = threading.Lock()
+    latest = {"w": 640, "h": 360, "seq": 0, "cap_us": 0, "fps": 0.0, "kb": 0.0, "rle": b""}
+    cond = threading.Condition()
 
     def poller():
         t_win = time.time()
         cnt = 0
         while True:
             try:
-                w, h, fseq, cap_us, raw565 = fetch_core3_frame(ip, sock, seq_box)
-                rgb = rgb565_to_rgb888(raw565)
+                w, h, fseq, cap_us, rle = fetch_core3_rle_frame(ip, sock, seq_box)
                 cnt += 1
                 now = time.time()
                 fps = latest["fps"]
-                if now - t_win >= 1.0:
+                if now - t_win >= 0.75:
                     fps = cnt / (now - t_win)
                     cnt = 0
                     t_win = now
-                with lock:
-                    latest.update({"w": w, "h": h, "seq": fseq, "cap_us": cap_us, "fps": fps, "rgb": rgb})
+                with cond:
+                    latest.update({"w": w, "h": h, "seq": fseq, "cap_us": cap_us, "fps": fps, "kb": len(rle) / 1024.0, "rle": rle})
+                    cond.notify_all()
             except Exception:
-                time.sleep(0.05)
+                time.sleep(0.03)
 
     threading.Thread(target=poller, daemon=True).start()
 
-    HTML = f"""<!doctype html><html><head><title>REMOX Core 3 Live Video Stream</title>
+    HTML = f"""<!doctype html><html><head><title>REMOX Core 3 HD Live Video Stream</title>
 <style>body{{margin:0;background:#000;color:#ebebeb;font:13px ui-monospace,monospace;display:flex;flex-direction:column;align-items:center;justify-content:center;height:100vh}}
-canvas{{width:min(96vw,1280px);aspect-ratio:16/9;border:1px solid #777;image-rendering:auto}}
-#bar{{margin-top:10px;color:#828282}}</style></head><body>
-<canvas id="c" width="320" height="180"></canvas>
-<div id="bar">Connecting to REMOX Core 3 ({ip})...</div>
+canvas{{width:min(96vw,1280px);aspect-ratio:16/9;border:1px solid #777;background:#000}}
+#bar{{margin-top:10px;color:#9a9a9a}}</style></head><body>
+<canvas id="c" width="640" height="360"></canvas>
+<div id="bar">Connecting to REMOX Core 3 HD RLE16 ({ip})...</div>
 <script>
 const c=document.getElementById('c'), ctx=c.getContext('2d'), bar=document.getElementById('bar');
-const img=ctx.createImageData(320,180), d=img.data;
+const img=ctx.createImageData(640,360), px32=new Uint32Array(img.data.buffer);
+const R5=new Uint32Array(32), G6=new Uint32Array(64), B5=new Uint32Array(32);
+for(let i=0;i<32;i++){{R5[i]=(i*255/31)|0; B5[i]=((i*255/31)|0)<<16;}}
+for(let i=0;i<64;i++){{G6[i]=((i*255/63)|0)<<8;}}
+let lastSeq=0;
 async function loop(){{
   while(true){{
     try{{
-      const r=await fetch('/frame.rgb');
-      const fps=r.headers.get('X-FPS')||'0', seq=r.headers.get('X-Seq')||'0', cap=r.headers.get('X-CapUs')||'0';
-      const b=new Uint8Array(await r.arrayBuffer());
-      for(let i=0,j=0;i<b.length;i+=3,j+=4){{d[j]=b[i];d[j+1]=b[i+1];d[j+2]=b[i+2];d[j+3]=255;}}
+      const r=await fetch('/frame.rle?after='+lastSeq);
+      const fps=r.headers.get('X-FPS')||'0', seq=r.headers.get('X-Seq')||'0', cap=r.headers.get('X-CapUs')||'0', kb=r.headers.get('X-KB')||'0';
+      lastSeq=+seq;
+      const ab=await r.arrayBuffer();
+      const w=new Uint16Array(ab);
+      let i=0, o=0, n=w.length, maxO=px32.length;
+      while(i<n && o<maxO){{
+        const h=w[i++], cnt=(h&0x7FFF)+1;
+        if(h&0x8000){{
+          const v=w[i++];
+          const col=0xFF000000 | R5[v>>>11] | G6[(v>>>5)&63] | B5[v&31];
+          const end=Math.min(o+cnt, maxO);
+          px32.fill(col, o, end);
+          o=end;
+        }}else{{
+          const end=Math.min(o+cnt, maxO);
+          while(o<end){{
+            const v=w[i++];
+            px32[o++]=0xFF000000 | R5[v>>>11] | G6[(v>>>5)&63] | B5[v&31];
+          }}
+        }}
+      }}
       ctx.putImageData(img,0,0);
-      bar.textContent=`REMOX CORE 3 LIVE STREAM ({ip})  |  320x180 16:9  |  ${{fps}} FPS  |  Core3 frame #${{seq}} (${{cap}} us)`;
-    }}catch(e){{await new Promise(r=>setTimeout(r,200));}}
+      bar.textContent=`REMOX CORE 3 HD LIVE STREAM ({ip})  |  640x360 RLE16  |  ${{fps}} FPS  |  ${{kb}} KB/frame  |  Core3 #${{seq}} (${{cap}} us)`;
+    }}catch(e){{await new Promise(r=>setTimeout(r,100));}}
   }}
 }}
 loop();
@@ -248,28 +293,38 @@ loop();
             pass
 
         def do_GET(self):
-            if self.path == "/frame.rgb":
-                with lock:
-                    rgb = latest["rgb"]
+            if self.path.startswith("/frame.rle"):
+                after = 0
+                if "after=" in self.path:
+                    try:
+                        after = int(self.path.split("after=")[1].split("&")[0])
+                    except ValueError:
+                        after = 0
+                with cond:
+                    if latest["seq"] == after or not latest["rle"]:
+                        cond.wait(timeout=0.15)
+                    rle = latest["rle"]
                     fps = latest["fps"]
                     seq = latest["seq"]
                     cap = latest["cap_us"]
+                    kb = latest["kb"]
                 self.send_response(200)
                 self.send_header("Content-Type", "application/octet-stream")
                 self.send_header("X-FPS", f"{fps:.1f}")
                 self.send_header("X-Seq", str(seq))
                 self.send_header("X-CapUs", str(cap))
+                self.send_header("X-KB", f"{kb:.1f}")
                 self.send_header("Cache-Control", "no-store")
                 self.end_headers()
-                self.wfile.write(rgb)
+                self.wfile.write(rle)
             else:
                 self.send_response(200)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
                 self.end_headers()
                 self.wfile.write(HTML)
 
-    print(f"REMOX Core 3 Live Video Streamer ONLINE -> http://127.0.0.1:{port}/  (Ctrl+C to stop)")
-    HTTPServer(("127.0.0.1", port), Handler).serve_forever()
+    print(f"REMOX Core 3 HD RLE16 Live Streamer ONLINE -> http://127.0.0.1:{port}/  (640x360, Ctrl+C to stop)")
+    ThreadingHTTPServer(("127.0.0.1", port), Handler).serve_forever()
 
 
 def grab_screen(ip: str, out_path: str, step: int = 1) -> None:

@@ -102,19 +102,31 @@ pub var rescue_fb_w: u32 align(32) = 960;
 pub var rescue_fb_h: u32 align(32) = 540;
 pub var rescue_fb_pitch: u32 align(32) = 960 * 4;
 
-// Core 3 Live Video Streamer (OS-3 downscales active HDMI FB -> 320x180 RGB565 double-buffered @ ~30 FPS!)
-pub const STREAM_W: u32 = 320;
-pub const STREAM_H: u32 = 180;
-pub var stream_buf: [2][STREAM_W * STREAM_H]u16 align(64) = undefined;
+// Core 3 Live Video Streamer (OS-3 downscales active HDMI FB -> 640x360 HD RGB565 + RLE16, triple-buffered!)
+pub const STREAM_W: u32 = 640;
+pub const STREAM_H: u32 = 360;
+pub const STREAM_MAX_WORDS: usize = STREAM_W * STREAM_H + 4096;
+pub var stream_rle: [3][STREAM_MAX_WORDS]u16 align(64) = undefined;
+pub var stream_rle_bytes: [3]u32 align(32) = .{ 0, 0, 0 };
 pub var stream_ready_idx: u32 align(32) = 0;
+pub var stream_tx_idx: u32 align(32) = 0;
 pub var stream_frame_seq: u32 align(32) = 0;
 pub var stream_last_req_ms: u32 align(32) = 0;
 pub var stream_capture_us: u32 align(32) = 0;
+var stream_row_tmp: [STREAM_W]u16 align(32) = undefined;
 
 pub fn touchVideoStream() void {
     @atomicStore(u32, &stream_last_req_ms, nowMs32(), .release);
 }
 
+pub fn latchStreamTxSlot() u32 {
+    const r = @atomicLoad(u32, &stream_ready_idx, .acquire) % 3;
+    @atomicStore(u32, &stream_tx_idx, r, .release);
+    return r;
+}
+
+/// Downscale active HDMI framebuffer on Physical Core 3 -> 640x360 RGB565 + RLE16 (~15-35 KB on OLED/3D!).
+/// Triple-buffered (wr != ready && wr != tx) so Mac browser sees ZERO mid-frame tearing!
 pub fn captureStreamFrameOnCore3() void {
     const fb_addr = @atomicLoad(usize, &rescue_fb_addr, .acquire);
     const fw = @atomicLoad(u32, &rescue_fb_w, .acquire);
@@ -123,28 +135,140 @@ pub fn captureStreamFrameOnCore3() void {
     if (fb_addr == 0 or fw < 160 or fh < 90 or pitch < fw * 4) return;
 
     const t0 = hw.nowUs();
-    const wr_idx: usize = 1 - (@atomicLoad(u32, &stream_ready_idx, .acquire) & 1);
-    const dst = &stream_buf[wr_idx];
+    const rdy = @atomicLoad(u32, &stream_ready_idx, .acquire) % 3;
+    const txi = @atomicLoad(u32, &stream_tx_idx, .acquire) % 3;
+    var wr_idx: usize = 0;
+    while (wr_idx < 3) : (wr_idx += 1) {
+        if (wr_idx != rdy and wr_idx != txi) break;
+    }
+    if (wr_idx >= 3) wr_idx = (rdy + 1) % 3;
+
+    const dst = &stream_rle[wr_idx];
+    var out_w: usize = 0;
     const p32: usize = @as(usize, pitch) / 4;
     const src_base: [*]const u32 = @ptrFromInt(fb_addr);
 
+    // Precompute integer-step fast path for 1920x1080 -> 640x360 (exact 3x3 stride = ZERO divides in inner loop!)
+    const exact_3x = (fw == 1920 and fh == 1080);
+
+    // Stream RLE16 across all 640x360 pixels (merges runs across scanline boundaries too — huge OLED compression!)
+    var run_px: u16 = 0;
+    var run_len: u32 = 0;
+    var lit_start_out: usize = 0;
+    var lit_len: u32 = 0;
+
     var dy: u32 = 0;
     while (dy < STREAM_H) : (dy += 1) {
-        const sy: usize = (@as(usize, dy) * @as(usize, fh)) / STREAM_H;
+        const sy: usize = if (exact_3x) @as(usize, dy) * 3 else (@as(usize, dy) * @as(usize, fh)) / STREAM_H;
         const srow = src_base + sy * p32;
-        const drow_off: usize = @as(usize, dy) * STREAM_W;
         var dx: u32 = 0;
-        while (dx < STREAM_W) : (dx += 1) {
-            const sx: usize = (@as(usize, dx) * @as(usize, fw)) / STREAM_W;
-            const px = srow[sx];
-            // Convert XRGB8888 (0xAARRGGBB) -> RGB565 (R5G6B5)
-            const r5: u16 = @truncate((px >> 19) & 0x1F);
-            const g6: u16 = @truncate((px >> 10) & 0x3F);
-            const b5: u16 = @truncate((px >> 3) & 0x1F);
-            dst[drow_off + dx] = (r5 << 11) | (g6 << 5) | b5;
+        if (exact_3x) {
+            var sx: usize = 0;
+            while (dx < STREAM_W) : ({
+                dx += 1;
+                sx += 3;
+            }) {
+                const px = srow[sx];
+                const r5: u16 = @truncate((px >> 19) & 0x1F);
+                const g6: u16 = @truncate((px >> 10) & 0x3F);
+                const b5: u16 = @truncate((px >> 3) & 0x1F);
+                stream_row_tmp[dx] = (r5 << 11) | (g6 << 5) | b5;
+            }
+        } else {
+            while (dx < STREAM_W) : (dx += 1) {
+                const sx: usize = (@as(usize, dx) * @as(usize, fw)) / STREAM_W;
+                const px = srow[sx];
+                const r5: u16 = @truncate((px >> 19) & 0x1F);
+                const g6: u16 = @truncate((px >> 10) & 0x3F);
+                const b5: u16 = @truncate((px >> 3) & 0x1F);
+                stream_row_tmp[dx] = (r5 << 11) | (g6 << 5) | b5;
+            }
+        }
+
+        // Fast RLE16 encode this 640-pixel scanline (runs >= 3 emit [0x8000 | (len-1), pixel], else literal)
+        var i: usize = 0;
+        while (i < STREAM_W) {
+            const p = stream_row_tmp[i];
+            if (run_len > 0) {
+                if (p == run_px and run_len < 32768) {
+                    run_len += 1;
+                    i += 1;
+                    continue;
+                }
+                // Flush pending run
+                if (run_len >= 3) {
+                    if (lit_len > 0) {
+                        dst[lit_start_out] = @intCast(lit_len - 1);
+                        lit_len = 0;
+                    }
+                    if (out_w + 2 <= STREAM_MAX_WORDS) {
+                        dst[out_w] = @as(u16, 0x8000) | @as(u16, @intCast(run_len - 1));
+                        dst[out_w + 1] = run_px;
+                        out_w += 2;
+                    }
+                } else {
+                    // Emit 1..2 pixels into current literal run
+                    var k: u32 = 0;
+                    while (k < run_len) : (k += 1) {
+                        if (lit_len == 0 or lit_len >= 32768) {
+                            if (lit_len > 0) dst[lit_start_out] = @intCast(lit_len - 1);
+                            lit_start_out = out_w;
+                            out_w += 1;
+                            lit_len = 0;
+                        }
+                        if (out_w < STREAM_MAX_WORDS) {
+                            dst[out_w] = run_px;
+                            out_w += 1;
+                            lit_len += 1;
+                        }
+                    }
+                }
+                run_px = p;
+                run_len = 1;
+                i += 1;
+            } else {
+                run_px = p;
+                run_len = 1;
+                i += 1;
+            }
         }
     }
+
+    // Flush final run / literal
+    if (run_len > 0) {
+        if (run_len >= 3) {
+            if (lit_len > 0) {
+                dst[lit_start_out] = @intCast(lit_len - 1);
+                lit_len = 0;
+            }
+            if (out_w + 2 <= STREAM_MAX_WORDS) {
+                dst[out_w] = @as(u16, 0x8000) | @as(u16, @intCast(run_len - 1));
+                dst[out_w + 1] = run_px;
+                out_w += 2;
+            }
+        } else {
+            var k: u32 = 0;
+            while (k < run_len) : (k += 1) {
+                if (lit_len == 0 or lit_len >= 32768) {
+                    if (lit_len > 0) dst[lit_start_out] = @intCast(lit_len - 1);
+                    lit_start_out = out_w;
+                    out_w += 1;
+                    lit_len = 0;
+                }
+                if (out_w < STREAM_MAX_WORDS) {
+                    dst[out_w] = run_px;
+                    out_w += 1;
+                    lit_len += 1;
+                }
+            }
+        }
+    }
+    if (lit_len > 0) {
+        dst[lit_start_out] = @intCast(lit_len - 1);
+    }
+
     hw.dsb();
+    @atomicStore(u32, &stream_rle_bytes[wr_idx], @intCast(out_w * 2), .release);
     @atomicStore(u32, &stream_ready_idx, @intCast(wr_idx), .release);
     const prev_seq = @atomicLoad(u32, &stream_frame_seq, .monotonic);
     @atomicStore(u32, &stream_frame_seq, prev_seq +% 1, .release);
@@ -394,11 +518,11 @@ pub fn core3ImmortalDebuggerMain(_: usize) callconv(.c) void {
             }
         }
 
-        // Core 3 Live Video Streamer: whenever a client is watching (within last 10s), capture 320x180 RGB565!
+        // Core 3 Live Video Streamer: whenever a client is watching (within last 10s), capture 640x360 RLE16!
         const last_req = @atomicLoad(u32, &stream_last_req_ms, .acquire);
         if (last_req != 0 and (nowMs32() -% last_req) < 10_000) {
             captureStreamFrameOnCore3();
-            hw.delayMs(16); // ~30-45 FPS capture while keeping Core 3 watchdog responsive
+            hw.delayMs(8); // ~30-45 FPS 640x360 HD capture on Core 3 while keeping watchdog alive!
         } else {
             hw.delayMs(25);
         }
