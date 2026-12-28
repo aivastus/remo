@@ -16,6 +16,7 @@ const log_mod = @import("log.zig");
 const hdmi_audio = @import("hdmi_audio.zig");
 const hotload = @import("hotload.zig");
 const vchiq = @import("vchiq.zig");
+const hls = @import("hls.zig");
 
 pub const CoreRole = enum(u8) {
     ui_graphics = 0, // Core 0
@@ -202,10 +203,13 @@ pub fn captureH264FrameOnCore3() void {
     }
     if (wr_idx >= 3) wr_idx = (rdy + 1) % 3;
 
-    const want_idr = (@atomicRmw(u32, &h264_want_keyframe, .Xchg, 0, .acq_rel) != 0);
+    const want_idr = (@atomicRmw(u32, &h264_want_keyframe, .Xchg, 0, .acq_rel) != 0) or hls.shouldForceKeyframe();
     const dst = h264SlotPtr(wr_idx)[0..H264_SLOT_BYTES];
     const n = vchiq.encodeFrameEx(fb_addr, fw, fh, pitch / 4, dst, want_idr) orelse return;
     if (n == 0) return;
+
+    // Feed live Apple HLS 188-byte MPEG-TS muxer for QuickTime Player & Safari <video>!
+    hls.pushH264Frame(dst[0..n], vchiq.hw_enc.last_flags);
 
     hw.dsb();
     @atomicStore(u32, &h264_slot_len[wr_idx], @intCast(n), .release);
