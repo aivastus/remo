@@ -79,7 +79,10 @@ const QPU_SOLID_SHADER = [_]u32{
 };
 
 // Memory map inside our 2 MB Coherent GPU Arena (Mailbox ALLOC_MEM, MEM_FLAG_DIRECT | MEM_FLAG_COHERENT = 0x0C)
-const ARENA_SIZE: u32 = 2 * 1024 * 1024;
+pub const has_corridor = @import("build_config").corridor;
+const vertex_bytes = if (has_corridor) 1024 * 1024 else 256 * 1024;
+const ARENA_SIZE: u32 = if (has_corridor) 4 * 1024 * 1024 else 2 * 1024 * 1024;
+pub var corridor_mode: u32 = 0;
 const OFF_TILE_ALLOC: u32 = 0x0000_0000; // 1 MB tile binning allocation pool
 const TILE_ALLOC_SIZE: u32 = 0x0010_0000;
 const OFF_TILE_STATE: u32 = 0x0010_0000; // 64 KB Tile State Data Array (48B * 30*17 = 24.5 KB)
@@ -89,7 +92,7 @@ const OFF_SHADER_CODE: u32 = 0x0011_C000; // 4 KB QPU Gouraud Fragment Shader co
 const OFF_SHADER_SOLID: u32 = 0x0011_C800; // 2 KB QPU Solid Fragment Shader code
 const OFF_NV_STATE: u32 = 0x0011_D000; // 4 KB NV Shader State Record (16-byte aligned)
 const OFF_VERTICES_0: u32 = 0x0012_0000; // 256 KB Shaded Vertex Ping-Pong Buffer 0 (Core 1 <-> V3D!)
-const OFF_VERTICES_1: u32 = 0x0016_0000; // 256 KB Shaded Vertex Ping-Pong Buffer 1 (Core 1 <-> V3D!)
+const OFF_VERTICES_1: u32 = OFF_VERTICES_0 + vertex_bytes; // Shaded Vertex Ping-Pong Buffer 1 (Core 1 <-> V3D!)
 
 // NV Shaded Vertex format (exact 24 bytes per vertex, stride = 24, 3 varyings)
 const NvVertex = extern struct {
@@ -304,6 +307,10 @@ var c1_primed: bool = false;
 
 fn buildGeometryIntoBuf(buf_idx: u32, width: u32, height: u32, t_rad: f32) u32 {
     const t0 = hw.nowUs();
+    if (has_corridor) {
+        const mode = @atomicLoad(u32, &corridor_mode, .acquire);
+        if (mode != 0) return drawCorridor(buf_idx, width, height, t_rad, mode, t0);
+    }
     var tri_cnt: usize = 0;
     const focal: f32 = @as(f32, @floatFromInt(height)) * 0.88;
     const half_w: f32 = @as(f32, @floatFromInt(width)) * 0.5;
@@ -732,4 +739,41 @@ pub fn formatInfo(out: []u8) []const u8 {
             info.last_errstat,
         },
     ) catch out[0..0];
+}
+
+// Static opaque geometry in projection-scaled camera space. Only the original
+// view is valid because the host resolved visibility before packing.
+fn drawCorridor(buf: u32, w: u32, h: u32, angle: f32, mode: u32, start: u64) u32 {
+    const Vertex = extern struct { x: f32, y: f32, z: f32, r: u8, g: u8, b: u8, pad: u8 };
+    const data = @embedFile("corridor.bin");
+    const count = data.len / @sizeOf(Vertex);
+    if (data.len == 0 or data.len % 48 != 0 or count * @sizeOf(NvVertex) > vertex_bytes)
+        @compileError("invalid corridor mesh or vertex budget exceeded");
+    const vertices: [*]align(1) const Vertex = @ptrCast(data.ptr);
+    const dst: [*]volatile NvVertex = @ptrFromInt(info.arena_arm + OFF_VERTICES_0 + (buf & 1) * vertex_bytes);
+    const hw16 = @as(f32, @floatFromInt(w)) * 8;
+    const hh16 = @as(f32, @floatFromInt(h)) * 8;
+    const lx = @sin(angle) * 0.65;
+    const ly = @cos(angle * 1.6) * 0.22;
+    for (vertices[0..count], 0..) |v, i| {
+        const iz = 1.0 / v.z;
+        const x = v.x * iz;
+        const y = v.y * iz;
+        const dx = (x - lx) * 1.78;
+        const dy = y - ly;
+        const cone = @max(0.0, 1.0 - 3.5 * (dx * dx + dy * dy));
+        const gain = if (mode == 7) (0.56 + 2.2 * cone * cone) / 255.0 else 1.0 / 255.0;
+        dst[i] = .{
+            .xs = @intFromFloat((1.0 + x) * hw16 + 0.5),
+            .ys = @intFromFloat((1.0 - y) * hh16 + 0.5),
+            .zs = 1.0 - iz,
+            .inv_w = 1,
+            .v0 = @min(1.0, @as(f32, @floatFromInt(v.b)) * gain),
+            .v1 = @min(1.0, @as(f32, @floatFromInt(v.g)) * gain),
+            .v2 = @min(1.0, @as(f32, @floatFromInt(v.r)) * gain),
+        };
+    }
+    hw.dsb();
+    @atomicStore(u32, &info.last_c1_geom_us, @truncate(hw.nowUs() -% start), .monotonic);
+    return count / 3;
 }

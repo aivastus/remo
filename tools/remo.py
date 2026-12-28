@@ -717,7 +717,7 @@ def main() -> None:
     p_tc.add_argument("state", choices=["on", "off"])
 
     p_app = sub.add_parser("app", help="Switch active OS mode remotely (desktop, nexus7, testcard, js, rex, v3d)")
-    p_app.add_argument("name", choices=["desktop", "nexus7", "testcard", "js", "rex", "v3d"])
+    p_app.add_argument("name", choices=["desktop", "nexus7", "testcard", "js", "rex", "v3d", "corridor", "flashlight"])
 
     p_cal = sub.add_parser("cal", help="Set TV calibration margins live (left right top bottom)")
     p_cal.add_argument("left", type=int)
@@ -901,7 +901,7 @@ def main() -> None:
         send_cmd(ip, 0x06, bytes([on]))
         print(f"[{ip}] TV Test Card -> {args.state}")
     elif args.cmd == "app":
-        m = {"desktop": 0, "nexus7": 1, "testcard": 2, "js": 3, "rex": 4, "v3d": 5}[args.name]
+        m = {"desktop": 0, "nexus7": 1, "testcard": 2, "js": 3, "rex": 4, "v3d": 5, "corridor": 6, "flashlight": 7}[args.name]
         send_cmd(ip, 0x08, bytes([m]))
         print(f"[{ip}] Switched OS mode -> {args.name}")
     elif args.cmd == "cal":

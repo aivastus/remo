@@ -545,6 +545,10 @@ noinline fn runDesktopLoop(
                 3 => return .js_nexus7,
                 4 => return .rex_demo,
                 5 => return .v3d_demo,
+                6, 7 => if (v3d.has_corridor) {
+                    @atomicStore(u32, &v3d.corridor_mode, m, .release);
+                    return .v3d_demo;
+                },
                 else => {},
             },
             .set_testcard => |on| if (on) return .testcard,
@@ -1173,9 +1177,9 @@ noinline fn runRexDemoLoop(cal: *testcard.CalibRect, stats: *net_mod.LiveStats) 
 
         if (stats.hud_on) {
             const htxt = std.fmt.bufPrint(&hud_buf, "REX-EBT ARMv7 | {d}.{d} FPS ({d}.{d}ms) | {d} insns ({d}us) | 5xESC", .{
-                stats.fps_x10 / 10, stats.fps_x10 % 10,
+                stats.fps_x10 / 10,  stats.fps_x10 % 10,
                 stats.ren_us / 1000, (stats.ren_us % 1000) / 100,
-                cr.insn_count, cr.compile_us,
+                cr.insn_count,       cr.compile_us,
             }) catch hud_buf[0..0];
             const dst_vol: [*]volatile u32 = @ptrFromInt(page_addr);
             console_mod.fillRect(dst_vol, pitch_u32, fb.width, fb.height, pad_x + 4, pad_y + 4, @min(htxt.len * 6 + 10, REX_W - 8), 11, 0xFF00_0000);
@@ -1269,6 +1273,8 @@ noinline fn runRexDemoLoop(cal: *testcard.CalibRect, stats: *net_mod.LiveStats) 
 
 /// Mode 6: Bare-Metal VideoCore IV 12-QPU Hardware 3D Engine (1920x1080 @ 60 FPS, zero OpenGL!)
 noinline fn runV3dDemoLoop(cal: *testcard.CalibRect, stats: *net_mod.LiveStats) OsMode {
+    const corridor = @atomicLoad(u32, &v3d.corridor_mode, .acquire) != 0;
+    defer @atomicStore(u32, &v3d.corridor_mode, 0, .release);
     if (!v3d.info.available and !v3d.init()) {
         log_mod.logFmt("V3D 3D unavailable on this board (IDENT0=0x{X:0>8})", .{v3d.info.ident0});
         return .desktop;
@@ -1299,8 +1305,8 @@ noinline fn runV3dDemoLoop(cal: *testcard.CalibRect, stats: *net_mod.LiveStats) 
 
     stats.testcard_on = false;
     stats.wide_on = true;
-    stats.hud_on = true;
-    stats.stage_label = "V3D 12-QPU + Core 1 3D + Core 2 Audio + Core 3 Stream (1080p60)";
+    stats.hud_on = !corridor;
+    stats.stage_label = if (corridor) "BFG Underground / VC4 Gouraud" else "V3D 12-QPU + Core 1 3D + Core 2 Audio + Core 3 Stream (1080p60)";
     log_mod.logFmt("Launched Split-Core V3D 12-QPU 3D (Core0=Submit/HUD Core1=3D-Geom Core2=Audio Core3=Stream V3D=12-QPU!)", .{});
 
     var angle: f32 = 0.0;
@@ -1432,6 +1438,7 @@ noinline fn runV3dDemoLoop(cal: *testcard.CalibRect, stats: *net_mod.LiveStats) 
                         },
                         3 => return .js_nexus7,
                         4 => return .rex_demo,
+                        6, 7 => if (corridor) @atomicStore(u32, &v3d.corridor_mode, m, .release),
                         else => {},
                     },
                     .reboot => doReboot(),
@@ -1497,6 +1504,7 @@ noinline fn runV3dDemoLoop(cal: *testcard.CalibRect, stats: *net_mod.LiveStats) 
                     },
                     3 => return .js_nexus7,
                     4 => return .rex_demo,
+                    6, 7 => if (corridor) @atomicStore(u32, &v3d.corridor_mode, m, .release),
                     else => {},
                 },
                 .reboot => doReboot(),
@@ -1624,7 +1632,10 @@ export fn kernelMain(r0: u32, r1: u32, r2: u32, boot_cpsr: u32) callconv(.c) nor
     var v6_buf: [48]u8 = undefined;
     con.printLine(0xFF80_FF90, 1, "Network  : {s}  IP={d}.{d}.{d}.{d}  mDNS=remox.local  SSH-2=:22", .{
         @tagName(net_stack.eth.stage),
-        net_stack.ip[0], net_stack.ip[1], net_stack.ip[2], net_stack.ip[3],
+        net_stack.ip[0],
+        net_stack.ip[1],
+        net_stack.ip[2],
+        net_stack.ip[3],
     });
     con.printLine(0xFF80_E0FF, 1, "IPv6/HID : {s}  Kbd={s}  Mouse={s}", .{
         net_stack.v6.formatLinkLocal(&v6_buf),

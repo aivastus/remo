@@ -87,7 +87,9 @@ const KernelSpec = struct {
 };
 
 fn addRpiKernel(b: *std.Build, spec: KernelSpec) std.Build.LazyPath {
+    const corridor = spec.is_armv7 and (b.option(bool, "corridor", "Include local zig-out/corridor.bin geometry") orelse false);
     const cfg_opts = b.addOptions();
+    cfg_opts.addOption(bool, "corridor", corridor);
     cfg_opts.addOption([]const u8, "kernel_name", spec.name);
     cfg_opts.addOption(bool, "is_armv7", spec.is_armv7);
     cfg_opts.addOption(u32, "periph_base", spec.periph_base);
@@ -107,6 +109,7 @@ fn addRpiKernel(b: *std.Build, spec: KernelSpec) std.Build.LazyPath {
         .stack_protector = false,
         .sanitize_c = .off,
     });
+    if (corridor) kernel_mod.addAnonymousImport("corridor.bin", .{ .root_source_file = b.path("zig-out/corridor.bin") });
     kernel_mod.addAssemblyFile(b.path(spec.start_asm));
 
     // Embed Fabrice Bellard's QuickJS ES2023 engine into ARMv7 REMOX (zero Linux, zero glibc!)
@@ -234,4 +237,3 @@ fn createNexus7EngineModule(
     }
     return mod;
 }
-

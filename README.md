@@ -39,6 +39,10 @@ A zero-Linux, zero-libc, zero-OpenGL, freestanding **Zig (0.17)** operating syst
 | [src/usb_eth.zig](src/usb_eth.zig) & [src/net.zig](src/net.zig) | DWC2 USB 2.0 Host, LAN9514 Hub, SMSC9514 Ethernet, 500 Hz Split-Transaction HID Mouse/Keyboard & REMO-NET UDP protocol |
 | [tools/remo.py](tools/remo.py) | Mars Rover CLI (`stream`, `push`, `status`, `ps`, `apps`, `install`, `run`, `sd-put`, `fs-*`, `screen`, `app`, `js`, `tune`, `trace`, `reboot`) |
 
+## DOOM 3 BFG experiment
+
+The [1080p60 engineering plan](docs/doom3-bfg.md) starts with a native Apple Silicon reference build, then uses recorded scenes and NVIDIA FLIP to assess VideoCore IV performance and image quality. The Pi port is proposed work.
+
 ## Build & Boot
 
 Requirements: **Zig 0.17.x** and the sibling [`../nexus7`](../nexus7) engine repository.
