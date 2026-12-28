@@ -85,6 +85,9 @@ ssh remox@remox.local                              # Bare-metal SSH-2 shell (v3d
 ./tools/remo.py stream                             # Core 3 Live Video Streamer -> open http://127.0.0.1:8080/
 ./tools/remo.py stream --once shot.png             # Instant ~120 ms Core 3 frame capture
 ./tools/remo.py app v3d                            # Launch 1920x1080 @ 60 FPS VideoCore IV 3D donuts!
+./tools/remo.py app torus4k-live                   # Native 4K gyro with a separate frame-rate readout
+./tools/remo.py app rgb4k                          # Page through RGB at 4K30 with arrows or clicks
+./tools/remo.py app rgb4k-scroll                   # Scroll through all 24-bit RGB values
 ./tools/remo.py app desktop|nexus7|js|rex|testcard # Switch live OS modes over Ethernet
 ./tools/remo.py status                             # Live FPS, GPU/render us, HDMI, IP, TV calibration
 ./tools/remo.py ps                                 # Live 4-core SMP utilization & process table

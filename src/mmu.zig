@@ -188,7 +188,7 @@ pub fn enable(vc_mem_base: usize, vc_mem_size: usize) MmuReport {
             // Entire VideoCore RAM aperture — Kernel-ONLY!
             attrs = ATTR_NORMAL_NC | share_bit;
         } else if (hw.IS_ARMV7 and ((mb >= uhd.base_mb and mb < uhd.end_mb) or
-            (mb >= uhd.back_mb and base_addr < uhd.live_required)))
+            (mb >= uhd.back_mb and base_addr < uhd.strip_end)))
         {
             // VC4 renders into shared physical pages. Avoid cached CPU aliases.
             attrs = ATTR_NORMAL_NC | share_bit | DESC_XN;

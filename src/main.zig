@@ -487,7 +487,7 @@ var desktop_uhd = false;
 var force_hd = false;
 fn nativeDesktop() bool {
     if (!hw.IS_ARMV7 or !desktop_uhd or force_hd) return false;
-    if (showing_plane and mailbox.uhdActive() and mailbox.matchesTiming(uhd.desktop)) return true;
+    if (showing_plane and mailbox.uhdPrimary() and mailbox.matchesTiming(uhd.desktop)) return true;
     restoreDisplay();
     if (presentUhd(uhd.desktop, false)) return true;
     restoreDisplay();
@@ -1511,7 +1511,7 @@ fn presentUhd(timing: uhd.Timing, comptime cold: bool) bool {
     _ = mailbox.uhdPlane(true);
     hw.delayMs(240);
     const ctrl = mailbox.scanoutSize();
-    if (!mailbox.matchesTiming(timing) or ctrl[0] != uhd.width or ctrl[1] != uhd.height or !mailbox.uhdActive()) {
+    if (!mailbox.matchesTiming(timing) or ctrl[0] != uhd.width or ctrl[1] != uhd.height or !mailbox.uhdPrimary()) {
         log_mod.logFmt("UHD: plane verification failed HVS1 {d}x{d}", .{ ctrl[0], ctrl[1] });
         return false;
     }
@@ -1546,33 +1546,61 @@ fn requestUhdFrame() ?uhd.Frame {
     lease_base = app_loader.apps[slot].base_addr;
     const pid = app_loader.launchBound(slot, uhd.argument, uhd.expect);
     if (pid == 0) return null;
+    const frame = awaitUhdFrame(pid) orelse return null;
+    if (frame.strip) |plan| {
+        log_mod.logFmt("UHD: PID {d} supplied {d} rows, pitch={d} period={d} step={d}", .{ pid, uhd.height, plan.pitch, plan.period, plan.step });
+    } else {
+        log_mod.logFmt("UHD: PID {d} submitted {d} vertices, {d} Hz {d} kHz", .{ pid, frame.vertices.len, frame.mode.hz, frame.mode.khz });
+    }
+    return frame;
+}
+
+fn awaitUhdFrame(pid: u32) ?uhd.Frame {
     const start = hw.nowUs();
     while (!uhd.received()) {
-        if (hw.nowUs() -% start > 1_500_000 and uhd.cancel(pid)) {
+        multikernel.beat(0);
+        if (hw.nowUs() -% start > 5_000_000 and uhd.cancel(pid)) {
             log_mod.logFmt("UHD: PID {d} submission timeout", .{pid});
             return null;
         }
         hw.delayUs(100);
     }
-    const frame = uhd.take() orelse {
-        log_mod.appendLine("UHD: rejected invalid timing or vertices");
-        return null;
-    };
-    log_mod.logFmt("UHD: PID {d} submitted {d} vertices, {d} Hz {d} kHz", .{ pid, frame.vertices.len, frame.mode.hz, frame.mode.khz });
-    return frame;
+    return uhd.take();
+}
+
+fn turnPage(index: u16, stats: *net_mod.LiveStats) bool {
+    const start = hw.nowUs();
+    const primary = stats.fb_arm_addr == uhd.back;
+    const pid = uhd.requestPage(index, primary) orelse return false;
+    const frame = awaitUhdFrame(pid) orelse return false;
+    if (frame.strip == null or frame.strip.?.period != 0) return false;
+    const flip = hw.nowUs();
+    if (!mailbox.flipUhd(!primary)) return false;
+    stats.ren_us = @intCast(flip -% start);
+    stats.blt_us = @intCast(hw.nowUs() -% flip);
+    stats.fb_arm_addr = if (primary) uhd.base else uhd.back;
+    stats.fb_base_addr = stats.fb_arm_addr;
+    stats.page_flips +%= 1;
+    return true;
 }
 
 noinline fn runUhd(cal: *testcard.CalibRect, stats: *net_mod.LiveStats, mode: OsMode) OsMode {
     if (!hw.IS_ARMV7) return .desktop;
     const arm = mailbox.queryPairU32(0x00010005);
     if (arm[0] != 0 or arm[1] < uhd.end_mb << 20) return .desktop;
-    if (!v3d.info.available and !v3d.init()) return .desktop;
     multikernel.publishFb(0, 0, 0, 0);
     vchiq.quiesceEncoder();
     const started = hw.nowUs();
     defer releaseUhdFrame();
     const scene = requestUhdFrame() orelse return .desktop;
-    const live = mode == .still_uhd and uhd.argument & uhd.live_flag != 0;
+    const raster = scene.strip != null;
+    const paged = raster and scene.strip.?.period == 0;
+    const pan = raster and !paged;
+    if (raster and (mode != .still_uhd or arm[1] < uhd.back + scene.strip.?.pitch * uhd.height)) return .desktop;
+    if (!raster and !v3d.info.available and !v3d.init()) return .desktop;
+    const live = !raster and mode == .still_uhd and uhd.argument & uhd.live_flag != 0;
+    var page_index: u16 = 0;
+    var x: u32 = 0;
     var angle: f32 = 0.43;
     var second = false;
     if (live) {
@@ -1584,16 +1612,18 @@ noinline fn runUhd(cal: *testcard.CalibRect, stats: *net_mod.LiveStats, mode: Os
     defer if (live) {
         @atomicStore(u32, &vchiq.v3d_running, 0, .release);
     };
-    if (live) {
+    if (raster or live) {
         const blank: [*]u32 = @ptrFromInt(uhd.canvas);
         @memset(blank[0 .. uhd.page_bytes / 4], 0xff000000);
-        for ([_]usize{ uhd.base, uhd.back }) |addr| {
+        const pages = [_]usize{ uhd.base, uhd.back };
+        for (pages[0..if (live) @as(usize, 2) else 1]) |addr| {
             const dst: [*]u32 = @ptrFromInt(addr);
             uhd.copy(dst[0 .. uhd.page_bytes / 4], blank[0 .. uhd.page_bytes / 4]);
             multikernel.beat(0);
         }
         hw.dsb();
-        if (!v3d.renderHardware3DFrame(hw.toBusUncached(uhd.base + uhd.live_offset), uhd.live_size, uhd.live_size, angle)) {
+        stats.ren_us = @intCast(hw.nowUs() -% started);
+        if (live and !v3d.renderHardware3DFrame(hw.toBusUncached(uhd.base + uhd.live_offset), uhd.live_size, uhd.live_size, angle)) {
             log_mod.appendLine("UHD: initial live render failed");
             return .desktop;
         }
@@ -1610,7 +1640,7 @@ noinline fn runUhd(cal: *testcard.CalibRect, stats: *net_mod.LiveStats, mode: Os
         log_mod.logFmt("UHD: 3840x2160 still {d} tris in {d} us, preview {d} us", .{ v3d.info.last_tris, stats.ren_us, stats.blt_us });
     }
     stats.fps_x10 = 0;
-    stats.hud_on = true;
+    stats.hud_on = !raster;
     stats.paused = false;
     stats.vbl = 0;
     stats.page_flips = 0;
@@ -1630,45 +1660,68 @@ noinline fn runUhd(cal: *testcard.CalibRect, stats: *net_mod.LiveStats, mode: Os
     defer restoreDisplay();
     var direct = mode != .still_preview and presentUhd(scene.mode, false);
     if (!direct) {
-        if (live) return .desktop;
+        if (live or raster) return .desktop;
         restoreDisplay();
         if (!showUhdPreview()) return .desktop;
+    }
+    if (scene.strip) |plan| {
+        const shown = if (paged) mailbox.flipUhd(true) else mailbox.panUhd(plan, x);
+        if (!shown) {
+            log_mod.appendLine("UHD: HVS did not accept the strip pitch");
+            return .desktop;
+        }
+        stats.fb_arm_addr = uhd.back;
+        stats.fb_base_addr = uhd.back;
+        stats.fb_pitch = plan.pitch;
+        stats.paused = paged or uhd.argument != 0;
     }
     selectCalibration(cal, direct, stats);
     uhd.active = true;
     defer uhd.active = false;
     const preview_label = "3840x2160 still / HDMI 1080p preview";
-    stats.stage_label = if (live) "3840x2160 live / VC4 double buffer" else if (direct) "3840x2160 still / HDMI native" else preview_label;
+    stats.stage_label = if (paged) "3840x2160 paged raster / HVS" else if (pan) "3840x2160 scrolling raster / HVS" else if (live) "3840x2160 live / VC4 double buffer" else if (direct) "3840x2160 still / HDMI native" else preview_label;
     log_mod.appendLine(stats.stage_label);
     stats.hdmi_status = @tagName(audio_dev.diag.status);
-    if (!live) multikernel.publishFb(uhd.tile, uhd.half_w, uhd.half_h, uhd.half_w * 4);
+    if (!live and !raster) multikernel.publishFb(uhd.tile, uhd.half_w, uhd.half_h, uhd.half_w * 4);
     var meter = uhd_display.Meter.init(audio_dev.diag.pixel_hz);
+    meter.overlay = !raster;
     const start = hw.nowUs();
     while (true) {
         multikernel.beat(0);
-        if (live and !stats.paused and !net_stack.upload.active) {
-            const page: usize = if (second) uhd.base else uhd.back;
-            angle += 0.025;
-            if (!v3d.renderHardware3DFrame(hw.toBusUncached(page + uhd.live_offset), uhd.live_size, uhd.live_size, angle)) {
-                log_mod.appendLine("UHD: live render stalled, returning to desktop");
-                return .desktop;
+        if ((live or pan) and !stats.paused and !net_stack.upload.active) {
+            if (scene.strip) |plan| {
+                const flip_start = hw.nowUs();
+                x = plan.next(x);
+                if (!mailbox.panUhd(plan, x)) {
+                    log_mod.appendLine("UHD: HVS pan not confirmed");
+                    return .desktop;
+                }
+                stats.fb_arm_addr = uhd.back + 4 * x;
+                stats.blt_us = @intCast(hw.nowUs() -% flip_start);
+            } else {
+                const page: usize = if (second) uhd.base else uhd.back;
+                angle += 0.025;
+                if (!v3d.renderHardware3DFrame(hw.toBusUncached(page + uhd.live_offset), uhd.live_size, uhd.live_size, angle)) {
+                    log_mod.appendLine("UHD: live render stalled, returning to desktop");
+                    return .desktop;
+                }
+                stats.ren_us = v3d.info.last_bin_us + v3d.info.last_ren_us;
+                const flip_start = hw.nowUs();
+                meter.updateBackPanel(!second);
+                if (!mailbox.flipUhd(!second)) {
+                    log_mod.appendLine("UHD: page flip unconfirmed, returning to desktop");
+                    return .desktop;
+                }
+                second = !second;
+                stats.blt_us = @intCast(hw.nowUs() -% flip_start);
+                stats.fb_arm_addr = page;
+                stats.fb_base_addr = page;
             }
-            stats.ren_us = v3d.info.last_bin_us + v3d.info.last_ren_us;
-            const flip_start = hw.nowUs();
-            meter.updateBackPanel(!second);
-            if (!mailbox.flipUhd(!second)) {
-                log_mod.appendLine("UHD: page flip unconfirmed, returning to desktop");
-                return .desktop;
-            }
-            second = !second;
-            stats.blt_us = @intCast(hw.nowUs() -% flip_start);
-            stats.fb_arm_addr = page;
-            stats.fb_base_addr = page;
             meter.tick(false, false, true);
             stats.fps_x10 = (meter.fps_mhz + 50) / 100;
             stats.vbl = meter.scans;
             stats.page_flips = meter.presented;
-        } else if (!live) meter.tick(!direct, direct and mode == .still_test, false);
+        } else if (!live and !raster) meter.tick(!direct, direct and mode == .still_test, false);
         if (direct and mode == .still_test and hw.nowUs() -% start >= 60_000_000) {
             restoreDisplay();
             if (!showUhdPreview()) return .desktop;
@@ -1680,8 +1733,25 @@ noinline fn runUhd(cal: *testcard.CalibRect, stats: *net_mod.LiveStats, mode: Os
         }
         const hid = net_stack.eth.pollHid();
         if (hid.has_event and hid.key_pressed == 0x29) return .desktop;
+        var target = if (paged and hid.has_event) uhd.pageInput(page_index, hid.key_pressed, hid.key_repeat, hid.mouse_click_left, hid.mouse_click_right) else null;
+        if (hid.has_event and !hid.key_repeat and (pan or live)) {
+            if (hid.key_pressed == 0x2c) { // Space
+                stats.paused = !stats.paused;
+                stats.fps_x10 = 0;
+                if (!stats.paused) meter.resumeMeter();
+            } else if (pan and hid.key_pressed == 0x4a) { // Home
+                x = 0;
+                if (!mailbox.panUhd(scene.strip.?, x)) return .desktop;
+                stats.fb_arm_addr = uhd.back;
+                stats.paused = true;
+                stats.fps_x10 = 0;
+            }
+        }
         switch (net_stack.poll(stats)) {
-            .set_config => |config| if (live and config.paused != 0xff and stats.paused != (config.paused != 0)) {
+            .jump_stage => |stage| if (paged and stage > 0) {
+                target = stage - 1;
+            },
+            .set_config => |config| if ((live or pan) and config.paused != 0xff and stats.paused != (config.paused != 0)) {
                 stats.paused = config.paused != 0;
                 stats.fps_x10 = 0;
                 if (!stats.paused) meter.resumeMeter();
@@ -1707,6 +1777,13 @@ noinline fn runUhd(cal: *testcard.CalibRect, stats: *net_mod.LiveStats, mode: Os
                 doHotload(sz);
             },
             else => {},
+        }
+        if (target) |index| {
+            if (index != page_index and !turnPage(index, stats)) {
+                log_mod.appendLine("UHD: page submission or flip failed");
+                return .desktop;
+            }
+            page_index = index;
         }
         hw.delayUs(50);
     }

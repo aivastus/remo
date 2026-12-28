@@ -24,6 +24,55 @@ pub const tile = base + page_bytes;
 pub const back_mb = 354;
 pub const back = back_mb << 20;
 pub const live_required = back + page_bytes;
+// A scrolling surface reuses the second page and extends it only while
+// holding an exclusive display lease. The HVS reads a moving 4K window.
+pub const max_period = 8192;
+pub const strip_end = back + stripStride(max_period) * height * 4;
+pub fn stripStride(period: usize) usize {
+    return (width + period + 15) & ~@as(usize, 15);
+}
+
+pub const Strip = struct {
+    period: u32,
+    step: u32,
+    pitch: u32,
+
+    pub fn init(period: usize, step: usize) ?Strip {
+        // A single, non-scrolling page uses the two native 4K buffers.
+        if (period == 0 and step == 0) return .{ .period = 0, .step = 0, .pitch = width * 4 };
+        if (period == 0 or period > max_period or step == 0 or step > period or
+            period % 8 != 0 or step % 8 != 0) return null;
+        return .{ .period = @intCast(period), .step = @intCast(step), .pitch = @intCast(stripStride(period) * 4) };
+    }
+
+    pub fn next(self: Strip, x: u32) u32 {
+        if (self.period == 0) return 0;
+        return (x + self.step) % self.period;
+    }
+};
+
+pub fn pageInput(current: u16, key: u8, repeated: bool, left: bool, right: bool) ?u16 {
+    if (left != right) return if (left) current +% 1 else current -% 1;
+    if (repeated) return null;
+    return switch (key) {
+        0x4f, 0x51, 0x4e, 0x2c => current +% 1, // Right, Down, Page Down, Space
+        0x50, 0x52, 0x4b => current -% 1, // Left, Up, Page Up
+        0x4a => 0, // Home
+        else => null,
+    };
+}
+
+test "page turns use key-down and mouse click edges" {
+    const t = std.testing;
+    for ([_]u8{ 0x4f, 0x51, 0x4e, 0x2c }) |key| try t.expectEqual(2, pageInput(1, key, false, false, false).?);
+    for ([_]u8{ 0x50, 0x52, 0x4b }) |key| try t.expectEqual(0, pageInput(1, key, false, false, false).?);
+    try t.expectEqual(0, pageInput(10, 0x4a, false, false, false).?);
+    try t.expect(pageInput(1, 0x4f, true, false, false) == null);
+    try t.expect(pageInput(1, 0, false, false, false) == null);
+    try t.expectEqual(65535, pageInput(0, 0, false, false, true).?);
+    try t.expectEqual(0, pageInput(65535, 0, false, true, false).?);
+}
+
 pub const live_flag = 0x80;
 pub const live_size = 1920;
 pub const live_x = 1152;
@@ -157,9 +206,66 @@ var state: u32 align(32) = 0;
 var buffer: [max_vertices]Vertex align(64) = undefined;
 var count: usize = 0;
 var requested: Timing = undefined;
-pub const Frame = struct { vertices: []const Vertex, mode: Timing };
+pub const Frame = struct { vertices: []const Vertex, mode: Timing, strip: ?Strip = null };
+pub const strip_call = submit_call + 3;
+pub const page_call = submit_call + 4;
+var strip: ?Strip = null;
+var strip_rows: usize = 0;
+var page_index: u16 = 0;
+var write_primary = false;
+pub const Surfaces = struct { primary: []u32 = &.{}, secondary: []u32 };
+
+// Only the display service picks a destination. Each request authorizes
+// the same disk process to fill one hidden page, one row at a time.
+pub fn requestPage(index: u16, primary: bool) ?u32 {
+    const pid = @atomicLoad(u32, &owner, .acquire);
+    if (pid == 0 or @atomicLoad(u32, &state, .acquire) != 0 or strip == null or strip.?.period != 0) return null;
+    page_index = index;
+    write_primary = primary;
+    strip_rows = 0;
+    @atomicStore(u32, &state, pid, .release);
+    return pid;
+}
+
+pub fn pollPage(pid: u32) i32 {
+    if (pid == 0 or pid != @atomicLoad(u32, &owner, .acquire)) return -1;
+    if (@atomicLoad(u32, &state, .acquire) != pid) return 0;
+    return @as(i32, page_index) + 1;
+}
+
+// The only writable destination is the next whole row, never an address
+// selected by a user task. Publish only after all 2160 rows are present.
+pub fn submitRow(pid: u32, slot: usize, capacity: usize, ptr: usize, period: usize, step: usize, surfaces: Surfaces) i32 {
+    const plan = Strip.init(period, step) orelse return -22;
+    const stride = stripStride(period);
+    if (pid == 0 or pid >= ready or !inSlot(slot, capacity, ptr, plan.pitch)) return -14;
+    if (@cmpxchgStrong(u32, &state, pid, writing, .acq_rel, .acquire) != null) return -1;
+    const memory = if (write_primary) surfaces.primary else surfaces.secondary;
+    if (memory.len < height * stride) {
+        @atomicStore(u32, &state, pid, .release);
+        return -14;
+    }
+    if (strip_rows >= height or (strip != null and !std.meta.eql(strip.?, plan))) {
+        @atomicStore(u32, &state, pid, .release);
+        return -22;
+    }
+    strip = plan;
+    const source: [*]const u32 = @ptrFromInt(ptr);
+    copy(memory[strip_rows * stride ..][0..stride], source[0..stride]);
+    strip_rows += 1;
+    if (strip_rows == height) {
+        requested = desktop;
+        count = 0;
+        @atomicStore(u32, &state, ready, .release);
+    } else @atomicStore(u32, &state, pid, .release);
+    return 0;
+}
 
 pub fn expect(pid: u32) void {
+    write_primary = false;
+    page_index = 0;
+    strip = null;
+    strip_rows = 0;
     if (acquire()) {
         phase = .idle;
         @atomicStore(u32, &owner, pid, .release);
@@ -192,6 +298,10 @@ pub fn take() ?Frame {
     if (!received()) return null;
     @atomicStore(u32, &state, 0, .release);
     if (!validMode(requested)) return null;
+    if (strip) |plan| {
+        if (strip_rows != height or count != 0) return null;
+        return .{ .vertices = &.{}, .mode = desktop, .strip = plan };
+    }
     for (buffer[0..count]) |v| if (!validVertex(v)) return null;
     return .{ .vertices = buffer[0..count], .mode = requested };
 }
@@ -372,4 +482,63 @@ test "second row and column stay inside each calibrated edge" {
         const edge = x >= 3 and x <= 14 and y >= 2 and y <= 9 and (x <= 4 or x >= 13 or y <= 3 or y >= 8);
         try std.testing.expectEqual(@as(u32, if (edge) border_color else 0), pixel);
     }
+}
+
+test "strip submission is bounded, single owner and all-or-nothing" {
+    const t = std.testing;
+    try t.expect(Strip.init(0, 8) == null and Strip.init(max_period + 8, 8) == null and Strip.init(256, 1) == null);
+    const stride = comptime stripStride(16);
+    const pixels = try t.allocator.alloc(u32, height * stride);
+    defer t.allocator.free(pixels);
+    var row: [stride]u32 = @splat(1);
+    const ptr = @intFromPtr(&row);
+    const bytes = @sizeOf(@TypeOf(row));
+    const surfaces: Surfaces = .{ .secondary = pixels };
+    expect(77);
+    try t.expectEqual(-1, submitRow(78, ptr, bytes, ptr, 16, 8, surfaces));
+    try t.expectEqual(-14, submitRow(77, ptr, bytes, ptr + 4, 16, 8, surfaces));
+    try t.expectEqual(-14, submitRow(77, ptr, bytes, ptr, 16, 8, .{ .secondary = pixels[1..] }));
+    try t.expectEqual(0, submitRow(77, ptr, bytes, ptr, 16, 8, surfaces));
+    try t.expectEqual(-22, submitRow(77, ptr, bytes, ptr, 16, 16, surfaces));
+    try t.expect(take() == null);
+    for (1..height) |y| {
+        row[stride - 1] = @intCast(y);
+        try t.expectEqual(0, submitRow(77, ptr, bytes, ptr, 16, 8, surfaces));
+    }
+    const plan = take().?.strip.?;
+    try t.expectEqual(height - 1, pixels[pixels.len - 1]);
+    try t.expectEqual(0, plan.next(plan.next(0)));
+    try t.expectEqual(-1, submitRow(77, ptr, bytes, ptr, 16, 8, surfaces));
+    try t.expect(requestPage(1, true) == null);
+    close();
+}
+
+test "paged raster writes only the hidden surface and stops at lease close" {
+    const t = std.testing;
+    const pages = Surfaces{
+        .primary = try t.allocator.alloc(u32, width * height),
+        .secondary = try t.allocator.alloc(u32, width * height),
+    };
+    defer t.allocator.free(pages.primary);
+    defer t.allocator.free(pages.secondary);
+    var row: [width]u32 = undefined;
+    const ptr = @intFromPtr(&row);
+    const bytes = @sizeOf(@TypeOf(row));
+    expect(77);
+    try t.expectEqual(-1, pollPage(78));
+    for (0..3) |page| {
+        if (page > 0) try t.expectEqual(77, requestPage(@intCast(page), page == 1).?);
+        try t.expectEqual(@as(i32, @intCast(page + 1)), pollPage(77));
+        try t.expect(requestPage(3, false) == null);
+        @memset(&row, @intCast(page));
+        for (0..height) |_| try t.expectEqual(0, submitRow(77, ptr, bytes, ptr, 0, 0, pages));
+        try t.expectEqual(0, pollPage(77));
+        try t.expectEqual(0, take().?.strip.?.period);
+        try t.expectEqual(-1, submitRow(77, ptr, bytes, ptr, 0, 0, pages));
+        try t.expectEqual(if (page == 1) @as(usize, 0) else page, pages.secondary[0]);
+        if (page > 0) try t.expectEqual(1, pages.primary[width * height - 1]);
+    }
+    close();
+    try t.expectEqual(-1, pollPage(77));
+    try t.expect(requestPage(0, false) == null);
 }

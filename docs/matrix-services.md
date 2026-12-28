@@ -27,6 +27,7 @@ Wait for the desktop or the Matrix recovery prompt. Check `fs-ls` and follow the
 python3 tools/services.py install --ip "$PI" --bin zig-out/bin
 python3 tools/remo.py --ip "$PI" app desktop
 python3 tools/fs3.py --ip "$PI" put zig-out/bin/torus4k.rapp bin/torus4k.rapp
+python3 tools/fs3.py --ip "$PI" put zig-out/bin/rgb4k.rapp bin/rgb4k.rapp
 python3 tools/fs3.py --ip "$PI" put zig-out/bin/rogue_exploit.rapp bin/rogue_exploit.rapp
 python3 tools/fs3.py --ip "$PI" put zig-out/bin/wcet_hog.rapp bin/wcet_hog.rapp
 # Skip this file if the volume already has a customized shader.

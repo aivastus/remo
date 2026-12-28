@@ -44,6 +44,10 @@ pub fn build(b: *std.Build) void {
     b.getInstallStep().dependOn(&b.addInstallBinFile(rpi2_bin, "kernel7.img").step);
 
     // Standalone independently hot-updatable REMOX `.rapp` applications (ARMv7 PIC)
+    const rgb = addRappApp(b, rpi2_target, .ReleaseFast, "rgb4k", "apps/rgb4k.zig");
+    const install_rgb = b.addInstallBinFile(rgb, "rgb4k.rapp");
+    b.getInstallStep().dependOn(&install_rgb.step);
+    b.step("rgb", "Build the independent UHD colour sweep").dependOn(&install_rgb.step);
     const torus = addRappApp(b, rpi2_target, .ReleaseFast, "torus4k", "apps/torus4k.zig");
     const install_torus = b.addInstallBinFile(torus, "torus4k.rapp");
     b.getInstallStep().dependOn(&install_torus.step);
@@ -76,6 +80,14 @@ fn addRappApp(
         .stack_protector = false,
         .sanitize_c = .off,
     });
+    if (std.mem.eql(u8, name, "rgb4k")) {
+        mod.addImport("pattern", b.createModule(.{
+            .root_source_file = b.path("src/rgb_pattern.zig"),
+            .target = target,
+            .optimize = optimize,
+            .pic = true,
+        }));
+    }
     if (std.mem.eql(u8, name, "torus4k")) {
         mod.addImport("geometry", b.createModule(.{
             .root_source_file = b.path("src/torus_scene.zig"),

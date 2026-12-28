@@ -57,6 +57,7 @@ pub const Meter = struct {
     pending_pages: u2 = 0,
     next_line: usize = last.lines.len,
     presented: u32 = 0,
+    overlay: bool = true,
     pub fn init(pixel: u32) Meter {
         first = true;
         const now = hw.nowUs();
@@ -94,7 +95,7 @@ pub const Meter = struct {
                     const size = mailbox.scanoutSize();
                     const secs: u32 = @truncate((now -% self.start) / 1_000_000);
                     const fps: u32 = @intCast((@as(u64, self.flips) * 1_000_000_000 + since / 2) / since);
-                    if (uhd.publish(.{
+                    if (!self.overlay or uhd.publish(.{
                         .w = size[0],
                         .h = size[1],
                         .refresh_mhz = @intCast((@as(u64, self.scans -% self.previous) * 1_000_000_000 + since / 2) / since),
@@ -116,6 +117,7 @@ pub const Meter = struct {
                 }
             }
         }
+        if (!self.overlay) return;
         // Stage a single line per refresh. Present only complete panels,
         // once on each page while that page is hidden.
         if (live and self.next_line < last.lines.len) {

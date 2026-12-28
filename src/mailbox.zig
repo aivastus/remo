@@ -738,12 +738,12 @@ pub fn applyTiming(mode: uhd.Timing) bool {
 
 // Supply an independent scanout layer when the legacy firmware refuses
 // framebuffer allocations above its configured maximum. A zero plane
-// count detaches this layer. All memory and dimensions are fixed.
+// count detaches this layer. The driver owns the memory and pitch.
 pub fn uhdPlane(visible: bool) bool {
-    return setUhdPlane(visible, false);
+    return setUhdPlane(visible, uhd.base, uhd.pitch);
 }
 
-fn setUhdPlane(visible: bool, second: bool) bool {
+fn setUhdPlane(visible: bool, addr: usize, pitch: u32) bool {
     lockMbox();
     defer unlockMbox();
     const plane = mbox_buf[5..20];
@@ -755,12 +755,12 @@ fn setUhdPlane(visible: bool, second: bool) bool {
     if (visible) {
         plane[0] |= (44 << 16) | (64 << 24); // VC_IMAGE_XRGB8888, layer 64
         plane[1] = uhd.width | (uhd.height << 16);
-        plane[2] = uhd.pitch;
+        plane[2] = pitch;
         plane[5] = uhd.width << 16;
         plane[6] = uhd.height << 16;
         plane[8] = plane[1];
         plane[9] = 255 | (1 << 8);
-        plane[10] = hw.toBusUncached(if (second) @as(usize, uhd.back) else uhd.base);
+        plane[10] = hw.toBusUncached(addr);
     }
     mbox_buf[20] = 0;
     return callProp(21) and mbox_buf[4] & 0x80000000 != 0;
@@ -798,32 +798,56 @@ pub fn scanoutSize() [2]u32 {
 
 // Verify actual 1:1 scanout. Some firmware applies the plane without
 // returning a successful property response.
-fn uhdPage() ?bool {
+const Scanout = struct { addr: usize, pitch: u32 };
+fn uhdScanout() ?Scanout {
     const at = hw.read32(HVS_BASE + 0x24) & 0xfff;
     if (at > 4096 - 7) return null;
     const list = HVS_BASE + 0x2000 + at * 4;
     if (hw.read32(list) & 0x40000010 != 0x40000010 or
-        hw.read32(list + 8) & 0x0fff0fff != ((uhd.height << 16) | uhd.width) or hw.read32(list + 24) != uhd.pitch) return null;
-    const ptr = hw.read32(list + 16);
-    if (ptr == hw.toBusUncached(uhd.base)) return false;
-    if (ptr == hw.toBusUncached(uhd.back)) return true;
+        hw.read32(list + 8) & 0x0fff0fff != ((uhd.height << 16) | uhd.width)) return null;
+    const addr = hw.busToArm(hw.read32(list + 16));
+    const pitch = hw.read32(list + 24);
+    if (pitch < uhd.pitch or pitch > uhd.stripStride(uhd.max_period) * 4) return null;
+    if (addr == uhd.base and pitch == uhd.pitch or
+        addr >= uhd.back and addr - uhd.back <= pitch - uhd.pitch) return .{ .addr = addr, .pitch = pitch };
     return null;
 }
 
 pub fn uhdActive() bool {
-    return uhdPage() != null;
+    return uhdScanout() != null;
+}
+
+pub fn uhdPrimary() bool {
+    const page = uhdScanout() orelse return false;
+    return page.addr == uhd.base;
+}
+
+pub fn flipUhd(second: bool) bool {
+    return flipWindow(if (second) uhd.back else uhd.base, uhd.pitch);
+}
+
+pub fn panUhd(plan: uhd.Strip, x: u32) bool {
+    if (x >= plan.period or x % 8 != 0 or plan.period > uhd.max_period or
+        plan.pitch != uhd.stripStride(plan.period) * 4) return false;
+    return flipWindow(uhd.back + x * 4, plan.pitch);
 }
 
 // Firmware schedules the plane replacement. Do not release the old
 // page for rendering until both the frame and the scanout address change.
-pub fn flipUhd(second: bool) bool {
+fn flipWindow(addr: usize, pitch: u32) bool {
     const frame = currentHvsFrame() orelse return false;
     const start = hw.nowUs();
-    _ = setUhdPlane(true, second);
+    _ = setUhdPlane(true, addr, pitch);
     while (hw.nowUs() -% start < 80_000) {
-        if (currentHvsFrame() != frame and uhdPage() == second) {
-            vsync_hw_count +%= 1;
-            return true;
+        if (currentHvsFrame()) |now| {
+            if (now != frame) {
+                if (uhdScanout()) |page| {
+                    if (page.addr == addr and page.pitch == pitch) {
+                        vsync_hw_count +%= 1;
+                        return true;
+                    }
+                }
+            }
         }
         hw.delayUs(40);
     }

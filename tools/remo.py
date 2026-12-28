@@ -764,7 +764,7 @@ def main() -> None:
     p_tc.add_argument("state", choices=["on", "off"])
 
     p_app = sub.add_parser("app", help="Switch active OS mode remotely (desktop, nexus7, testcard, js, rex, v3d)")
-    p_app.add_argument("name", choices=["desktop", "nexus7", "testcard", "js", "rex", "v3d", "corridor", "flashlight", "torus4k", "torus4k-live", "torus4k-preview", "torus4k-test", "desktop-hd"])
+    p_app.add_argument("name", choices=["desktop", "nexus7", "testcard", "js", "rex", "v3d", "corridor", "flashlight", "rgb4k", "rgb4k-still", "rgb4k-scroll", "torus4k", "torus4k-live", "torus4k-preview", "torus4k-test", "desktop-hd"])
     timings = ("rb24", "cvt24", "rb25", "rb28", "rb30", "15", "rb31")
     p_app.add_argument("--timing", choices=timings, help="Select a torus4k HDMI profile (default rb30, 30 Hz)")
 
@@ -774,7 +774,7 @@ def main() -> None:
     p_cal.add_argument("top", type=int)
     p_cal.add_argument("bottom", type=int)
 
-    p_stage = sub.add_parser("stage", help="Jump live to Nexus 7 stage 1..18")
+    p_stage = sub.add_parser("stage", help="Select Nexus 7 stage or RGB page 1..18")
     p_stage.add_argument("num", type=int, choices=range(1, 19))
 
     p_mode = sub.add_parser("mode", help="Toggle aspect mode (4:3 or wide)")
@@ -968,14 +968,16 @@ def main() -> None:
         send_cmd(ip, 0x06, bytes([on]))
         print(f"[{ip}] TV Test Card -> {args.state}")
     elif args.cmd == "app":
-        m = {"desktop": 0, "nexus7": 1, "testcard": 2, "js": 3, "rex": 4, "v3d": 5, "corridor": 6, "flashlight": 7, "torus4k": 8, "torus4k-live": 8, "torus4k-preview": 9, "torus4k-test": 10, "desktop-hd": 11}[args.name]
-        if args.timing and not 8 <= m <= 10:
+        m = {"desktop": 0, "nexus7": 1, "testcard": 2, "js": 3, "rex": 4, "v3d": 5, "corridor": 6, "flashlight": 7, "rgb4k": 8, "rgb4k-still": 8, "rgb4k-scroll": 8, "torus4k": 8, "torus4k-live": 8, "torus4k-preview": 9, "torus4k-test": 10, "desktop-hd": 11}[args.name]
+        if args.timing and not args.name.startswith("torus4k"):
             sys.exit("--timing applies to torus4k only")
         live = args.name == "torus4k-live"
         if live and args.timing not in (None, "rb30", "rb31"):
             sys.exit("Live animation supports rb30 and rb31")
         profile = timings.index(args.timing or "rb30") | (0x80 if live else 0)
         extra = bytes([profile]) + b"bin/torus4k.rapp" if 8 <= m <= 10 else b""
+        if args.name in ("rgb4k", "rgb4k-still", "rgb4k-scroll"):
+            extra = bytes([args.name != "rgb4k-scroll"]) + b"bin/rgb4k.rapp"
         r = send_cmd(ip, 0x08, bytes([m]) + extra, timeout=2.0)
         if r[7]:
             sys.exit(r[8:].decode(errors="replace"))
@@ -988,7 +990,7 @@ def main() -> None:
         print(f"[{ip}] Calibration -> L={args.left} R={args.right} T={args.top} B={args.bottom}")
     elif args.cmd == "stage":
         send_cmd(ip, 0x02, bytes([args.num]))
-        print(f"[{ip}] Jumped to stage {args.num}")
+        print(f"[{ip}] Requested stage or page {args.num}")
     elif args.cmd == "mode":
         wide = 1 if args.aspect == "wide" else 0
         send_cmd(ip, 0x03, bytes([0xFF, wide, 0xFF]))

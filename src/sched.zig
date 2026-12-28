@@ -824,11 +824,22 @@ export fn remoxSvcDispatch(nr: u32, a0: u32, a1: u32, a2: u32) callconv(.c) i32 
         },
         SYS_GETCPU => return @intCast(cid),
         SYS_CLOCK_US => return @bitCast(@as(u32, @truncate(hw.nowUs()))),
-        @import("uhd.zig").submit_call, @import("uhd.zig").sample_call, @import("uhd.zig").overlay_call => {
+        @import("uhd.zig").page_call, @import("uhd.zig").strip_call, @import("uhd.zig").submit_call, @import("uhd.zig").sample_call, @import("uhd.zig").overlay_call => {
             const uhd = @import("uhd.zig");
             const slot = core_stats[cid].cur_slot;
             if (slot < 4 or slot >= MAX_PROCS or procs[slot].is_kernel) return -1;
             const p = &procs[slot];
+            if (nr == uhd.page_call) return uhd.pollPage(p.pid);
+            if (nr == uhd.strip_call) {
+                const limit = @min(@import("matrix_services.zig").arm_limit, uhd.strip_end);
+                if (limit < uhd.live_required) return -12;
+                const pixels: [*]u32 = @ptrFromInt(uhd.back);
+                const primary: [*]u32 = @ptrFromInt(uhd.base);
+                return uhd.submitRow(p.pid, p.sandbox_base, @import("app_loader.zig").APP_SLOT_STRIDE, a0, a1, a2, .{
+                    .primary = primary[0 .. uhd.page_bytes / 4],
+                    .secondary = pixels[0 .. (limit - uhd.back) / 4],
+                });
+            }
             if (nr != uhd.submit_call) return uhd.exchange(p.pid, p.sandbox_base, @import("app_loader.zig").APP_SLOT_STRIDE, a0, nr == uhd.overlay_call);
             return uhd.submit(p.pid, p.sandbox_base, @import("app_loader.zig").APP_SLOT_STRIDE, a0, a1, a2);
         },
