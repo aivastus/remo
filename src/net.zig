@@ -52,6 +52,7 @@ pub const ControlAction = union(enum) {
 pub const LiveStats = struct {
     arm_mhz: u32 = 0,
     fps_x10: u32 = 0,
+    page_flips: u32 = 0,
     ren_us: u32 = 0,
     blt_us: u32 = 0,
     vbl: u64 = 0,
@@ -365,16 +366,16 @@ pub const NetStack = struct {
     fn formatStatusPayload(self: *const NetStack, stats: *const LiveStats, buf: []u8) []const u8 {
         return std.fmt.bufPrint(
             buf,
-            "ip={d}.{d}.{d}.{d} mac={X:0>2}:{X:0>2}:{X:0>2}:{X:0>2}:{X:0>2}:{X:0>2} arm={d} fps={d}.{d} ren_us={d} blt_us={d} vbl={d} sync={X:0>4} hdmi={s} ch={d} wide={d} hud={d} pause={d} tc={d} cal={d},{d},{d},{d} vis={d}x{d} stage={s}",
+            "ip={d}.{d}.{d}.{d} mac={X:0>2}:{X:0>2}:{X:0>2}:{X:0>2}:{X:0>2}:{X:0>2} arm={d} fps={d}.{d} ren_us={d} blt_us={d} vbl={d} flips={d} sync={X:0>4} hdmi={s} ch={d} wide={d} hud={d} pause={d} tc={d} cal={d},{d},{d},{d} vis={d}x{d} stage={s}",
             .{
-                self.ip[0],                          self.ip[1],                          self.ip[2],                               self.ip[3],
-                self.eth.mac[0],                     self.eth.mac[1],                     self.eth.mac[2],                          self.eth.mac[3],
-                self.eth.mac[4],                     self.eth.mac[5],                     stats.arm_mhz,                            stats.fps_x10 / 10,
-                stats.fps_x10 % 10,                  stats.ren_us,                        stats.blt_us,                             stats.vbl,
-                stats.sync_word,                     stats.hdmi_status,                   stats.hdmi_chunks,                        @as(u8, @intFromBool(stats.wide_on)),
-                @as(u8, @intFromBool(stats.hud_on)), @as(u8, @intFromBool(stats.paused)), @as(u8, @intFromBool(stats.testcard_on)), stats.cal_left,
-                stats.cal_right,                     stats.cal_top,                       stats.cal_bottom,                         stats.cal_vis_w,
-                stats.cal_vis_h,                     stats.stage_label,
+                self.ip[0],                           self.ip[1],                          self.ip[2],                          self.ip[3],
+                self.eth.mac[0],                      self.eth.mac[1],                     self.eth.mac[2],                     self.eth.mac[3],
+                self.eth.mac[4],                      self.eth.mac[5],                     stats.arm_mhz,                       stats.fps_x10 / 10,
+                stats.fps_x10 % 10,                   stats.ren_us,                        stats.blt_us,                        stats.vbl,
+                stats.page_flips,                     stats.sync_word,                     stats.hdmi_status,                   stats.hdmi_chunks,
+                @as(u8, @intFromBool(stats.wide_on)), @as(u8, @intFromBool(stats.hud_on)), @as(u8, @intFromBool(stats.paused)), @as(u8, @intFromBool(stats.testcard_on)),
+                stats.cal_left,                       stats.cal_right,                     stats.cal_top,                       stats.cal_bottom,
+                stats.cal_vis_w,                      stats.cal_vis_h,                     stats.stage_label,
             },
         ) catch buf[0..0];
     }

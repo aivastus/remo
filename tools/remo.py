@@ -764,7 +764,7 @@ def main() -> None:
     p_tc.add_argument("state", choices=["on", "off"])
 
     p_app = sub.add_parser("app", help="Switch active OS mode remotely (desktop, nexus7, testcard, js, rex, v3d)")
-    p_app.add_argument("name", choices=["desktop", "nexus7", "testcard", "js", "rex", "v3d", "corridor", "flashlight", "torus4k", "torus4k-preview", "torus4k-test", "desktop-hd"])
+    p_app.add_argument("name", choices=["desktop", "nexus7", "testcard", "js", "rex", "v3d", "corridor", "flashlight", "torus4k", "torus4k-live", "torus4k-preview", "torus4k-test", "desktop-hd"])
     timings = ("rb24", "cvt24", "rb25", "rb28", "rb30", "15", "rb31")
     p_app.add_argument("--timing", choices=timings, help="Select a torus4k HDMI profile (default rb30, 30 Hz)")
 
@@ -968,10 +968,14 @@ def main() -> None:
         send_cmd(ip, 0x06, bytes([on]))
         print(f"[{ip}] TV Test Card -> {args.state}")
     elif args.cmd == "app":
-        m = {"desktop": 0, "nexus7": 1, "testcard": 2, "js": 3, "rex": 4, "v3d": 5, "corridor": 6, "flashlight": 7, "torus4k": 8, "torus4k-preview": 9, "torus4k-test": 10, "desktop-hd": 11}[args.name]
+        m = {"desktop": 0, "nexus7": 1, "testcard": 2, "js": 3, "rex": 4, "v3d": 5, "corridor": 6, "flashlight": 7, "torus4k": 8, "torus4k-live": 8, "torus4k-preview": 9, "torus4k-test": 10, "desktop-hd": 11}[args.name]
         if args.timing and not 8 <= m <= 10:
             sys.exit("--timing applies to torus4k only")
-        extra = bytes([timings.index(args.timing or "rb30")]) + b"bin/torus4k.rapp" if 8 <= m <= 10 else b""
+        live = args.name == "torus4k-live"
+        if live and args.timing not in (None, "rb30", "rb31"):
+            sys.exit("Live animation supports rb30 and rb31")
+        profile = timings.index(args.timing or "rb30") | (0x80 if live else 0)
+        extra = bytes([profile]) + b"bin/torus4k.rapp" if 8 <= m <= 10 else b""
         r = send_cmd(ip, 0x08, bytes([m]) + extra, timeout=2.0)
         if r[7]:
             sys.exit(r[8:].decode(errors="replace"))

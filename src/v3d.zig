@@ -105,7 +105,7 @@ const ARENA_SIZE: u32 = if (has_corridor) 4 * 1024 * 1024 else 3 * 1024 * 1024;
 pub var corridor_mode: u32 = 0;
 const OFF_TILE_ALLOC: u32 = 0x0000_0000; // 1 MB tile binning allocation pool
 const TILE_ALLOC_SIZE: u32 = 0x0010_0000;
-const OFF_TILE_STATE: u32 = 0x0010_0000; // 64 KB Tile State Data Array (48B * 30*17 = 24.5 KB)
+const OFF_TILE_STATE: u32 = 0x0010_0000; // 64 KB tile state, up to 30x30 tiles at 48 bytes each
 const OFF_BIN_CL: u32 = 0x0011_0000; // 16 KB Binning Control List
 const OFF_REN_CL: u32 = 0x0011_4000; // 32 KB Rendering Control List
 const OFF_SHADER_CODE: u32 = 0x0011_C000; // 4 KB QPU Gouraud Fragment Shader code
@@ -489,7 +489,14 @@ pub fn renderUhdStill(vertices: []const NvVertex) bool {
 }
 
 fn submitTriangles(fb_bus_addr: u32, width: u32, height: u32, render_buf_idx: u32, tri_cnt: u32, margin: u32, origin: [2]i16) bool {
-    if (width > uhd.half_w or height > uhd.half_h or tri_cnt > vertex_bytes / (@sizeOf(NvVertex) * 3)) return false;
+    // A native animation bins only the changing square, but stores its
+    // tiles into full-pitch 4K pages. The rest of each page is persistent.
+    const live = width == uhd.live_size and height == uhd.live_size;
+    if (live) {
+        if (fb_bus_addr != hw.toBusUncached(uhd.base + uhd.live_offset) and
+            fb_bus_addr != hw.toBusUncached(uhd.back + uhd.live_offset)) return false;
+    } else if (width > uhd.half_w or height > uhd.half_h) return false;
+    if (tri_cnt > vertex_bytes / (@sizeOf(NvVertex) * 3)) return false;
     writeNvStateForBuf(render_buf_idx);
     const vidx: usize = @as(usize, tri_cnt) * 3;
     info.last_tris = tri_cnt;
@@ -567,7 +574,7 @@ fn submitTriangles(fb_bus_addr: u32, width: u32, height: u32, render_buf_idx: u3
 
     rcl.u8v(OP_TILE_RENDERING_CFG);
     rcl.u32v(fb_bus_addr);
-    rcl.u16v(@truncate(width));
+    rcl.u16v(if (live) uhd.width else @truncate(width));
     rcl.u16v(@truncate(height));
     rcl.u8v(0x04); // RGBA8888 Linear Raster format (0x04 = non-HDR RGBA8888, linear memory!)
     rcl.u8v(0x00);

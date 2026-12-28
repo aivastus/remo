@@ -12,15 +12,25 @@ The `hdmi-regs` command reports the advertised ALLM and refresh ranges from the 
 
 ## Install on REMOXFS v3
 
-Use the [signed services guide](matrix-services.md) first. From the REMOX tree, set PI to the board address. The torus application is a separate PL0 program. It submits a still scene and a live overlay to the Matrix.
+Use the [signed services guide](matrix-services.md) first. From the REMOX tree, set PI to the board address. The torus application is a separate PL0 program. It requests display timing and supplies the instrumentation. The signed scenes service supplies live geometry.
 
 ```sh
 python3 tools/fs3.py --ip "$PI" put zig-out/bin/torus4k.rapp bin/torus4k.rapp
-python3 tools/remo.py --ip "$PI" app torus4k
+python3 tools/remo.py --ip "$PI" app torus4k-live
 python3 tools/remo.py --ip "$PI" hdmi-regs
 python3 tools/remo.py --ip "$PI" app desktop
 python3 tools/remo.py --ip "$PI" app testcard
 ```
+
+## Live torus
+
+Run `app torus4k-live` for 30 Hz or add `--timing rb31` for the experimental 31 Hz timing. Use `pause on` for a stable capture and `pause off` to resume. Escape or `app desktop` returns to the configured desktop. The separate `app torus4k` still renders four quadrants and retains its HD preview.
+
+The live renderer uses two native 3840 × 2160 pages. VC4 updates a 1920 × 1920 square containing every moving pixel at 1:1, with a 15,360-byte stride. No scaling or full-frame CPU copy is required. Core 1 projects shared vertices and sorts indices while the GPU shades the previous pose. The Matrix confirms that the HVS frame and scanout address have changed before recycling the old page. It builds the instrument panel one line per refresh and copies the completed panel to each hidden page. The live path leaves HLS preview capture idle.
+
+Compare the changes in `vbl` (hardware scans) and `flips` (confirmed page changes) in `status` during continuous playback. They matched over 1,639 refreshes at 30 Hz on the test Pi 2. These counters measure the source. They cannot detect processing inside a TV.
+
+## TV Calib
 
 TV Calib displays a green two-pixel frame on black. Both pixels lie inside the selected rectangle. The 4K desktop starts with the frame hidden. Press **F8** to show or hide a single-pixel test frame without changing your margins. Changing live margins shows this preview. Setting all four to zero brings up the full-raster edge test instead. While it is visible, tap **Up / Down** to move the bottom line or **Shift + Up / Down** to move the top line. Each press moves the line one physical pixel in the arrow direction. The center readout shows the preview offsets. These keyboard adjustments affect only the test frame. They leave the window layout and saved profile alone. Use **Out 1** or **In 1** on one row, or use **All edges** to adjust the four sides together. Tab selects a row. Minus moves outward, plus moves inward. Check the actual television because framebuffer captures precede any TV cropping. Use capture step 1 or 2 to see every edge. Larger sampling steps can miss thin lines entirely.
 

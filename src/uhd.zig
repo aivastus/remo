@@ -19,8 +19,22 @@ pub const canvas = end_mb << 20;
 pub const required = canvas + page_bytes;
 pub const base = base_mb << 20;
 pub const tile = base + page_bytes;
+// A second scanout page above the signed service banks. A live frame
+// updates a square of native pixels, leaving the instrument panel untouched.
+pub const back_mb = 354;
+pub const back = back_mb << 20;
+pub const live_required = back + page_bytes;
+pub const live_flag = 0x80;
+pub const live_size = 1920;
+pub const live_x = 1152;
+pub const live_y = (height - live_size) / 2;
+pub const live_offset = live_y * pitch + live_x * 4;
 comptime {
     if (tile + tile_bytes > end_mb << 20) @compileError("UHD surfaces exceed reservation");
+    const bank = @import("service_abi.zig").Role.scenes;
+    if (back < bank.data() + bank.capacity()) @compileError("Live page overlaps Matrix services");
+    if (live_size % 64 != 0 or live_x + live_size > width or live_y + live_size > height)
+        @compileError("Live viewport exceeds 4K page");
 }
 
 pub const Timing = extern struct {
@@ -46,6 +60,17 @@ pub const Timing = extern struct {
 pub const desktop: Timing = .{ .w = width, .hs = 3888, .he = 3920, .ht = 4000, .h = height, .vs = 2163, .ve = 2168, .vt = 2222, .khz = 266610, .hz = 30 };
 pub const p15: Timing = .{ .w = width, .hs = 4016, .he = 4104, .ht = 4400, .h = height, .vs = 2168, .ve = 2178, .vt = 2250, .hz = 15 };
 pub const hd: Timing = .{ .w = half_w, .hs = 2008, .he = 2052, .ht = 2200, .h = half_h, .vs = 1084, .ve = 1089, .vt = 1125, .hz = 60, .vic = 16, .flags = 0x123 };
+pub const rb31: Timing = .{ .w = width, .hs = 3848, .he = 3880, .ht = 3920, .h = height, .vs = 2163, .ve = 2168, .vt = 2194, .khz = 266610, .hz = 31 };
+
+test "31 Hz fits the tested clock while 40 Hz exceeds PLLH even before blanking" {
+    try std.testing.expect(validMode(rb31));
+    const max_pixel_hz = 3_000_000_000 / 10;
+    try std.testing.expect(width * height * 40 > max_pixel_hz);
+    var trial = rb31;
+    trial.hz = 40;
+    trial.khz = @as(u32, trial.ht) * trial.vt * trial.hz / 1000;
+    try std.testing.expect(!validMode(trial));
+}
 
 pub fn offset(q: u2) usize {
     return @as(usize, q >> 1) * half_h * pitch + @as(usize, q & 1) * half_w * 4;
@@ -214,6 +239,8 @@ pub const Sample = extern struct {
     gpu_us: u32,
     frames: u32,
     seconds: u32,
+    // Timed stills report seconds left. The live lease reports completed
+    // page flips per second in millihertz in the same ABI word.
     remaining: u32,
 };
 pub const Line = extern struct {

@@ -187,7 +187,9 @@ pub fn enable(vc_mem_base: usize, vc_mem_size: usize) MmuReport {
         } else if (vc_mem_size > 0 and mb >= fb_mb_start and mb < fb_mb_end) {
             // Entire VideoCore RAM aperture — Kernel-ONLY!
             attrs = ATTR_NORMAL_NC | share_bit;
-        } else if (hw.IS_ARMV7 and mb >= uhd.base_mb and mb < uhd.end_mb) {
+        } else if (hw.IS_ARMV7 and ((mb >= uhd.base_mb and mb < uhd.end_mb) or
+            (mb >= uhd.back_mb and base_addr < uhd.live_required)))
+        {
             // VC4 renders into shared physical pages. Avoid cached CPU aliases.
             attrs = ATTR_NORMAL_NC | share_bit | DESC_XN;
         } else if (hw.IS_ARMV7 and mb >= USER_SANDBOX_MB_START and mb < USER_SANDBOX_MB_START + USER_SANDBOX_COUNT) {
