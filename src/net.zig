@@ -9,6 +9,7 @@ const sched = @import("sched.zig");
 const smp = @import("smp.zig");
 const app_loader = @import("app_loader.zig");
 const js_runtime = @import("js_runtime.zig");
+const mailbox = @import("mailbox.zig");
 
 pub const REMO_UDP_PORT: u16 = 7777;
 pub const REMO_BEACON_PORT: u16 = 7778;
@@ -655,6 +656,27 @@ pub const NetStack = struct {
                 // OSDI '26 kSTEP: Deterministic scheduler trace ring!
                 reply[4] = 0xAA;
                 const txt = sched.formatTrace(reply[8..]);
+                self.sendUdp(src_mac, self.ip, src_ip, REMO_UDP_PORT, src_port, reply[0 .. 8 + txt.len]);
+                return .none;
+            },
+            0x2B => {
+                // Live HVS + PixelValve2 + HDMI Packet RAM Inspector!
+                reply[4] = 0xAB;
+                const txt = mailbox.formatDisplayRegs(reply[8..]);
+                self.sendUdp(src_mac, self.ip, src_ip, REMO_UDP_PORT, src_port, reply[0 .. 8 + txt.len]);
+                return .none;
+            },
+            0x2C => {
+                // Experimental AMD FreeSync over HDMI 1.4: <en:u8> <vfp_extra:u16> <min_hz:u8> <max_hz:u8>
+                reply[4] = 0xAC;
+                if (body.len >= 5) {
+                    const en = (body[0] != 0);
+                    const vfp_ex = std.mem.readInt(u16, body[1..3], .little);
+                    const mn = body[3];
+                    const mx = body[4];
+                    _ = mailbox.setFreeSync(en, vfp_ex, mn, mx);
+                }
+                const txt = mailbox.formatDisplayRegs(reply[8..]);
                 self.sendUdp(src_mac, self.ip, src_ip, REMO_UDP_PORT, src_port, reply[0 .. 8 + txt.len]);
                 return .none;
             },

@@ -1,3 +1,4 @@
+const std = @import("std");
 const hw = @import("hw.zig");
 
 const MBOX_READ: u32 = hw.MBOX_BASE + 0x00;
@@ -272,8 +273,9 @@ pub const Framebuffer = struct {
     }
 };
 
-pub fn initFramebuffer(width: u32, height: u32, double_buffer: bool) Framebuffer {
-    const virt_h: u32 = if (double_buffer) height * 2 else height;
+pub fn initFramebufferPages(width: u32, height: u32, num_pages: u32) Framebuffer {
+    const pages: u32 = @max(num_pages, 1);
+    const virt_h: u32 = height * pages;
     var i: usize = 2;
 
     // Set physical display size
@@ -370,6 +372,10 @@ pub fn initFramebuffer(width: u32, height: u32, double_buffer: bool) Framebuffer
     };
 }
 
+pub fn initFramebuffer(width: u32, height: u32, double_buffer: bool) Framebuffer {
+    return initFramebufferPages(width, height, if (double_buffer) 2 else 1);
+}
+
 pub fn setVirtualOffset(x: u32, y: u32) bool {
     mbox_buf[2] = 0x0004_8009;
     mbox_buf[3] = 8;
@@ -378,4 +384,176 @@ pub fn setVirtualOffset(x: u32, y: u32) bool {
     mbox_buf[6] = y;
     mbox_buf[7] = 0;
     return callProp(8);
+}
+
+// ============================================================================
+// BCM283x Hardware Video Scaler (HVS) Raster-Beam VSync + PixelValve2 + AMD FreeSync Lab
+// ============================================================================
+const HVS_BASE: u32 = hw.PERIPH_BASE + 0x0040_0000;
+const HVS_DISPSTAT0: u32 = HVS_BASE + 0x48;
+const HVS_DISPSTAT1: u32 = HVS_BASE + 0x58; // Channel 1 = HDMI on Pi 1/2/3!
+const HVS_DISPSTAT2: u32 = HVS_BASE + 0x68;
+
+// PixelValve 2 (HDMI timing generator on BCM2835/2836/2837)
+const PV2_BASE: u32 = hw.PERIPH_BASE + 0x0080_7000;
+const PV_CONTROL: u32 = PV2_BASE + 0x00;
+const PV_V_CONTROL: u32 = PV2_BASE + 0x04;
+const PV_HORZA: u32 = PV2_BASE + 0x0C;
+const PV_HORZB: u32 = PV2_BASE + 0x10;
+const PV_VERTA: u32 = PV2_BASE + 0x14;
+const PV_VERTB: u32 = PV2_BASE + 0x18; // Bits [31:16] = VFP, [15:0] = VACTIVE!
+const PV_INTSTAT: u32 = PV2_BASE + 0x28;
+
+// HDMI Packet RAM Slot 6 (SPD InfoFrame — used by AMD FreeSync over HDMI 1.4!)
+const HDMI_RAM_PACKET_CONFIG: u32 = hw.HDMI_BASE + 0x0A0;
+const HDMI_RAM_PACKET_STATUS: u32 = hw.HDMI_BASE + 0x0A4;
+const HDMI_RAM_PACKET_SPD_0: u32 = hw.HDMI_BASE + 0x4D8; // 0x400 + 6 * 0x24
+const RAM_PKT_SPD_ID: u32 = 1 << 6;
+
+pub var vsync_hw_count: u64 = 0;
+pub var vsync_active_ch: u8 = 255; // 0/1/2 when real HVS channel detected, 255 in QEMU
+var orig_pv_vertb: u32 = 0;
+pub var freesync_enabled: bool = false;
+pub var freesync_vfp_extra: u16 = 0;
+
+fn activeHvsDispstatReg() ?u32 {
+    // Check Channel 1 (HDMI) first, then 0 and 2
+    const regs = [3]u32{ HVS_DISPSTAT1, HVS_DISPSTAT0, HVS_DISPSTAT2 };
+    const chs = [3]u8{ 1, 0, 2 };
+    for (regs, chs) |reg, ch| {
+        const v = hw.read32(reg);
+        const mode = (v >> 30) & 3;
+        if (mode >= 2) {
+            vsync_active_ch = ch;
+            return reg;
+        }
+    }
+    vsync_active_ch = 255;
+    return null;
+}
+
+/// Wait for the exact hardware HDMI VBlank edge via BCM283x HVS Frame Counter (Amiga WAITVBL!).
+/// Falls back cleanly to a 20ms software timer in QEMU where HVS isn't emulated.
+pub fn waitVSync() bool {
+    const t0 = hw.nowUs();
+    if (activeHvsDispstatReg()) |reg| {
+        const start_frame: u32 = (hw.read32(reg) >> 12) & 0x3F;
+        while ((hw.nowUs() -% t0) < 35_000) {
+            const cur_frame: u32 = (hw.read32(reg) >> 12) & 0x3F;
+            if (cur_frame != start_frame) {
+                vsync_hw_count +%= 1;
+                return true;
+            }
+            asm volatile ("nop");
+        }
+        return false;
+    }
+    // QEMU fallback: 20ms PAL pacing
+    hw.delayMs(20);
+    return false;
+}
+
+/// Read live HVS + PixelValve 2 + HDMI Packet RAM telemetry (`./tools/remo.py hdmi-regs`).
+pub fn formatDisplayRegs(out: []u8) []const u8 {
+    const d0 = hw.read32(HVS_DISPSTAT0);
+    const d1 = hw.read32(HVS_DISPSTAT1);
+    const d2 = hw.read32(HVS_DISPSTAT2);
+    const pv_ctl = hw.read32(PV_CONTROL);
+    const pv_ha = hw.read32(PV_HORZA);
+    const pv_hb = hw.read32(PV_HORZB);
+    const pv_va = hw.read32(PV_VERTA);
+    const pv_vb = hw.read32(PV_VERTB);
+    const pkt_cfg = hw.read32(HDMI_RAM_PACKET_CONFIG);
+    const pkt_sts = hw.read32(HDMI_RAM_PACKET_STATUS);
+
+    const vact = pv_vb & 0xFFFF;
+    const vfp = (pv_vb >> 16) & 0xFFFF;
+    const vsync = pv_va & 0xFFFF;
+    const vbp = (pv_va >> 16) & 0xFFFF;
+    const vtotal = vact + vfp + vsync + vbp;
+    const hact = pv_hb & 0xFFFF;
+    const hfp = (pv_hb >> 16) & 0xFFFF;
+    const hsync = pv_ha & 0xFFFF;
+    const hbp = (pv_ha >> 16) & 0xFFFF;
+    const htotal = hact + hfp + hsync + hbp;
+
+    return std.fmt.bufPrint(
+        out,
+        "HVS  : ch0=0x{X:0>8}(line={d},f={d}) ch1=0x{X:0>8}(line={d},f={d}) ch2=0x{X:0>8} vsyncs={d}\n" ++
+            "PV2  : CTL=0x{X:0>8} H={d} (sync={d} bp={d} fp={d} tot={d}) V={d} (sync={d} bp={d} fp={d} tot={d})\n" ++
+            "HDMI : PKT_CFG=0x{X:0>8} PKT_STS=0x{X:0>8} FreeSync={s} (+VFP={d})\n",
+        .{
+            d0, d0 & 0xFFF, (d0 >> 12) & 0x3F,
+            d1, d1 & 0xFFF, (d1 >> 12) & 0x3F,
+            d2, vsync_hw_count,
+            pv_ctl,
+            hact, hsync, hbp, hfp, htotal,
+            vact, vsync, vbp, vfp, vtotal,
+            pkt_cfg, pkt_sts,
+            if (freesync_enabled) "ON" else "OFF",
+            freesync_vfp_extra,
+        },
+    ) catch out[0..0];
+}
+
+/// Experimental AMD FreeSync over HDMI 1.4!
+/// Injects CEA-861 SPD InfoFrame (Type 0x83, AMD OUI 0x00001A, 40-60 Hz) into HDMI Packet RAM Slot 6,
+/// and optionally stretches PixelValve2 VFP (`PV_VERTB[31:16]`) cleanly at VSync to vary refresh rate!
+pub fn setFreeSync(enable: bool, vfp_extra: u16, min_hz: u8, max_hz: u8) bool {
+    const cfg = hw.read32(HDMI_RAM_PACKET_CONFIG);
+    if ((cfg & (1 << 16)) == 0) return false; // Not in HDMI mode (e.g., QEMU)
+
+    // Snapshot original PixelValve2 PV_VERTB once so disable always restores exact 50.00 Hz timing!
+    if (orig_pv_vertb == 0) {
+        orig_pv_vertb = hw.read32(PV_VERTB);
+    }
+
+    // 1. Stop Slot 6 while updating Packet RAM
+    hw.write32(HDMI_RAM_PACKET_CONFIG, cfg & ~RAM_PKT_SPD_ID);
+    var t: u32 = 0;
+    while (((hw.read32(HDMI_RAM_PACKET_STATUS) & RAM_PKT_SPD_ID) != 0) and t < 50_000) : (t += 1) {
+        hw.delayUs(1);
+    }
+
+    if (enable) {
+        const mn: u8 = if (min_hz >= 30 and min_hz <= 60) min_hz else 40;
+        const mx: u8 = if (max_hz >= mn and max_hz <= 120) max_hz else 60;
+        const flags_byte: u8 = 0x07; // Supported (bit 0) | Enabled (bit 1) | Active (bit 2)
+        // CEA-861 SPD InfoFrame checksum: sum(HB0..HB2, PB0..PB8) mod 256 == 0
+        const sum: u32 = 0x83 + 0x01 + 0x08 + 0x1A + 0x00 + 0x00 + 0x00 + 0x00 + flags_byte + mn + mx;
+        const csum: u8 = @truncate((0 -% sum) & 0xFF);
+
+        // BCM2835 Packet RAM subpacket layout (word0=HB0..2, word1=PB0..3, word2=PB4..6, word3=PB7..10)
+        hw.write32(HDMI_RAM_PACKET_SPD_0 + 0x00, 0x0008_0183); // Type=0x83 (SPD), Ver=1, Len=8
+        hw.write32(HDMI_RAM_PACKET_SPD_0 + 0x04, @as(u32, csum) | (@as(u32, 0x1A) << 8)); // PB0=csum, PB1=0x1A, PB2=0, PB3=0
+        hw.write32(HDMI_RAM_PACKET_SPD_0 + 0x08, @as(u32, flags_byte) << 16); // PB4=0, PB5=0, PB6=0x07
+        hw.write32(HDMI_RAM_PACKET_SPD_0 + 0x0C, @as(u32, mn) | (@as(u32, mx) << 8)); // PB7=min_hz, PB8=max_hz
+        var off: u32 = 0x10;
+        while (off <= 0x20) : (off += 4) hw.write32(HDMI_RAM_PACKET_SPD_0 + off, 0);
+
+        hw.dsb();
+        hw.write32(HDMI_RAM_PACKET_CONFIG, hw.read32(HDMI_RAM_PACKET_CONFIG) | RAM_PKT_SPD_ID);
+
+        // Stretch PixelValve2 VFP cleanly right on hardware VSync!
+        if (orig_pv_vertb != 0) {
+            _ = waitVSync();
+            const base_vact: u32 = orig_pv_vertb & 0xFFFF;
+            const base_vfp: u32 = (orig_pv_vertb >> 16) & 0xFFFF;
+            const new_vfp: u32 = @min(base_vfp + @as(u32, vfp_extra), 2048);
+            hw.write32(PV_VERTB, (new_vfp << 16) | base_vact);
+            hw.dsb();
+        }
+        freesync_enabled = true;
+        freesync_vfp_extra = vfp_extra;
+    } else {
+        // Restore exact original 50.00 Hz PV_VERTB cleanly at VSync
+        if (orig_pv_vertb != 0) {
+            _ = waitVSync();
+            hw.write32(PV_VERTB, orig_pv_vertb);
+            hw.dsb();
+        }
+        freesync_enabled = false;
+        freesync_vfp_extra = 0;
+    }
+    return true;
 }

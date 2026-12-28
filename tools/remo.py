@@ -284,6 +284,12 @@ def main() -> None:
     p_js.add_argument("-f", "--file", help="Read JS code from a file")
 
     sub.add_parser("trace", help="OSDI '26 kSTEP: Dump deterministic 4-core scheduler trace ring")
+    sub.add_parser("hdmi-regs", help="Inspect live BCM283x HVS, PixelValve2 & HDMI Packet RAM registers")
+    p_fs = sub.add_parser("freesync", help="Experimental AMD FreeSync over HDMI 1.4 (SPD InfoFrame + VFP stretch)")
+    p_fs.add_argument("state", choices=["on", "off"])
+    p_fs.add_argument("--vfp", type=int, default=0, help="Extra Vertical Front Porch lines to stretch refresh (e.g. 112 -> ~45.5Hz)")
+    p_fs.add_argument("--min", type=int, default=40, help="FreeSync min Hz (default 40)")
+    p_fs.add_argument("--max", type=int, default=60, help="FreeSync max Hz (default 60)")
     p_tune = sub.add_parser("tune", help="OSDI '26 Xkernel: Live-tune kernel knobs without rebooting")
     p_tune.add_argument("knob", choices=["quantum_ms", "policy"])
     p_tune.add_argument("value", help="quantum_ms: 1..50 | policy: prio_rr or fair_rr")
@@ -374,6 +380,14 @@ def main() -> None:
         print(r[8:].decode("utf-8", errors="replace"), end="")
     elif args.cmd == "trace":
         r = send_cmd(ip, 0x2A)
+        print(r[8:].decode("utf-8", errors="replace"), end="")
+    elif args.cmd == "hdmi-regs":
+        r = send_cmd(ip, 0x2B)
+        print(r[8:].decode("utf-8", errors="replace"), end="")
+    elif args.cmd == "freesync":
+        en = 1 if args.state == "on" else 0
+        payload = struct.pack("<BHBB", en, max(0, min(2048, args.vfp)), args.min, args.max)
+        r = send_cmd(ip, 0x2C, payload)
         print(r[8:].decode("utf-8", errors="replace"), end="")
     elif args.cmd == "tune":
         if args.knob == "quantum_ms":

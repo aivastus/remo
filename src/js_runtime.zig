@@ -25,13 +25,13 @@ extern fn remox_qjs_eval(code: [*]const u8, code_len: u32, out_buf: [*]u8, out_c
 var cap_buf: [1024]u8 = undefined;
 var cap_len: usize = 0;
 
-// Direct double-buffered + cached shadow canvas handle for flicker-free `gfx.*` calls!
+// Direct Triple-Buffered + Hardware VSync shadow canvas for 100% tear-free `gfx.*`!
 var gfx_fb_base: usize = 0;
 var gfx_fb_addr: usize = 0;
 var gfx_fb_w: u32 = 960;
 var gfx_fb_h: u32 = 540;
 var gfx_fb_pitch: u32 = 960 * 4;
-var gfx_double_buf: bool = false;
+var gfx_num_pages: u32 = 1;
 var gfx_page: u32 = 0;
 var gfx_use_shadow: bool = false;
 
@@ -41,8 +41,12 @@ pub fn bindFramebuffer(base_addr: usize, cur_addr: usize, w: u32, h: u32, virt_h
     gfx_fb_w = w;
     gfx_fb_h = h;
     gfx_fb_pitch = pitch;
-    gfx_double_buf = (gfx_fb_base != 0 and virt_h >= h * 2);
-    gfx_page = if (gfx_double_buf and cur_addr > gfx_fb_base) 1 else 0;
+    gfx_num_pages = if (gfx_fb_base != 0 and h > 0) @min(@max(virt_h / h, 1), 3) else 1;
+    const page_stride: usize = @as(usize, h) * @as(usize, pitch);
+    gfx_page = if (gfx_num_pages > 1 and page_stride > 0 and cur_addr >= gfx_fb_base)
+        @intCast(@min((cur_addr - gfx_fb_base) / page_stride, gfx_num_pages - 1))
+    else
+        0;
     gfx_use_shadow = (w == desktop_mod.DESK_W and h == desktop_mod.DESK_H);
 }
 
@@ -115,7 +119,8 @@ export fn remox_js_gfx_text(x: i32, y: i32, ptr: [*]const u8, len: u32, rgb: u32
 export fn remox_js_gfx_flip() callconv(.c) void {
     if (gfx_fb_base == 0) return;
     if (gfx_use_shadow) {
-        const next_page: u32 = if (gfx_double_buf) (gfx_page ^ 1) else 0;
+        // 1. Burst copy completed frame into next unused Triple-Buffer page (never touches active scanout!)
+        const next_page: u32 = (gfx_page + 1) % gfx_num_pages;
         const page_addr = gfx_fb_base + @as(usize, next_page) * @as(usize, gfx_fb_h) * @as(usize, gfx_fb_pitch);
         const fb_dst: [*]u32 = @ptrFromInt(page_addr);
         const fb_p32: usize = @as(usize, gfx_fb_pitch) / 4;
@@ -128,12 +133,15 @@ export fn remox_js_gfx_flip() callconv(.c) void {
             }
         }
         hw.dsb();
-        if (gfx_double_buf) {
+        // 2. Lock flip to the exact BCM283x HVS Hardware VSync VBlank edge (Amiga WAITVBL!)
+        _ = mailbox.waitVSync();
+        if (gfx_num_pages > 1) {
             gfx_page = next_page;
             _ = mailbox.setVirtualOffset(0, gfx_page * gfx_fb_h);
         }
         return;
     }
+    _ = mailbox.waitVSync();
     hw.dsb();
 }
 

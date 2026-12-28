@@ -117,7 +117,9 @@ pub const Desktop = struct {
     dirty: bool = true,
 
     pub fn enter(self: *Desktop, cal: *const testcard.CalibRect) bool {
-        self.fb = mailbox.initFramebuffer(DESK_W, DESK_H, true);
+        // Triple-buffered 960x540 (6.2 MB inside 64 MB VC RAM) for zero-tear hardware VSync flips!
+        self.fb = mailbox.initFramebufferPages(DESK_W, DESK_H, 3);
+        if (!self.fb.ok) self.fb = mailbox.initFramebufferPages(DESK_W, DESK_H, 2);
         if (!self.fb.ok) return false;
         self.double_buf = (self.fb.virt_height >= self.fb.height * 2);
         self.page = 0;
@@ -522,8 +524,9 @@ pub const Desktop = struct {
         // 4. Crisp Arrow Pointer on top
         self.drawCursor(buf, pitch);
 
-        // 5. Single atomic burst copy from cached RAM -> offscreen double-buffer page + flip!
-        const draw_page: u32 = if (self.double_buf) (1 - self.page) else 0;
+        // 5. Single atomic burst copy from cached RAM -> next Triple-Buffer page + flip!
+        const num_pages: u32 = if (self.fb.virt_height >= self.fb.height * 3) 3 else if (self.double_buf) 2 else 1;
+        const draw_page: u32 = (self.page + 1) % num_pages;
         const page_addr = self.fb.arm_addr + @as(usize, draw_page) * @as(usize, self.fb.height) * @as(usize, self.fb.pitch);
         const fb_dst: [*]u32 = @ptrFromInt(page_addr);
         const fb_pitch_u32: usize = @as(usize, self.fb.pitch) / 4;
