@@ -17,6 +17,7 @@ const mdns = @import("mdns.zig");
 const tcp = @import("tcp.zig");
 const ssh = @import("ssh.zig");
 const shell = @import("shell.zig");
+const multikernel = @import("multikernel.zig");
 
 // Keep large TCP/SSH buffers in static .bss (zero SVC stack pressure!)
 var tcp_stack: tcp.TcpStack = .{};
@@ -470,12 +471,49 @@ pub const NetStack = struct {
                 } };
             },
             0x08 => {
-                // SET_APP <0=desktop, 1=nexus7, 2=testcard>
+                // SET_APP <0=desktop, 1=nexus7, 2=testcard, 3=js, 4=rex, 5=v3d>
                 if (body.len < 1) return .none;
                 reply[4] = 0x88;
                 reply[8] = body[0];
                 self.sendUdp(src_mac, self.ip, src_ip, REMO_UDP_PORT, src_port, reply[0..9]);
                 return .{ .set_app = body[0] };
+            },
+            0x09 => {
+                // CORE 3 LIVE VIDEO STREAMER <start_chunk:u16> [<count:u16>]
+                // start_chunk == 0xFFFF: wakes Core 3 streamer & returns [w:u16, h:u16, seq:u32, cap_us:u32]
+                // start_chunk 0..89: bursts `count` (1..6) chunks of 2 scanlines (1280B RGB565 each) from Core 3!
+                multikernel.touchVideoStream();
+                const req_chunk: u16 = if (body.len >= 2) std.mem.readInt(u16, body[0..2], .little) else 0xFFFF;
+                reply[4] = 0x89;
+                if (req_chunk == 0xFFFF) {
+                    // Ensure at least one frame exists immediately if Core 3 hasn't ticked yet (e.g. single-core Pi 1)
+                    if (@atomicLoad(u32, &multikernel.stream_frame_seq, .acquire) == 0) {
+                        multikernel.captureStreamFrameOnCore3();
+                    }
+                    std.mem.writeInt(u16, reply[8..10], @truncate(multikernel.STREAM_W), .little);
+                    std.mem.writeInt(u16, reply[10..12], @truncate(multikernel.STREAM_H), .little);
+                    std.mem.writeInt(u32, reply[12..16], @atomicLoad(u32, &multikernel.stream_frame_seq, .acquire), .little);
+                    std.mem.writeInt(u32, reply[16..20], @atomicLoad(u32, &multikernel.stream_capture_us, .monotonic), .little);
+                    self.sendUdp(src_mac, self.ip, src_ip, REMO_UDP_PORT, src_port, reply[0..20]);
+                    return .none;
+                }
+                const total_chunks: u16 = @intCast(multikernel.STREAM_H / 2); // 90 chunks of 2 rows (1280 B each)
+                const burst_cnt: u16 = if (body.len >= 4) @min(@as(u16, 6), @max(@as(u16, 1), std.mem.readInt(u16, body[2..4], .little))) else 1;
+                const ridx: usize = @atomicLoad(u32, &multikernel.stream_ready_idx, .acquire) & 1;
+                const fseq: u16 = @truncate(@atomicLoad(u32, &multikernel.stream_frame_seq, .acquire));
+                const src_bytes: [*]const u8 = @ptrCast(&multikernel.stream_buf[ridx]);
+                const row2_bytes: usize = multikernel.STREAM_W * 2 * 2; // 1280 bytes!
+                var ci: u16 = 0;
+                while (ci < burst_cnt) : (ci += 1) {
+                    const ch = req_chunk + ci;
+                    if (ch >= total_chunks) break;
+                    std.mem.writeInt(u16, reply[8..10], ch, .little);
+                    std.mem.writeInt(u16, reply[10..12], fseq, .little);
+                    const off: usize = @as(usize, ch) * row2_bytes;
+                    @memcpy(reply[12 .. 12 + row2_bytes], src_bytes[off .. off + row2_bytes]);
+                    self.sendUdp(src_mac, self.ip, src_ip, REMO_UDP_PORT, src_port, reply[0 .. 12 + row2_bytes]);
+                }
+                return .none;
             },
             0x0F => {
                 // REBOOT via hardware watchdog back to golden SD ROM

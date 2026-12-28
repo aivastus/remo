@@ -27,6 +27,12 @@ const V3D_CT1CA: u32 = V3D_BASE + 0x0114;
 const V3D_PCS: u32 = V3D_BASE + 0x0130; // V3D Pipeline Control & Status
 const V3D_BFC: u32 = V3D_BASE + 0x0134; // Binning Mode Flush Count
 const V3D_RFC: u32 = V3D_BASE + 0x0138; // Rendering Mode Frame Count
+const V3D_SRQCS: u32 = V3D_BASE + 0x0430; // QPU User Program Request Control & Status
+const V3D_DBGE: u32 = V3D_BASE + 0x0F04; // PSE Error Signals
+const V3D_FDBGO: u32 = V3D_BASE + 0x0F08; // FEP Overrun Error Signals
+const V3D_FDBGB: u32 = V3D_BASE + 0x0F0C; // FEP Interface Ready & Stall Signals
+const V3D_FDBGR: u32 = V3D_BASE + 0x0F10; // FEP Internal Ready Signals
+const V3D_FDBGS: u32 = V3D_BASE + 0x0F14; // FEP Internal Stall Input Signals
 const V3D_ERRSTAT: u32 = V3D_BASE + 0x0F20; // Miscellaneous Error Status
 
 // VideoCore IV Control List Packet Opcodes
@@ -63,16 +69,27 @@ const QPU_GOURAUD_SHADER = [_]u32{
     0x009e7000, 0x500009e7, // nop; nop; sbdone
 };
 
-// Memory map inside our 2 MB Coherent GPU Arena (Mailbox ALLOC_MEM, MEM_FLAG_COHERENT | MEM_FLAG_ZERO)
+// Ultra-minimal 5-instruction (40-byte) 0-varying solid-color QPU diagnostic shader (vermilion 0xFF2848E0)
+const QPU_SOLID_SHADER = [_]u32{
+    0xFF2848E0, 0xe00208e7, // ldi r3, 0xFF2848E0
+    0x009e7000, 0x400009e7, // nop; sbwait
+    0x159e76c0, 0x30020ba7, // mov tlbc, r3; nop; thrend
+    0x009e7000, 0x100009e7, // nop
+    0x009e7000, 0x500009e7, // nop; sbdone
+};
+
+// Memory map inside our 2 MB Coherent GPU Arena (Mailbox ALLOC_MEM, MEM_FLAG_DIRECT | MEM_FLAG_COHERENT = 0x0C)
 const ARENA_SIZE: u32 = 2 * 1024 * 1024;
 const OFF_TILE_ALLOC: u32 = 0x0000_0000; // 1 MB tile binning allocation pool
 const TILE_ALLOC_SIZE: u32 = 0x0010_0000;
 const OFF_TILE_STATE: u32 = 0x0010_0000; // 64 KB Tile State Data Array (48B * 30*17 = 24.5 KB)
 const OFF_BIN_CL: u32 = 0x0011_0000; // 16 KB Binning Control List
 const OFF_REN_CL: u32 = 0x0011_4000; // 32 KB Rendering Control List
-const OFF_SHADER_CODE: u32 = 0x0011_C000; // 4 KB QPU Fragment Shader code
+const OFF_SHADER_CODE: u32 = 0x0011_C000; // 4 KB QPU Gouraud Fragment Shader code
+const OFF_SHADER_SOLID: u32 = 0x0011_C800; // 2 KB QPU Solid Fragment Shader code
 const OFF_NV_STATE: u32 = 0x0011_D000; // 4 KB NV Shader State Record (16-byte aligned)
-const OFF_VERTICES: u32 = 0x0012_0000; // 512 KB Shaded Vertex Buffer (up to ~21,000 vertices!)
+const OFF_VERTICES_0: u32 = 0x0012_0000; // 256 KB Shaded Vertex Ping-Pong Buffer 0 (Core 1 <-> V3D!)
+const OFF_VERTICES_1: u32 = 0x0016_0000; // 256 KB Shaded Vertex Ping-Pong Buffer 1 (Core 1 <-> V3D!)
 
 // NV Shaded Vertex format (exact 24 bytes per vertex, stride = 24, 3 varyings)
 const NvVertex = extern struct {
@@ -101,29 +118,89 @@ pub const V3dInfo = struct {
     arena_arm: usize = 0,
     last_bin_us: u32 = 0,
     last_ren_us: u32 = 0,
+    last_c1_geom_us: u32 = 0,
     last_tris: u32 = 0,
+    c1_frames: u32 = 0,
     last_errstat: u32 = 0,
+    last_ct0cs: u32 = 0,
+    last_ct1cs: u32 = 0,
+    last_ct1_off: u32 = 0,
+    last_ct1_len: u32 = 0,
+    last_pcs: u32 = 0,
+    last_dbge: u32 = 0,
+    last_fdbgs: u32 = 0,
+    shader_mode: u8 = 0, // 0=Gouraud(single-thread), 1=Gouraud(multi-thread), 2=Solid(0-varying)
     frames_rendered: u32 = 0,
     timeouts: u32 = 0,
 };
 
 pub var info: V3dInfo = .{};
 
+pub fn setShaderMode(mode: u8) void {
+    info.shader_mode = mode;
+    if (!info.available) return;
+    writeNvState();
+}
+
+fn writeNvStateForBuf(buf_idx: u32) void {
+    const nv: [*]volatile u8 = @ptrFromInt(info.arena_arm + OFF_NV_STATE);
+    const vtx_off: u32 = if ((buf_idx & 1) == 0) OFF_VERTICES_0 else OFF_VERTICES_1;
+    if (info.shader_mode == 2) {
+        nv[0] = 0x01; // Single-threaded
+        nv[1] = @sizeOf(NvVertex); // 24 bytes
+        nv[2] = 0; // uniforms
+        nv[3] = 0; // 0 varyings for solid shader!
+        writeU32LE(nv + 4, info.arena_bus + OFF_SHADER_SOLID);
+        writeU32LE(nv + 8, 0);
+        writeU32LE(nv + 12, info.arena_bus + vtx_off);
+    } else {
+        nv[0] = if (info.shader_mode == 1) 0x00 else 0x01;
+        nv[1] = @sizeOf(NvVertex); // 24 bytes
+        nv[2] = 0; // uniforms
+        nv[3] = 3; // 3 varyings (B, G, R)
+        writeU32LE(nv + 4, info.arena_bus + OFF_SHADER_CODE);
+        writeU32LE(nv + 8, 0);
+        writeU32LE(nv + 12, info.arena_bus + vtx_off);
+    }
+    hw.dsb();
+}
+
+fn writeNvState() void {
+    writeNvStateForBuf(0);
+}
+
+pub fn hardReset() bool {
+    // Power-cycle VideoCore IV QPU silicon via Mailbox so any previously wedged CT1/QPU state is 100% cleared!
+    _ = mailbox.enableQpu(false);
+    hw.delayMs(12);
+    _ = mailbox.enableQpu(true);
+    info.v3d_hz = mailbox.setV3dClock(300_000_000);
+    hw.delayMs(5);
+
+    const id0 = hw.read32(V3D_IDENT0);
+    info.ident0 = id0;
+    if (id0 != 0x0244_3356) return false;
+
+    hw.write32(V3D_CT0CS, 1 << 15);
+    hw.write32(V3D_CT1CS, 1 << 15);
+    hw.write32(V3D_L2CACTL, (1 << 2) | (1 << 0));
+    hw.write32(V3D_SLCACTL, 0x0F0F_0F0F);
+    hw.dsb();
+    return true;
+}
+
 pub fn init() bool {
     info = .{};
     if (!hw.IS_ARMV7) return false;
 
     // 1. Power up VideoCore IV QPU silicon & set 300 MHz clock via Mailbox!
+    // (Never call enableQpu(false) on cold boot when QPU is already off!)
     _ = mailbox.enableQpu(true);
     info.v3d_hz = mailbox.setV3dClock(300_000_000);
-    hw.delayMs(2);
-
-    // 2. Read silicon hardware ID (`V3D_IDENT0` MUST be 0x0244_3356 = "V3D\x02"!)
+    hw.delayMs(5);
     const id0 = hw.read32(V3D_IDENT0);
     info.ident0 = id0;
-    if (id0 != 0x0244_3356) {
-        return false;
-    }
+    if (id0 != 0x0244_3356) return false;
 
     const id1 = hw.read32(V3D_IDENT1);
     const id2 = hw.read32(V3D_IDENT2);
@@ -135,7 +212,7 @@ pub fn init() bool {
     info.tmus_per_slice = (id1 >> 12) & 0xF;
     info.vpm_kb = (id1 >> 28) & 0xF;
 
-    // 3. Allocate 2 MB Coherent GPU Arena inside uncached vc_mem (MEM_FLAG_COHERENT | MEM_FLAG_ZERO = 0x0C)
+    // 3. Allocate 2 MB Direct+Coherent GPU Arena inside vc_mem (0x0C = MEM_FLAG_DIRECT | MEM_FLAG_COHERENT -> 0x8000_0000!)
     const handle = mailbox.allocGpuMem(ARENA_SIZE, 4096, 0x0C);
     if (handle == 0) return false;
     const bus = mailbox.lockGpuMem(handle);
@@ -145,21 +222,22 @@ pub fn init() bool {
     info.arena_bus = bus;
     info.arena_arm = hw.busToArm(bus);
 
-    // 4. Upload 64-bit QPU Gouraud Fragment Shader into coherent GPU memory!
+    // Zero tile state + shader/control region explicitly
+    const zero_ptr: [*]volatile u32 = @ptrFromInt(info.arena_arm + OFF_TILE_STATE);
+    for (0..(0x0002_0000 / 4)) |zi| zero_ptr[zi] = 0;
+
+    // 4. Upload 64-bit QPU Fragment Shaders into coherent GPU memory!
     const sh_dst: [*]volatile u32 = @ptrFromInt(info.arena_arm + OFF_SHADER_CODE);
     for (QPU_GOURAUD_SHADER, 0..) |w, i| {
         sh_dst[i] = w;
     }
+    const sh_solid: [*]volatile u32 = @ptrFromInt(info.arena_arm + OFF_SHADER_SOLID);
+    for (QPU_SOLID_SHADER, 0..) |w, i| {
+        sh_solid[i] = w;
+    }
 
-    // 5. Write NV Shader State Record (16 bytes, 16-byte aligned)
-    const nv: [*]volatile u8 = @ptrFromInt(info.arena_arm + OFF_NV_STATE);
-    nv[0] = 0x01; // Flag bits: shaded coordinates (no vertex shader!)
-    nv[1] = @sizeOf(NvVertex); // Stride = 24 bytes
-    nv[2] = 3; // Number of varyings (B, G, R)
-    nv[3] = 0; // Fragment shader uniforms count
-    writeU32LE(nv + 4, info.arena_bus + OFF_SHADER_CODE); // Fragment shader code bus addr
-    writeU32LE(nv + 8, 0); // Uniforms bus addr
-    writeU32LE(nv + 12, info.arena_bus + OFF_VERTICES); // Shaded vertex data bus addr
+    // 5. Write NV Shader State Record (Broadcom VideoCoreIV-AG100-R Table 48 — 16 bytes!)
+    writeNvState();
 
     // Enable V3D L2 cache & flush slice caches
     hw.write32(V3D_L2CACTL, (1 << 2) | (1 << 0)); // L2CCLR | L2CENA
@@ -209,9 +287,90 @@ const ClWriter = struct {
 const Vec3 = struct { x: f32, y: f32, z: f32 };
 const TriSort = struct { z_avg: f32, v: [3]NvVertex };
 
-// Scratch buffer for painter-sorted 3D torus + orbiting crystal rings (up to 1024 triangles!)
-const MAX_TRIS: usize = 1024;
-var tri_buf: [MAX_TRIS]TriSort = undefined;
+// Scratch buffer for Core 1 painter-sorted 3D triple-torus geometry (up to 1536 triangles!)
+const MAX_TRIS: usize = 1536;
+var tri_buf: [MAX_TRIS]TriSort align(32) = undefined;
+
+// Lock-free Core 1 (OS-1: 3D-COMPUTE) <-> Core 0 (OS-0: V3D-SUBMIT) Geometry Pipeline!
+var c1_req_seq: u32 align(32) = 0;
+var c1_done_seq: u32 align(32) = 0;
+var c1_job_angle: f32 align(32) = 0.0;
+var c1_job_w: u32 align(32) = 1920;
+var c1_job_h: u32 align(32) = 1080;
+var c1_job_buf: u32 align(32) = 0;
+var c1_out_tris: [2]u32 align(32) = .{ 0, 0 };
+var c1_active_buf: u32 = 0;
+var c1_primed: bool = false;
+
+fn buildGeometryIntoBuf(buf_idx: u32, width: u32, height: u32, t_rad: f32) u32 {
+    const t0 = hw.nowUs();
+    var tri_cnt: usize = 0;
+    const focal: f32 = @as(f32, @floatFromInt(height)) * 0.88;
+    const half_w: f32 = @as(f32, @floatFromInt(width)) * 0.5;
+    const half_h: f32 = @as(f32, @floatFromInt(height)) * 0.5;
+
+    // 1. Outer surgical-vermilion sculptural torus
+    addTorus(&tri_buf, &tri_cnt, 24, 16, 1.55, 0.44, t_rad * 0.9, t_rad * 1.2, t_rad * 0.4, 5.4, focal, half_w, half_h, 0.94, 0.34, 0.20);
+    // 2. Inner sage-emerald interlocking gyro ring
+    addTorus(&tri_buf, &tri_cnt, 20, 12, 0.96, 0.21, -t_rad * 1.5, t_rad * 0.7, t_rad * 1.1, 5.4, focal, half_w, half_h, 0.36, 0.82, 0.62);
+    // 3. Innermost warm-silver core ring (spins fast on orthogonal axis!)
+    addTorus(&tri_buf, &tri_cnt, 16, 10, 0.50, 0.13, t_rad * 2.1, -t_rad * 1.7, t_rad * 0.8, 5.4, focal, half_w, half_h, 0.90, 0.86, 0.74);
+
+    // Back-to-front painter sort (fast shell sort over ~750 visible triangles = ~0.12ms on Core 1!)
+    var gap: usize = tri_cnt / 2;
+    while (gap > 0) : (gap /= 2) {
+        var i: usize = gap;
+        while (i < tri_cnt) : (i += 1) {
+            const tmp = tri_buf[i];
+            var j = i;
+            while (j >= gap and tri_buf[j - gap].z_avg < tmp.z_avg) : (j -= gap) {
+                tri_buf[j] = tri_buf[j - gap];
+            }
+            tri_buf[j] = tmp;
+        }
+    }
+
+    // Upload sorted triangles straight into coherent GPU ping-pong vertex buffer `buf_idx`
+    const vtx_off: u32 = if ((buf_idx & 1) == 0) OFF_VERTICES_0 else OFF_VERTICES_1;
+    const vdst: [*]volatile NvVertex = @ptrFromInt(info.arena_arm + vtx_off);
+    var vidx: usize = 0;
+    for (tri_buf[0..tri_cnt]) |tr| {
+        vdst[vidx] = tr.v[0];
+        vdst[vidx + 1] = tr.v[1];
+        vdst[vidx + 2] = tr.v[2];
+        vidx += 3;
+    }
+    hw.dsb();
+    const dt_us: u32 = @truncate(hw.nowUs() -% t0);
+    @atomicStore(u32, &info.last_c1_geom_us, dt_us, .monotonic);
+    return @intCast(tri_cnt);
+}
+
+/// Dedicated Physical Core 1 (OS-1: 3D-COMPUTE) asynchronous vertex & lighting worker!
+/// Runs completely in parallel with Core 0 (UI/VSync/Net), Core 2 (HDMI Audio), Core 3 (Stream/Dbg),
+/// and the 12 VideoCore IV GPU QPUs!
+pub fn core1GeomPump() callconv(.c) void {
+    if (!info.available) return;
+    const req = @atomicLoad(u32, &c1_req_seq, .acquire);
+    const done = @atomicLoad(u32, &c1_done_seq, .acquire);
+    if (req == done) return;
+
+    const b = @atomicLoad(u32, &c1_job_buf, .acquire) & 1;
+    const w = @atomicLoad(u32, &c1_job_w, .acquire);
+    const h = @atomicLoad(u32, &c1_job_h, .acquire);
+    const a = c1_job_angle;
+    const tris = buildGeometryIntoBuf(b, w, h, a);
+    @atomicStore(u32, &c1_out_tris[b], tris, .release);
+    const prev_f = @atomicLoad(u32, &info.c1_frames, .monotonic);
+    @atomicStore(u32, &info.c1_frames, prev_f +% 1, .monotonic);
+    hw.dsb();
+    @atomicStore(u32, &c1_done_seq, req, .release);
+}
+
+pub fn resetAsyncPipeline() void {
+    c1_primed = false;
+    c1_active_buf = 0;
+}
 
 fn rotXYZ(p: Vec3, ax: f32, ay: f32, az: f32) Vec3 {
     const cx = @cos(ax);
@@ -334,44 +493,58 @@ fn addTorus(
     }
 }
 
-/// Hardware-render one full 1920x1080 3D frame directly using all 12 VideoCore IV QPUs!
+/// Hardware-render one full 1920x1080 3D frame across Core 1 (geometry) + all 12 VideoCore IV QPUs!
 pub fn renderHardware3DFrame(fb_bus_addr: u32, width: u32, height: u32, t_rad: f32) bool {
     if (!info.available or fb_bus_addr == 0) return false;
 
-    // 1. Build 3D dual-interlocking Gouraud-shaded Torus geometry on CPU (~0.4ms!)
-    var tri_cnt: usize = 0;
-    const focal: f32 = @as(f32, @floatFromInt(height)) * 0.88;
-    const half_w: f32 = @as(f32, @floatFromInt(width)) * 0.5;
-    const half_h: f32 = @as(f32, @floatFromInt(height)) * 0.5;
-    // Outer surgical-vermilion / chrome sculptural torus
-    addTorus(&tri_buf, &tri_cnt, 24, 16, 1.55, 0.48, t_rad * 0.9, t_rad * 1.2, t_rad * 0.4, 5.2, focal, half_w, half_h, 0.92, 0.36, 0.22);
-    // Inner sage / silver interlocking gyro ring
-    addTorus(&tri_buf, &tri_cnt, 20, 12, 0.92, 0.22, -t_rad * 1.5, t_rad * 0.7, t_rad * 1.1, 5.2, focal, half_w, half_h, 0.45, 0.78, 0.62);
-
-    // Back-to-front painter sort (fast shell sort over ~450 visible triangles = ~0.08ms!)
-    var gap: usize = tri_cnt / 2;
-    while (gap > 0) : (gap /= 2) {
-        var i: usize = gap;
-        while (i < tri_cnt) : (i += 1) {
-            const tmp = tri_buf[i];
-            var j = i;
-            while (j >= gap and tri_buf[j - gap].z_avg < tmp.z_avg) : (j -= gap) {
-                tri_buf[j] = tri_buf[j - gap];
+    // 1. Pipelined Core 1 (OS-1) <-> VideoCore IV (12-QPU) double-buffered vertex handoff!
+    //    Core 1 computes frame N+1 into buffer (1 - cur) WHILE all 12 GPU QPUs rasterize frame N from buffer (cur)!
+    var render_buf_idx: u32 = 0;
+    var tri_cnt: u32 = 0;
+    if (!c1_primed) {
+        // Prime buffer 0 on first frame and immediately kick Core 1 for frame 1 into buffer 1!
+        tri_cnt = buildGeometryIntoBuf(0, width, height, t_rad);
+        c1_out_tris[0] = tri_cnt;
+        c1_active_buf = 0;
+        c1_primed = true;
+        render_buf_idx = 0;
+        // Kick Core 1 asynchronously for next frame (buffer 1)
+        c1_job_angle = t_rad + 0.025;
+        @atomicStore(u32, &c1_job_w, width, .release);
+        @atomicStore(u32, &c1_job_h, height, .release);
+        @atomicStore(u32, &c1_job_buf, 1, .release);
+        hw.dsb();
+        @atomicStore(u32, &c1_req_seq, @atomicLoad(u32, &c1_req_seq, .acquire) +% 1, .release);
+    } else {
+        // Wait briefly (normally already 100% done in <0.5ms!) for Core 1's pre-built buffer
+        const target_seq = @atomicLoad(u32, &c1_req_seq, .acquire);
+        const w0 = hw.nowUs();
+        while (@atomicLoad(u32, &c1_done_seq, .acquire) != target_seq) {
+            if ((hw.nowUs() -% w0) > 10_000) {
+                // Fallback if Core 1 wasn't scheduled (e.g. single-core)
+                const fb_b = @atomicLoad(u32, &c1_job_buf, .acquire) & 1;
+                c1_out_tris[fb_b] = buildGeometryIntoBuf(fb_b, width, height, t_rad);
+                @atomicStore(u32, &c1_done_seq, target_seq, .release);
+                break;
             }
-            tri_buf[j] = tmp;
+            asm volatile ("nop");
         }
+        render_buf_idx = @atomicLoad(u32, &c1_job_buf, .acquire) & 1;
+        tri_cnt = @atomicLoad(u32, &c1_out_tris[render_buf_idx], .acquire);
+
+        // Immediately kick Core 1 to compute frame N+1 into the OTHER vertex buffer while V3D renders this one!
+        const next_buf: u32 = 1 - render_buf_idx;
+        c1_job_angle = t_rad + 0.025;
+        @atomicStore(u32, &c1_job_w, width, .release);
+        @atomicStore(u32, &c1_job_h, height, .release);
+        @atomicStore(u32, &c1_job_buf, next_buf, .release);
+        hw.dsb();
+        @atomicStore(u32, &c1_req_seq, target_seq +% 1, .release);
     }
 
-    // Upload sorted triangles to coherent GPU vertex buffer
-    const vdst: [*]volatile NvVertex = @ptrFromInt(info.arena_arm + OFF_VERTICES);
-    var vidx: usize = 0;
-    for (tri_buf[0..tri_cnt]) |tr| {
-        vdst[vidx] = tr.v[0];
-        vdst[vidx + 1] = tr.v[1];
-        vdst[vidx + 2] = tr.v[2];
-        vidx += 3;
-    }
-    info.last_tris = @intCast(tri_cnt);
+    writeNvStateForBuf(render_buf_idx);
+    const vidx: usize = @as(usize, tri_cnt) * 3;
+    info.last_tris = tri_cnt;
 
     const tiles_w: u8 = @intCast((width + 63) / 64);
     const tiles_h: u8 = @intCast((height + 63) / 64);
@@ -427,8 +600,9 @@ pub fn renderHardware3DFrame(fb_bus_addr: u32, width: u32, height: u32, t_rad: f
     hw.dsb();
 
     while (hw.read32(V3D_BFC) == 0) {
-        if ((hw.nowUs() -% t0) > 150_000) {
+        if ((hw.read32(V3D_CT0CS) & (1 << 3)) != 0 or (hw.nowUs() -% t0) > 30_000) {
             info.timeouts +%= 1;
+            info.last_ct0cs = hw.read32(V3D_CT0CS);
             info.last_errstat = hw.read32(V3D_ERRSTAT);
             return false;
         }
@@ -480,21 +654,38 @@ pub fn renderHardware3DFrame(fb_bus_addr: u32, width: u32, height: u32, t_rad: f
 
     // 5. Execute Rendering Thread 1 (CT1) across all 12 VideoCore IV QPUs!
     const t1 = hw.nowUs();
+    hw.write32(V3D_L2CACTL, (1 << 2) | (1 << 0));
+    hw.write32(V3D_SLCACTL, 0x0F0F_0F0F);
     hw.write32(V3D_CT1CS, 1 << 15);
     hw.write32(V3D_RFC, 1);
     hw.dsb();
-    hw.write32(V3D_CT1CA, info.arena_bus + OFF_REN_CL);
-    hw.write32(V3D_CT1EA, info.arena_bus + OFF_REN_CL + @as(u32, @intCast(rcl.pos)));
+    const rcl_start = info.arena_bus + OFF_REN_CL;
+    const rcl_len: u32 = @intCast(rcl.pos);
+    info.last_ct1_len = rcl_len;
+    hw.write32(V3D_CT1CA, rcl_start);
+    hw.write32(V3D_CT1EA, rcl_start + rcl_len);
     hw.dsb();
 
     while (hw.read32(V3D_RFC) == 0) {
-        if ((hw.nowUs() -% t1) > 150_000) {
+        if ((hw.read32(V3D_CT1CS) & (1 << 3)) != 0 or (hw.nowUs() -% t1) > 30_000) {
             info.timeouts +%= 1;
+            info.last_ct0cs = hw.read32(V3D_CT0CS);
+            info.last_ct1cs = hw.read32(V3D_CT1CS);
+            info.last_ct1_off = hw.read32(V3D_CT1CA) -% rcl_start;
+            info.last_pcs = hw.read32(V3D_PCS);
+            info.last_dbge = hw.read32(V3D_DBGE);
+            info.last_fdbgs = hw.read32(V3D_FDBGS);
             info.last_errstat = hw.read32(V3D_ERRSTAT);
             return false;
         }
     }
     info.last_ren_us = @intCast(hw.nowUs() -% t1);
+    info.last_ct0cs = hw.read32(V3D_CT0CS);
+    info.last_ct1cs = hw.read32(V3D_CT1CS);
+    info.last_ct1_off = hw.read32(V3D_CT1CA) -% rcl_start;
+    info.last_pcs = hw.read32(V3D_PCS);
+    info.last_dbge = hw.read32(V3D_DBGE);
+    info.last_fdbgs = hw.read32(V3D_FDBGS);
     info.last_errstat = hw.read32(V3D_ERRSTAT);
     info.frames_rendered +%= 1;
     return true;
@@ -506,13 +697,15 @@ pub fn formatInfo(out: []u8) []const u8 {
     }
     return std.fmt.bufPrint(
         out,
-        "V3D GPU : VideoCore IV ONLINE! IDENT0=0x{X:0>8} IDENT1=0x{X:0>8}\n" ++
+        "V3D GPU : VideoCore IV ONLINE! IDENT0=0x{X:0>8} IDENT1=0x{X:0>8} mode={d}\n" ++
             "CORES   : {d} slices x {d} QPUs = {d} QPUs ({d} SIMD lanes) | {d} TMUs/slice | VPM={d}KB @ {d}MHz\n" ++
-            "ARENA   : bus=0x{X:0>8} arm=0x{X:0>8} (2 MB coherent)\n" ++
-            "PERF    : frames={d} tris={d} bin={d}us ren={d}us timeouts={d} errstat=0x{X:0>8}\n",
+            "ARENA   : bus=0x{X:0>8} arm=0x{X:0>8} (2 MB direct+coherent, ping-pong Core 1 <-> V3D)\n" ++
+            "PERF    : frames={d} c1_frames={d} tris={d} c1_geom={d}us bin={d}us ren={d}us timeouts={d}\n" ++
+            "REGS    : CT0CS=0x{X:0>8} CT1CS=0x{X:0>8} CT1={d}/{d} PCS=0x{X:0>4} DBGE=0x{X:0>8} FDBGS=0x{X:0>8} ERR=0x{X:0>8}\n",
         .{
             info.ident0,
             info.ident1,
+            info.shader_mode,
             info.slices,
             info.qpus_per_slice,
             info.total_qpus,
@@ -523,10 +716,19 @@ pub fn formatInfo(out: []u8) []const u8 {
             info.arena_bus,
             info.arena_arm,
             info.frames_rendered,
+            info.c1_frames,
             info.last_tris,
+            info.last_c1_geom_us,
             info.last_bin_us,
             info.last_ren_us,
             info.timeouts,
+            info.last_ct0cs,
+            info.last_ct1cs,
+            info.last_ct1_off,
+            info.last_ct1_len,
+            info.last_pcs,
+            info.last_dbge,
+            info.last_fdbgs,
             info.last_errstat,
         },
     ) catch out[0..0];

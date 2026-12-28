@@ -93,6 +93,185 @@ def fetch_log(ip: str) -> str:
     return out.decode("utf-8", errors="replace")
 
 
+def fetch_core3_frame(ip: str, sock: socket.socket, seq_box: list[int]) -> tuple[int, int, int, int, bytes]:
+    """Fetch one live 320x180 RGB565 frame from Core 3 (OS-3) via 6-packet UDP micro-bursts (~15-30ms!)."""
+    sock.settimeout(0.25)
+    # Wake Core 3 streamer & query geometry
+    info_pkt = MAGIC + struct.pack("<BHBH", 0x09, seq_box[0] & 0xFFFF, 0, 0xFFFF)
+    seq_box[0] += 1
+    w = h = fseq = cap_us = 0
+    for _ in range(6):
+        sock.sendto(info_pkt, (ip, REMO_PORT))
+        try:
+            r, _ = sock.recvfrom(1500)
+            if r.startswith(MAGIC) and len(r) >= 20 and r[4] == 0x89:
+                w, h, fseq, cap_us = struct.unpack_from("<HHII", r, 8)
+                break
+        except socket.timeout:
+            continue
+    if w == 0 or h == 0:
+        raise TimeoutError("Core 3 video streamer did not respond")
+
+    total_chunks = h // 2
+    chunk_bytes = w * 2 * 2
+    buf = bytearray(total_chunks * chunk_bytes)
+    got = [False] * total_chunks
+    burst = 6
+
+    # First pass: micro-burst 6 chunks at a time!
+    for base in range(0, total_chunks, burst):
+        cnt = min(burst, total_chunks - base)
+        pkt = MAGIC + struct.pack("<BHBHH", 0x09, seq_box[0] & 0xFFFF, 0, base, cnt)
+        seq_box[0] += 1
+        sock.sendto(pkt, (ip, REMO_PORT))
+        sock.settimeout(0.06)
+        for _ in range(cnt):
+            try:
+                r, _ = sock.recvfrom(1500)
+                if r.startswith(MAGIC) and r[4] == 0x89 and len(r) >= 12 + chunk_bytes:
+                    ch = struct.unpack_from("<H", r, 8)[0]
+                    if ch < total_chunks:
+                        off = ch * chunk_bytes
+                        buf[off : off + chunk_bytes] = r[12 : 12 + chunk_bytes]
+                        got[ch] = True
+            except socket.timeout:
+                break
+
+    # Retry any dropped chunks individually
+    sock.settimeout(0.08)
+    for ch in range(total_chunks):
+        if got[ch]:
+            continue
+        for _ in range(4):
+            pkt = MAGIC + struct.pack("<BHBHH", 0x09, seq_box[0] & 0xFFFF, 0, ch, 1)
+            seq_box[0] += 1
+            sock.sendto(pkt, (ip, REMO_PORT))
+            try:
+                r, _ = sock.recvfrom(1500)
+                if r.startswith(MAGIC) and r[4] == 0x89 and len(r) >= 12 + chunk_bytes:
+                    rch = struct.unpack_from("<H", r, 8)[0]
+                    if rch == ch:
+                        off = ch * chunk_bytes
+                        buf[off : off + chunk_bytes] = r[12 : 12 + chunk_bytes]
+                        got[ch] = True
+                        break
+            except socket.timeout:
+                continue
+
+    return w, h, fseq, cap_us, bytes(buf)
+
+
+def rgb565_to_rgb888(raw565: bytes) -> bytes:
+    n = len(raw565) // 2
+    vals = struct.unpack(f"<{n}H", raw565)
+    out = bytearray(n * 3)
+    oi = 0
+    for v in vals:
+        out[oi] = ((v >> 11) & 0x1F) * 255 // 31
+        out[oi + 1] = ((v >> 5) & 0x3F) * 255 // 63
+        out[oi + 2] = (v & 0x1F) * 255 // 31
+        oi += 3
+    return bytes(out)
+
+
+def run_live_stream(ip: str, port: int, once_path: str | None) -> None:
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    seq_box = [1]
+    if once_path:
+        t0 = time.time()
+        w, h, fseq, cap_us, raw565 = fetch_core3_frame(ip, sock, seq_box)
+        rgb = rgb565_to_rgb888(raw565)
+        ppm_path = once_path if once_path.endswith(".ppm") else once_path + ".ppm"
+        with open(ppm_path, "wb") as f:
+            f.write(f"P6\n{w} {h}\n255\n".encode("ascii"))
+            f.write(rgb)
+        if once_path.endswith(".png"):
+            subprocess.run(["sips", "-s", "format", "png", ppm_path, "--out", once_path], check=True, stdout=subprocess.DEVNULL)
+            os.remove(ppm_path)
+        print(f"Core 3 Live Stream snapshot {w}x{h} (frame #{fseq}, core3_cap={cap_us}us) -> {once_path} in {(time.time() - t0)*1000:.0f} ms! 🎥")
+        sock.close()
+        return
+
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    import threading
+
+    latest = {"w": 320, "h": 180, "seq": 0, "cap_us": 0, "fps": 0.0, "rgb": bytes(320 * 180 * 3)}
+    lock = threading.Lock()
+
+    def poller():
+        t_win = time.time()
+        cnt = 0
+        while True:
+            try:
+                w, h, fseq, cap_us, raw565 = fetch_core3_frame(ip, sock, seq_box)
+                rgb = rgb565_to_rgb888(raw565)
+                cnt += 1
+                now = time.time()
+                fps = latest["fps"]
+                if now - t_win >= 1.0:
+                    fps = cnt / (now - t_win)
+                    cnt = 0
+                    t_win = now
+                with lock:
+                    latest.update({"w": w, "h": h, "seq": fseq, "cap_us": cap_us, "fps": fps, "rgb": rgb})
+            except Exception:
+                time.sleep(0.05)
+
+    threading.Thread(target=poller, daemon=True).start()
+
+    HTML = f"""<!doctype html><html><head><title>REMOX Core 3 Live Video Stream</title>
+<style>body{{margin:0;background:#000;color:#ebebeb;font:13px ui-monospace,monospace;display:flex;flex-direction:column;align-items:center;justify-content:center;height:100vh}}
+canvas{{width:min(96vw,1280px);aspect-ratio:16/9;border:1px solid #777;image-rendering:auto}}
+#bar{{margin-top:10px;color:#828282}}</style></head><body>
+<canvas id="c" width="320" height="180"></canvas>
+<div id="bar">Connecting to REMOX Core 3 ({ip})...</div>
+<script>
+const c=document.getElementById('c'), ctx=c.getContext('2d'), bar=document.getElementById('bar');
+const img=ctx.createImageData(320,180), d=img.data;
+async function loop(){{
+  while(true){{
+    try{{
+      const r=await fetch('/frame.rgb');
+      const fps=r.headers.get('X-FPS')||'0', seq=r.headers.get('X-Seq')||'0', cap=r.headers.get('X-CapUs')||'0';
+      const b=new Uint8Array(await r.arrayBuffer());
+      for(let i=0,j=0;i<b.length;i+=3,j+=4){{d[j]=b[i];d[j+1]=b[i+1];d[j+2]=b[i+2];d[j+3]=255;}}
+      ctx.putImageData(img,0,0);
+      bar.textContent=`REMOX CORE 3 LIVE STREAM ({ip})  |  320x180 16:9  |  ${{fps}} FPS  |  Core3 frame #${{seq}} (${{cap}} us)`;
+    }}catch(e){{await new Promise(r=>setTimeout(r,200));}}
+  }}
+}}
+loop();
+</script></body></html>""".encode("utf-8")
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            if self.path == "/frame.rgb":
+                with lock:
+                    rgb = latest["rgb"]
+                    fps = latest["fps"]
+                    seq = latest["seq"]
+                    cap = latest["cap_us"]
+                self.send_response(200)
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("X-FPS", f"{fps:.1f}")
+                self.send_header("X-Seq", str(seq))
+                self.send_header("X-CapUs", str(cap))
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                self.wfile.write(rgb)
+            else:
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.end_headers()
+                self.wfile.write(HTML)
+
+    print(f"REMOX Core 3 Live Video Streamer ONLINE -> http://127.0.0.1:{port}/  (Ctrl+C to stop)")
+    HTTPServer(("127.0.0.1", port), Handler).serve_forever()
+
+
 def grab_screen(ip: str, out_path: str, step: int = 1) -> None:
     info = send_cmd(ip, 0x05, struct.pack("<HHHH", 0xFFFF, 0, 0, 1))
     fb_w, fb_h = struct.unpack_from("<HH", info, 8)
@@ -361,11 +540,15 @@ def main() -> None:
     p_scr.add_argument("out", nargs="?", default="remo_screen.png")
     p_scr.add_argument("--step", type=int, default=0, help="Downsample stride (0=auto, 1=full)")
 
+    p_str = sub.add_parser("stream", help="Live video stream from Core 3 (OS-3) -> browser http://127.0.0.1:8080/ or --once PNG")
+    p_str.add_argument("--port", type=int, default=8080, help="Local HTTP viewer port (default 8080)")
+    p_str.add_argument("--once", help="Grab one fast 320x180 PNG snapshot from Core 3 (~50ms) and exit")
+
     p_tc = sub.add_parser("testcard", help="Toggle 1920x1080 broadcast TV calibration test card")
     p_tc.add_argument("state", choices=["on", "off"])
 
-    p_app = sub.add_parser("app", help="Switch active OS mode remotely (desktop, nexus7, testcard)")
-    p_app.add_argument("name", choices=["desktop", "nexus7", "testcard"])
+    p_app = sub.add_parser("app", help="Switch active OS mode remotely (desktop, nexus7, testcard, js, rex, v3d)")
+    p_app.add_argument("name", choices=["desktop", "nexus7", "testcard", "js", "rex", "v3d"])
 
     p_cal = sub.add_parser("cal", help="Set TV calibration margins live (left right top bottom)")
     p_cal.add_argument("left", type=int)
@@ -406,6 +589,8 @@ def main() -> None:
         print(fetch_log(ip))
     elif args.cmd == "screen":
         grab_screen(ip, args.out, args.step)
+    elif args.cmd == "stream":
+        run_live_stream(ip, args.port, args.once)
     elif args.cmd == "bench":
         run_bench(ip)
     elif args.cmd == "reboot":
@@ -527,7 +712,7 @@ def main() -> None:
         send_cmd(ip, 0x06, bytes([on]))
         print(f"[{ip}] TV Test Card -> {args.state}")
     elif args.cmd == "app":
-        m = {"desktop": 0, "nexus7": 1, "testcard": 2}[args.name]
+        m = {"desktop": 0, "nexus7": 1, "testcard": 2, "js": 3, "rex": 4, "v3d": 5}[args.name]
         send_cmd(ip, 0x08, bytes([m]))
         print(f"[{ip}] Switched OS mode -> {args.name}")
     elif args.cmd == "cal":

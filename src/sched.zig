@@ -241,6 +241,21 @@ fn idleThreadMain(arg: usize) callconv(.c) void {
     }
 }
 
+/// Real-time Core 1 (OS-1: 3D-COMPUTE) asynchronous geometry & demo simulation callback!
+pub var core1_geom_pump: ?*const fn () callconv(.c) void = null;
+
+/// Built-in REMOX SMP Core 1 Asynchronous 3D Geometry & Demo Engine (pinned to Core 1!)
+fn core1ComputeMain(_: usize) callconv(.c) void {
+    while (true) {
+        if (smp.isParkRequested()) smp.enterParkStub(1);
+        multikernel.beat(1);
+        if (core1_geom_pump) |pump_fn| {
+            pump_fn();
+        }
+        hw.delayUs(400); // Sub-millisecond wakeup for 60 FPS lock-free Core 1 <-> V3D ping-pong!
+    }
+}
+
 /// Real-time Core 2 (OS-2: AUDIO/VAULT) audio DSP callback registered by main.zig!
 /// Keeps 44.1 kHz HDMI MAI DMA ring buffer 100% fed even when Core 0 runs 10 FPS QuickJS!
 pub var core2_audio_pump: ?*const fn () callconv(.c) void = null;
@@ -249,6 +264,7 @@ pub var core2_audio_pump: ?*const fn () callconv(.c) void = null;
 fn kworkerMain(_: usize) callconv(.c) void {
     while (true) {
         if (smp.isParkRequested()) smp.enterParkStub(2);
+        multikernel.beat(2);
         if (core2_audio_pump) |pump_fn| {
             pump_fn();
         }
@@ -451,9 +467,10 @@ pub fn spawn(name: []const u8, entry: ProcFn, arg: usize, priority: u8, affinity
 /// Start built-in SMP background daemon(s) after secondary cores are awake.
 pub fn startSystemDaemons() void {
     if (!hw.IS_ARMV7) return;
-    _ = spawn("os2-vault", kworkerMain, 0, 2, 2, true);
-    // Dedicated OS-3 Immortal Debugger & Watchdog pinned EXCLUSIVELY to Core 3!
-    _ = spawn("os3-debugger", multikernel.core3ImmortalDebuggerMain, 0, 0, 3, true);
+    _ = spawn("os1-3d-geom", core1ComputeMain, 0, 1, 1, true);
+    _ = spawn("os2-audio", kworkerMain, 0, 2, 2, true);
+    // Dedicated OS-3 Immortal Debugger & Live Video Streamer pinned EXCLUSIVELY to Core 3!
+    _ = spawn("os3-dbg-vid", multikernel.core3ImmortalDebuggerMain, 0, 0, 3, true);
 }
 
 /// Terminate a user/background process by PID (cannot kill PID 0 or PID 1!).

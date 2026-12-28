@@ -25,9 +25,9 @@ pub const CoreRole = enum(u8) {
 pub fn roleName(core: usize) []const u8 {
     return switch (core) {
         0 => "OS-0: UI/GFX/NET",
-        1 => "OS-1: USR-COMPUTE",
-        2 => "OS-2: VAULT/WORK",
-        3 => "OS-3: IMMORTAL-DBG",
+        1 => "OS-1: 3D/COMPUTE",
+        2 => "OS-2: AUDIO-DSP",
+        3 => "OS-3: DBG+STREAM",
         else => "UNKNOWN",
     };
 }
@@ -96,11 +96,60 @@ pub inline fn sampleCore0Regs(pc: u32, lr: u32, sp: u32, cpsr: u32) void {
     @atomicStore(u32, &core0_last_cpsr, cpsr, .monotonic);
 }
 
-// Shared active framebuffer geometry so Core 3 can draw post-mortem screen even if Core 0 died!
+// Shared active framebuffer geometry so Core 3 can draw post-mortem screen AND stream live video!
 pub var rescue_fb_addr: usize align(32) = 0;
 pub var rescue_fb_w: u32 align(32) = 960;
 pub var rescue_fb_h: u32 align(32) = 540;
 pub var rescue_fb_pitch: u32 align(32) = 960 * 4;
+
+// Core 3 Live Video Streamer (OS-3 downscales active HDMI FB -> 320x180 RGB565 double-buffered @ ~30 FPS!)
+pub const STREAM_W: u32 = 320;
+pub const STREAM_H: u32 = 180;
+pub var stream_buf: [2][STREAM_W * STREAM_H]u16 align(64) = undefined;
+pub var stream_ready_idx: u32 align(32) = 0;
+pub var stream_frame_seq: u32 align(32) = 0;
+pub var stream_last_req_ms: u32 align(32) = 0;
+pub var stream_capture_us: u32 align(32) = 0;
+
+pub fn touchVideoStream() void {
+    @atomicStore(u32, &stream_last_req_ms, nowMs32(), .release);
+}
+
+pub fn captureStreamFrameOnCore3() void {
+    const fb_addr = @atomicLoad(usize, &rescue_fb_addr, .acquire);
+    const fw = @atomicLoad(u32, &rescue_fb_w, .acquire);
+    const fh = @atomicLoad(u32, &rescue_fb_h, .acquire);
+    const pitch = @atomicLoad(u32, &rescue_fb_pitch, .acquire);
+    if (fb_addr == 0 or fw < 160 or fh < 90 or pitch < fw * 4) return;
+
+    const t0 = hw.nowUs();
+    const wr_idx: usize = 1 - (@atomicLoad(u32, &stream_ready_idx, .acquire) & 1);
+    const dst = &stream_buf[wr_idx];
+    const p32: usize = @as(usize, pitch) / 4;
+    const src_base: [*]const u32 = @ptrFromInt(fb_addr);
+
+    var dy: u32 = 0;
+    while (dy < STREAM_H) : (dy += 1) {
+        const sy: usize = (@as(usize, dy) * @as(usize, fh)) / STREAM_H;
+        const srow = src_base + sy * p32;
+        const drow_off: usize = @as(usize, dy) * STREAM_W;
+        var dx: u32 = 0;
+        while (dx < STREAM_W) : (dx += 1) {
+            const sx: usize = (@as(usize, dx) * @as(usize, fw)) / STREAM_W;
+            const px = srow[sx];
+            // Convert XRGB8888 (0xAARRGGBB) -> RGB565 (R5G6B5)
+            const r5: u16 = @truncate((px >> 19) & 0x1F);
+            const g6: u16 = @truncate((px >> 10) & 0x3F);
+            const b5: u16 = @truncate((px >> 3) & 0x1F);
+            dst[drow_off + dx] = (r5 << 11) | (g6 << 5) | b5;
+        }
+    }
+    hw.dsb();
+    @atomicStore(u32, &stream_ready_idx, @intCast(wr_idx), .release);
+    const prev_seq = @atomicLoad(u32, &stream_frame_seq, .monotonic);
+    @atomicStore(u32, &stream_frame_seq, prev_seq +% 1, .release);
+    @atomicStore(u32, &stream_capture_us, @truncate(hw.nowUs() -% t0), .monotonic);
+}
 
 // Callback pointer registered by main.zig so Core 3 can seize Ethernet + SSH in rescue mode!
 pub const RescueLoopFn = *const fn () callconv(.c) noreturn;
@@ -345,7 +394,14 @@ pub fn core3ImmortalDebuggerMain(_: usize) callconv(.c) void {
             }
         }
 
-        hw.delayMs(25);
+        // Core 3 Live Video Streamer: whenever a client is watching (within last 10s), capture 320x180 RGB565!
+        const last_req = @atomicLoad(u32, &stream_last_req_ms, .acquire);
+        if (last_req != 0 and (nowMs32() -% last_req) < 10_000) {
+            captureStreamFrameOnCore3();
+            hw.delayMs(16); // ~30-45 FPS capture while keeping Core 3 watchdog responsive
+        } else {
+            hw.delayMs(25);
+        }
     }
 }
 

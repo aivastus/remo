@@ -531,6 +531,14 @@ noinline fn runDesktopLoop(
         }
 
         const act = net_stack.poll(stats);
+        if (net_stack.upload.active) {
+            while (net_stack.upload.active) {
+                multikernel.beat(0);
+                const uact = net_stack.poll(stats);
+                if (uact == .exec_hotload) doHotload(uact.exec_hotload);
+            }
+            continue;
+        }
         switch (act) {
             .none => {},
             .set_app => |m| switch (m) {
@@ -637,6 +645,14 @@ noinline fn runTestCardLoop(cal: *testcard.CalibRect, stats: *net_mod.LiveStats)
         }
 
         const act = net_stack.poll(stats);
+        if (net_stack.upload.active) {
+            while (net_stack.upload.active) {
+                multikernel.beat(0);
+                const uact = net_stack.poll(stats);
+                if (uact == .exec_hotload) doHotload(uact.exec_hotload);
+            }
+            continue;
+        }
         switch (act) {
             .none => {},
             .set_testcard => |on| if (!on) {
@@ -1193,6 +1209,14 @@ noinline fn runRexDemoLoop(cal: *testcard.CalibRect, stats: *net_mod.LiveStats) 
         }
 
         const act = net_stack.poll(stats);
+        if (net_stack.upload.active) {
+            while (net_stack.upload.active) {
+                multikernel.beat(0);
+                const uact = net_stack.poll(stats);
+                if (uact == .exec_hotload) doHotload(uact.exec_hotload);
+            }
+            continue;
+        }
         switch (act) {
             .none => {},
             .set_app => |m| switch (m) {
@@ -1241,12 +1265,14 @@ noinline fn runV3dDemoLoop(cal: *testcard.CalibRect, stats: *net_mod.LiveStats) 
     setCore2AudioMode(2);
     demo_engine.initInPlace();
     setCore2AudioMode(1);
+    v3d.resetAsyncPipeline();
+    sched.core1_geom_pump = &v3d.core1GeomPump;
 
     stats.testcard_on = false;
     stats.wide_on = true;
     stats.hud_on = true;
-    stats.stage_label = "V3D 12-QPU Hardware 3D (1920x1080)";
-    log_mod.logFmt("Launched V3D 12-QPU Hardware 3D @ 1920x1080 (zero OpenGL, pure QPU shader!)", .{});
+    stats.stage_label = "V3D 12-QPU + Core 1 3D + Core 2 Audio + Core 3 Stream (1080p60)";
+    log_mod.logFmt("Launched Split-Core V3D 12-QPU 3D (Core0=Submit/HUD Core1=3D-Geom Core2=Audio Core3=Stream V3D=12-QPU!)", .{});
 
     var angle: f32 = 0.0;
     var fps_window_us: u64 = hw.nowUs();
@@ -1254,6 +1280,7 @@ noinline fn runV3dDemoLoop(cal: *testcard.CalibRect, stats: *net_mod.LiveStats) 
     var exit_taps: u8 = 0;
     var last_tap_us: u64 = 0;
     var both_btns_down = false;
+    var consec_fails: u32 = 0;
     var hud_buf: [140]u8 = undefined;
 
     while (true) {
@@ -1265,27 +1292,43 @@ noinline fn runV3dDemoLoop(cal: *testcard.CalibRect, stats: *net_mod.LiveStats) 
 
         const ok = v3d.renderHardware3DFrame(page_bus, fb.width, fb.height, angle);
         stats.ren_us = v3d.info.last_bin_us + v3d.info.last_ren_us;
+        if (ok) {
+            consec_fails = 0;
+        } else {
+            consec_fails += 1;
+            if (consec_fails == 3) {
+                log_mod.logFmt("V3D GPU stall (CT1CS=0x{X:0>8} CT1={d}/{d} ERR=0x{X:0>8}) -> auto power-cycling QPU silicon!", .{
+                    v3d.info.last_ct1cs, v3d.info.last_ct1_off, v3d.info.last_ct1_len, v3d.info.last_errstat,
+                });
+                _ = v3d.hardReset();
+            } else if (consec_fails >= 6) {
+                log_mod.logFmt("V3D GPU unrecoverable fault (CT1CS=0x{X:0>8} CT1={d}/{d}) -> safely returning to Desktop!", .{
+                    v3d.info.last_ct1cs, v3d.info.last_ct1_off, v3d.info.last_ct1_len,
+                });
+                setCore2AudioMode(0);
+                return .desktop;
+            }
+        }
 
         if (stats.hud_on) {
             const dst: [*]u32 = @ptrFromInt(page_arm);
-            const htxt = std.fmt.bufPrint(&hud_buf, "V3D {d}-QPU HARDWARE 3D  |  1920x1080 @ {d}.{d} FPS  |  GPU={d}.{d}ms (bin={d}us ren={d}us)  |  {d} TRIS  |  5xESC", .{
-                v3d.info.total_qpus,
+            const htxt = std.fmt.bufPrint(&hud_buf, "REMOX 16-CORE 3D  |  1080p @ {d}.{d} FPS  |  C1-GEOM={d}us  |  V3D-12QPU={d}.{d}ms  |  {d} TRIS  |  C2=AUDIO C3=STREAM  |  5xESC", .{
                 stats.fps_x10 / 10,
                 stats.fps_x10 % 10,
+                v3d.info.last_c1_geom_us,
                 stats.ren_us / 1000,
                 (stats.ren_us % 1000) / 100,
-                v3d.info.last_bin_us,
-                v3d.info.last_ren_us,
                 v3d.info.last_tris,
             }) catch hud_buf[0..0];
-            vector.drawTextProp(dst, pitch_u32, fb.width, fb.height, cal.left + 26, cal.top + 22, htxt, if (ok) 0xFFEB_EBEB else 0xFFE0_4828, 17.0, 1.6);
+            vector.drawTextProp(dst, pitch_u32, fb.width, fb.height, cal.left + 26, cal.top + 22, htxt, if (ok) 0xFFEB_EBEB else 0xFFE0_4828, 16.5, 1.55);
         }
         hw.dsb();
-        _ = mailbox.waitVSync();
         if (double_buf) {
             cur_page = draw_page;
             _ = mailbox.setVirtualOffset(0, cur_page * fb.height);
         }
+        // Wait for HVS VBlank AFTER requesting flip so next frame NEVER overwrites active scanout (zero tears!)
+        _ = mailbox.waitVSync();
         syncFbStats(stats, fb, cur_page);
         angle += 0.025;
 
@@ -1315,26 +1358,38 @@ noinline fn runV3dDemoLoop(cal: *testcard.CalibRect, stats: *net_mod.LiveStats) 
             }
         }
 
-        const act = net_stack.poll(stats);
-        switch (act) {
-            .none => {},
-            .set_app => |m| switch (m) {
-                0 => {
-                    setCore2AudioMode(0);
-                    return .desktop;
+        // Drain up to 8 network packets per frame so SSH & Core 3 live stream stay ultra-fast!
+        var np: u32 = 0;
+        while (np < 8) : (np += 1) {
+            const act = net_stack.poll(stats);
+            if (net_stack.upload.active) {
+                while (net_stack.upload.active) {
+                    multikernel.beat(0);
+                    const uact = net_stack.poll(stats);
+                    if (uact == .exec_hotload) doHotload(uact.exec_hotload);
+                }
+                break;
+            }
+            switch (act) {
+                .none => break,
+                .set_app => |m| switch (m) {
+                    0 => {
+                        setCore2AudioMode(0);
+                        return .desktop;
+                    },
+                    1 => return .nexus7,
+                    2 => {
+                        setCore2AudioMode(0);
+                        return .testcard;
+                    },
+                    3 => return .js_nexus7,
+                    4 => return .rex_demo,
+                    else => {},
                 },
-                1 => return .nexus7,
-                2 => {
-                    setCore2AudioMode(0);
-                    return .testcard;
-                },
-                3 => return .js_nexus7,
-                4 => return .rex_demo,
+                .reboot => doReboot(),
+                .exec_hotload => |sz| doHotload(sz),
                 else => {},
-            },
-            .reboot => doReboot(),
-            .exec_hotload => |sz| doHotload(sz),
-            else => {},
+            }
         }
 
         fps_frames += 1;
