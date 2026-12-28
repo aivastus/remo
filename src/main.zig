@@ -353,10 +353,6 @@ fn drawUploadOverlay(fb: mailbox.Framebuffer, page_ptr: *u32, up: *const net_mod
     if (!fb.ok) return;
     const fw: usize = fb.width;
     const fh: usize = fb.height;
-    const bw: usize = @min(480, fw - 40);
-    const bh: usize = 92;
-    const bx: usize = (fw - bw) / 2;
-    const by: usize = (fh - bh) / 2;
 
     const pct: u32 = if (up.total_size > 0) @intCast((@as(u64, up.bytes_written) * 100) / up.total_size) else 0;
     var msg: [80]u8 = undefined;
@@ -417,20 +413,30 @@ fn drawUploadOverlay(fb: mailbox.Framebuffer, page_ptr: *u32, up: *const net_mod
         return;
     }
 
-    // Fallback for non-desktop modes (TestCard / Nexus7)
+    // Fallback for non-desktop modes (TestCard / Nexus7 / V3D) — pure OLED vector overlay, zero pixel fonts!
     const dst = fb.backBuffer(page_ptr.*);
+    const udst: [*]u32 = @ptrFromInt(fb.arm_addr + @as(usize, page_ptr.*) * @as(usize, fb.height) * @as(usize, fb.pitch));
     const pitch_u32: usize = @as(usize, fb.pitch) / 4;
-    console_mod.fillRect(dst, pitch_u32, fw, fh, bx, by, bw, bh, 0xFFF4_F0E8);
-    console_mod.fillRect(dst, pitch_u32, fw, fh, bx, by, bw, 2, 0xFF14_1413);
-    console_mod.fillRect(dst, pitch_u32, fw, fh, bx, by + bh - 2, bw, 2, 0xFF14_1413);
-    console_mod.drawStringXY(dst, pitch_u32, fw, fh, bx + 16, by + 12, "REMOX LIVE HOT-RELOAD", 0xFFD6_2828, 0xFFF4_F0E8, 2, 2);
-    console_mod.drawStringXY(dst, pitch_u32, fw, fh, bx + 16, by + 38, txt, 0xFF14_1413, 0xFFF4_F0E8, 1, 1);
-    const bar_x = bx + 16;
-    const bar_y = by + 58;
-    const bar_w = bw - 32;
-    console_mod.fillRect(dst, pitch_u32, fw, fh, bar_x, bar_y, bar_w, 16, 0xFFD8_D2C6);
+    const fhd: f32 = if (fw >= 1600) 2.0 else 1.0;
+    const hd: usize = if (fw >= 1600) 2 else 1;
+    const obw: usize = @min(480 * hd, fw - 32);
+    const obh: usize = 96 * hd;
+    const obx: usize = (fw - obw) / 2;
+    const oby: usize = (fh - obh) / 2;
+    console_mod.fillRect(dst, pitch_u32, fw, fh, obx, oby, obw, obh, 0xFF00_0000);
+    console_mod.fillRect(dst, pitch_u32, fw, fh, obx, oby, obw, 1, 0xFF77_7777);
+    console_mod.fillRect(dst, pitch_u32, fw, fh, obx, oby + obh - 1, obw, 1, 0xFF77_7777);
+    console_mod.fillRect(dst, pitch_u32, fw, fh, obx, oby, 1, obh, 0xFF77_7777);
+    console_mod.fillRect(dst, pitch_u32, fw, fh, obx + obw - 1, oby, 1, obh, 0xFF77_7777);
+    console_mod.fillRect(dst, pitch_u32, fw, fh, obx + 1, oby + 26 * hd, obw - 2, 1, 0xFF33_3333);
+    vector.drawTextProp(udst, pitch_u32, fw, fh, @intCast(obx + 16 * hd), @intCast(oby + 8 * hd), "REMOX  LIVE KERNEL HOT-RELOAD", 0xFFEB_EBEB, 10.0 * fhd, 0.9 * fhd);
+    vector.drawTextProp(udst, pitch_u32, fw, fh, @intCast(obx + 16 * hd), @intCast(oby + 38 * hd), txt, 0xFF82_8282, 8.5 * fhd, 0.8 * fhd);
+    const bar_x = obx + 16 * hd;
+    const bar_y = oby + 64 * hd;
+    const bar_w = obw - 32 * hd;
+    console_mod.fillRect(dst, pitch_u32, fw, fh, bar_x, bar_y, bar_w, 6 * hd, 0xFF22_2222);
     const fill_w = (bar_w * @min(pct, 100)) / 100;
-    if (fill_w > 0) console_mod.fillRect(dst, pitch_u32, fw, fh, bar_x, bar_y, fill_w, 16, 0xFFD6_2828);
+    if (fill_w > 0) console_mod.fillRect(dst, pitch_u32, fw, fh, bar_x, bar_y, fill_w, 6 * hd, 0xFFE0_4828);
     hw.dsb();
 }
 
@@ -1456,13 +1462,15 @@ export fn kernelMain(r0: u32, r1: u32, r2: u32, boot_cpsr: u32) callconv(.c) nor
 
     const midr = hw.readMidr();
     const board = mailbox.queryBoardInfo();
-    const boot_fb = mailbox.initFramebuffer(FB_W, FB_H, false);
+    const boot_w: u32 = if (hw.IS_ARMV7) 1920 else FB_W;
+    const boot_h: u32 = if (hw.IS_ARMV7) 1080 else FB_H;
+    const boot_fb = mailbox.initFramebuffer(boot_w, boot_h, false);
     const vc_base: usize = if (board.vc_mem_size > 0) board.vc_mem_base else boot_fb.arm_addr;
     const vc_size: usize = if (board.vc_mem_size > 0) board.vc_mem_size else boot_fb.size;
     _ = mmu.enable(vc_base, vc_size);
 
     // MMU + L1/L2 caches are now active — full Normal memory semantics (unaligned/NEON safe!)
-    log_mod.logFmt("=== REMOX v1.0 - MULTICORE SMP + POSIX + XEROX DESKTOP ===", .{});
+    log_mod.logFmt("=== REMOX v2.6 - 16-CORE BARE-METAL MULTIKERNEL + V3D + VCHIQ ===", .{});
 
     const board_name = mailbox.decodeBoardName(board.board_rev);
     const cpu_name = hw.decodeCpuPart(midr);
@@ -1483,12 +1491,12 @@ export fn kernelMain(r0: u32, r1: u32, r2: u32, boot_cpsr: u32) callconv(.c) nor
     };
     var con = console_mod.Console.initCalibrated(
         boot_fb,
-        @intCast(@divTrunc(cal.left * @as(i32, FB_W), @as(i32, @intCast(nat_w)))),
-        @intCast(@divTrunc(cal.right * @as(i32, FB_W), @as(i32, @intCast(nat_w)))),
-        @intCast(@divTrunc(cal.top * @as(i32, FB_H), @as(i32, @intCast(nat_h)))),
-        @intCast(@divTrunc(cal.bottom * @as(i32, FB_H), @as(i32, @intCast(nat_h)))),
+        @intCast(@divTrunc(cal.left * @as(i32, @intCast(boot_fb.width)), @as(i32, @intCast(nat_w)))),
+        @intCast(@divTrunc(cal.right * @as(i32, @intCast(boot_fb.width)), @as(i32, @intCast(nat_w)))),
+        @intCast(@divTrunc(cal.top * @as(i32, @intCast(boot_fb.height)), @as(i32, @intCast(nat_h)))),
+        @intCast(@divTrunc(cal.bottom * @as(i32, @intCast(boot_fb.height)), @as(i32, @intCast(nat_h)))),
     );
-    con.drawHeaderBar("REMOX v1.0 - SMP MULTICORE BOOT");
+    con.drawHeaderBar("REMOX v2.6  //  16-CORE BARE-METAL BOOT");
     con.printLine(0xFFFF_FFFF, 1, "Hardware : {s} | {s} @ {d}MHz (CPSR=0x{X:0>8})", .{ board_name, cpu_name, arm_mhz, boot_cpsr });
     con.printLine(0xFF80_F4FF, 1, "Calib    : L={d} R={d} T={d} B={d} -> {d}x{d} OLED safe frame", .{
         cal.left, cal.right, cal.top, cal.bottom, cal.activeW(), cal.activeH(),

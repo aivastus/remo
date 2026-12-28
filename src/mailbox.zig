@@ -422,6 +422,18 @@ pub fn allocGpuMem(size: u32, alignment: u32, flags: u32) u32 {
     return mbox_buf[5];
 }
 
+/// Register VCHIQ shared slot-zero bus address with VideoCore IV (`RPI_FIRMWARE_VCHIQ_INIT = 0x0004_8010`).
+/// Returns 0 on success (VideoCore accepted slot_zero), or non-zero error code.
+pub fn initVchiq(channelbase: u32) u32 {
+    mbox_buf[2] = 0x0004_8010;
+    mbox_buf[3] = 4;
+    mbox_buf[4] = 4;
+    mbox_buf[5] = channelbase;
+    mbox_buf[6] = 0;
+    if (!callProp(7)) return 0xFFFF_FFFF;
+    return mbox_buf[5];
+}
+
 /// Lock allocated VideoCore GPU memory handle (`TAG_LOCK_MEM = 0x0003_000D`), returns bus address!
 pub fn lockGpuMem(handle: u32) u32 {
     mbox_buf[2] = 0x0003_000D;

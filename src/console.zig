@@ -4,6 +4,7 @@ const mailbox = @import("mailbox.zig");
 const log_mod = @import("log.zig");
 const font = @import("font.zig");
 const font_raw = @import("font_raw.zig");
+const vector = @import("vector.zig");
 
 // Clean 8x8 monochrome bitmap font for printable ASCII 32..126 (95 glyphs)
 // Bit 7 is leftmost pixel, bit 0 is rightmost pixel.
@@ -367,25 +368,50 @@ pub const Console = struct {
     margin_r: usize = 16,
     margin_y: usize = 0,
     margin_b: usize = 0,
-    bg_color: u32 = 0xFF0A_1224,
+    bg_color: u32 = 0xFF00_0000,
+    is_hd_vector: bool = false,
 
     pub fn initCalibrated(fb: mailbox.Framebuffer, ml: usize, mr: usize, mt: usize, mb: usize) Console {
         const buf = fb.backBuffer(0);
         const pitch_u32 = @as(usize, fb.pitch) / 4;
-        // Pure OLED black outside the calibrated safe area, deep console blue inside!
+        const hd = (fb.width >= 1280);
+        // Pure OLED black across entire framebuffer!
         fillRect(buf, pitch_u32, fb.width, fb.height, 0, 0, fb.width, fb.height, 0xFF00_0000);
         const vw = if (fb.width > ml + mr) fb.width - ml - mr else fb.width;
         const vh = if (fb.height > mt + mb) fb.height - mt - mb else fb.height;
-        fillRect(buf, pitch_u32, fb.width, fb.height, ml, mt, vw, vh, 0xFF0A_1224);
+        if (hd) {
+            // Crisp 1px #777777 extreme-minimalist Full HD frame around calibrated safe area
+            fillRect(buf, pitch_u32, fb.width, fb.height, ml, mt, vw, 1, 0xFF77_7777);
+            fillRect(buf, pitch_u32, fb.width, fb.height, ml, mt + vh - 1, vw, 1, 0xFF77_7777);
+            fillRect(buf, pitch_u32, fb.width, fb.height, ml, mt, 1, vh, 0xFF77_7777);
+            fillRect(buf, pitch_u32, fb.width, fb.height, ml + vw - 1, mt, 1, vh, 0xFF77_7777);
+            // Minimalist geometric SVG T-Rex dinosaur silhouette in bottom-right corner (never hides boot logs!)
+            const ubuf: [*]u32 = @ptrFromInt(fb.arm_addr);
+            const dx: f32 = @floatFromInt(ml + vw - 220);
+            const dy: f32 = @floatFromInt(mt + vh - 210);
+            // Sleek minimalist single-line geometric T-Rex (0..100 SVG coordinate space -> 170px tall!)
+            const TREX_BODY =
+                "M 8 68 L 28 58 L 42 42 L 48 16 L 64 10 L 90 10 L 94 20 L 72 24 L 86 28 L 84 36 " ++
+                "L 64 36 L 60 48 L 70 50 L 68 56 L 56 54 L 54 68 L 62 90 L 72 90 L 54 92 L 46 72 " ++
+                "L 38 72 L 34 90 L 44 90 L 26 92 L 30 68 L 8 68 Z";
+            const TREX_EYE = "M 66 17 L 70 17 L 70 20 L 66 20 Z";
+            vector.drawSvgPath(ubuf, pitch_u32, fb.width, fb.height, dx, dy, 1.75, 2.2, 0xFFE0_4828, TREX_BODY);
+            vector.drawSvgPath(ubuf, pitch_u32, fb.width, fb.height, dx, dy, 1.75, 1.8, 0xFFEB_EBEB, TREX_EYE);
+            vector.drawTextProp(ubuf, pitch_u32, fb.width, fb.height, @intFromFloat(dx + 18), @intFromFloat(dy + 174), "REMOX  //  T-REX", 0xFF66_6666, 13.0, 1.2);
+        } else {
+            fillRect(buf, pitch_u32, fb.width, fb.height, ml, mt, vw, vh, 0xFF0A_1224);
+        }
         return .{
             .fb = fb,
             .buf = buf,
             .pitch_u32 = pitch_u32,
-            .cursor_y = mt + 10,
-            .margin_x = ml + 6,
-            .margin_r = mr + 6,
+            .cursor_y = if (hd) mt + 78 else mt + 10,
+            .margin_x = if (hd) ml + 28 else ml + 6,
+            .margin_r = if (hd) mr + 28 else mr + 6,
             .margin_y = mt,
             .margin_b = mb,
+            .bg_color = if (hd) 0xFF00_0000 else 0xFF0A_1224,
+            .is_hd_vector = hd,
         };
     }
 
@@ -394,7 +420,7 @@ pub const Console = struct {
     }
 
     pub fn printLine(self: *Console, fg: u32, scale_x: usize, comptime fmt: []const u8, args: anytype) void {
-        var line_buf: [160]u8 = undefined;
+        var line_buf: [180]u8 = undefined;
         const text = std.fmt.bufPrint(&line_buf, fmt, args) catch line_buf[0..];
         hw.uartPuts(text);
         hw.uartPuts("\n");
@@ -402,7 +428,20 @@ pub const Console = struct {
 
         const max_y = if (self.fb.height > self.margin_b) self.fb.height - self.margin_b else self.fb.height;
         const max_x = if (self.fb.width > self.margin_r) self.fb.width - self.margin_r else self.fb.width;
-        if (self.fb.ok and self.cursor_y + 10 <= max_y) {
+        if (!self.fb.ok) return;
+
+        if (self.is_hd_vector) {
+            if (self.cursor_y + 34 <= max_y) {
+                const ubuf: [*]u32 = @ptrFromInt(self.fb.arm_addr);
+                // Tone bright cyan/green boot palette down to refined OLED ink/sage/vermilion
+                const col: u32 = if (fg == 0xFFFF_FFFF) 0xFFEB_EBEB else fg;
+                vector.drawTextMono(ubuf, self.pitch_u32, max_x, max_y, @intCast(self.margin_x), @intCast(self.cursor_y), text, col, 18.0, 1.55);
+                self.cursor_y += 33;
+            }
+            return;
+        }
+
+        if (self.cursor_y + 10 <= max_y) {
             drawStringXY(
                 self.buf,
                 self.pitch_u32,
@@ -422,6 +461,19 @@ pub const Console = struct {
 
     pub fn drawHeaderBar(self: *Console, title: []const u8) void {
         if (!self.fb.ok) return;
+        if (self.is_hd_vector) {
+            const ml = if (self.margin_x >= 28) self.margin_x - 28 else 0;
+            const mr = if (self.margin_r >= 28) self.margin_r - 28 else 0;
+            const mt = self.margin_y;
+            const vw = if (self.fb.width > ml + mr) self.fb.width - ml - mr else self.fb.width;
+            const ubuf: [*]u32 = @ptrFromInt(self.fb.arm_addr);
+            // Vermilion status pip + crisp 1080p SVG Vector title + hairline rule
+            fillRect(self.buf, self.pitch_u32, self.fb.width, self.fb.height, ml + 28, mt + 25, 10, 10, 0xFFE0_4828);
+            vector.drawTextProp(ubuf, self.pitch_u32, ml + vw - 24, self.fb.height, @intCast(ml + 50), @intCast(mt + 18), title, 0xFFEB_EBEB, 22.0, 2.0);
+            fillRect(self.buf, self.pitch_u32, self.fb.width, self.fb.height, ml + 1, mt + 60, vw - 2, 1, 0xFF3A_3A3A);
+            self.cursor_y = mt + 80;
+            return;
+        }
         const ml = if (self.margin_x >= 6) self.margin_x - 6 else 0;
         const mr = if (self.margin_r >= 6) self.margin_r - 6 else 0;
         const mt = self.margin_y;

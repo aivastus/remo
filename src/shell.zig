@@ -10,6 +10,7 @@ const app_loader = @import("app_loader.zig");
 const js_runtime = @import("js_runtime.zig");
 const rex_lang = @import("rex_lang.zig");
 const v3d = @import("v3d.zig");
+const vchiq = @import("vchiq.zig");
 const mailbox = @import("mailbox.zig");
 const fat32 = @import("fat32.zig");
 const remoxfs = @import("remoxfs.zig");
@@ -240,6 +241,11 @@ pub fn execute(cmdline: []const u8, ctx: *const ShellCtx, out: []u8) ShellResult
         const m: u8 = if (rest.len > 0 and rest[0] >= '0' and rest[0] <= '2') rest[0] - '0' else 0;
         v3d.setShaderMode(m);
         return .{ .text = v3d.formatInfo(out) };
+    }
+
+    if (std.mem.eql(u8, cmd, "vchiq")) {
+        _ = vchiq.probeAndOpenMmal();
+        return .{ .text = vchiq.formatInfo(out) };
     }
 
     if (std.mem.eql(u8, cmd, "rex")) {
