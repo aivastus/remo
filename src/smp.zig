@@ -289,6 +289,7 @@ pub fn enterParkStub(cid: u32) noreturn {
     disableIrq();
     disableCoreTimer(cid);
     mmu.setDacr(mmu.DACR_KERNEL);
+    mmu.cleanInvalidateL1DcacheV7();
     if (cid < 4) @atomicStore(u32, &core_parked_flags[cid], 1, .release);
     hw.dsb();
     const StubFn = *const fn () callconv(.c) noreturn;

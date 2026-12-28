@@ -53,7 +53,7 @@ pub fn bindFramebuffer(base_addr: usize, cur_addr: usize, w: u32, h: u32, virt_h
 
 inline fn drawDst() struct { ptr: [*]volatile u32, pitch_u32: usize } {
     if (gfx_use_shadow) {
-        return .{ .ptr = @ptrCast(&desktop_mod.desk_canvas), .pitch_u32 = desktop_mod.DESK_W };
+        return .{ .ptr = @ptrCast(desktop_mod.canvasPtr()), .pitch_u32 = desktop_mod.DESK_W };
     }
     return .{ .ptr = @ptrFromInt(gfx_fb_addr), .pitch_u32 = @as(usize, gfx_fb_pitch) / 4 };
 }
@@ -144,12 +144,13 @@ export fn remox_js_gfx_flip() callconv(.c) void {
         const page_addr = gfx_fb_base + @as(usize, next_page) * @as(usize, gfx_fb_h) * @as(usize, gfx_fb_pitch);
         const fb_dst: [*]u32 = @ptrFromInt(page_addr);
         const fb_p32: usize = @as(usize, gfx_fb_pitch) / 4;
+        const src_buf = desktop_mod.canvasPtr();
         if (fb_p32 == desktop_mod.DESK_W) {
-            @memcpy(fb_dst[0 .. desktop_mod.DESK_W * desktop_mod.DESK_H], &desktop_mod.desk_canvas);
+            @memcpy(fb_dst[0 .. desktop_mod.DESK_W * desktop_mod.DESK_H], src_buf[0 .. desktop_mod.DESK_W * desktop_mod.DESK_H]);
         } else {
             var ry: usize = 0;
             while (ry < desktop_mod.DESK_H) : (ry += 1) {
-                @memcpy(fb_dst[ry * fb_p32 ..][0..desktop_mod.DESK_W], desktop_mod.desk_canvas[ry * desktop_mod.DESK_W ..][0..desktop_mod.DESK_W]);
+                @memcpy(fb_dst[ry * fb_p32 ..][0..desktop_mod.DESK_W], src_buf[ry * desktop_mod.DESK_W ..][0..desktop_mod.DESK_W]);
             }
         }
         hw.dsb();

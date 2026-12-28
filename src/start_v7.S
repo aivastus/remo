@@ -286,6 +286,18 @@ remox_enter_task:
     pop     {r0-r12, lr}
     rfeia   sp!
 
+/* Live Self-Healing Multikernel Reincarnation Trampoline (OS-3 -> OS-0!).
+ * Resets Core 0 to clean SVC mode, kernel DACR, fresh __stack_top, and re-enters UI OS live! */
+.global remox_core0_reincarnate
+.type remox_core0_reincarnate, %function
+remox_core0_reincarnate:
+    cpsid   aif, #0x13              /* Clean SVC mode, IRQs masked during stack reset */
+    ldr     r0, =0x55555555
+    mcr     p15, 0, r0, c3, c0, 0   /* Restore kernel DACR */
+    isb
+    ldr     sp, =__stack_top        /* Fresh uncorrupted Core 0 stack! */
+    bl      remoxCore0RecoverMain   /* Never returns! */
+
 /* Cooperative yield (voluntary context switch via software-crafted frame identical to IRQ!) */
 .global remox_yield_now
 .type remox_yield_now, %function
@@ -360,6 +372,12 @@ smp_park_stub_start:
     bic     r0, r0, #0x0800         /* Z */
     bic     r0, r0, #0x0005         /* C | M */
     mcr     p15, 0, r0, c1, c0, 0
+    dsb     sy
+    isb     sy
+    /* Exit Cortex-A7 SMP coherency domain (clear ACTLR.SMP bit 6) until new kernel re-joins! */
+    mrc     p15, 0, r0, c1, c0, 1
+    bic     r0, r0, #0x40
+    mcr     p15, 0, r0, c1, c0, 1
     dsb     sy
     isb     sy
     /* Compute this core's BCM2836 Mailbox 3 Read/Clear address: 0x400000CC + core_id*0x10 */

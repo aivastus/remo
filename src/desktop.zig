@@ -1,13 +1,14 @@
-//! REMOX Swiss Modernist Paper Workstation GUI (960x540 -> 2x2 crisp 1080p on 65" LG CX OLED).
-//! Inspired by Bauhaus / Josef Muller-Brockmann Swiss Grid / Xerox Alto:
-//!   - Warm Archival Gallery Paper (#F4F0E8), Matte Stone Canvas (#DDD7CC), Deep Ink Black (#141413)
-//!   - Disciplined 3-ink accents: Swiss International Red (#D62828), Blueprint Cobalt (#1B4D7A), Pine (#1D6A4A)
-//!   - Original clean-room `REMOX Sans` 8x14 typeface — zero dark-mode neon clichés!
+//! REMOX v2.0 Native 1920x1080 Full HD Extreme Minimalist Vector Windowing System!
+//! Pure true-OLED black (#000000) canvas + razor-sharp TRUE 1-pixel #777777 Full HD window frames.
+//! Powered by our bare-metal Anti-Aliased SVG Path & Scalable Minimal Sans-Serif Vector Engine (`vector.zig`):
+//!   - Zero intentional pixelation, zero serifs ("no Sheriffs!"), zero Windows 95 [X] buttons!
+//!   - Minimal 13x13 hollow 1px geometric dismiss square in top-right (fills vermilion on hover).
+//!   - Proportional vector sans-serif for GUI; strict fixed-width vector monospace ONLY for tables.
 
 const std = @import("std");
 const hw = @import("hw.zig");
 const mailbox = @import("mailbox.zig");
-const console_mod = @import("console.zig");
+const vector = @import("vector.zig");
 const usb_eth = @import("usb_eth.zig");
 const testcard = @import("testcard.zig");
 const net_mod = @import("net.zig");
@@ -17,31 +18,29 @@ const app_loader = @import("app_loader.zig");
 const remoxfs = @import("remoxfs.zig");
 const multikernel = @import("multikernel.zig");
 
-pub const DESK_W: u32 = 960;
-pub const DESK_H: u32 = 540;
+pub const DESK_W: u32 = if (hw.IS_ARMV7) 1920 else 960;
+pub const DESK_H: u32 = if (hw.IS_ARMV7) 1080 else 540;
+const HD_SCALE: i32 = if (hw.IS_ARMV7) 2 else 1;
 
-// Cached ARM RAM shadow framebuffer (~2 MB) -> single atomic burst copy, zero flicker!
-pub var desk_canvas: [DESK_W * DESK_H]u32 align(32) = undefined;
+// On ARMv7 (Pi 2B, 960MB RAM), place the 8.3 MB 1920x1080 cached WBWA shadow canvas at 64 MB
+// (0x0400_0000..0x0480_0000) — zero .bss bloat, clear of 32MB hotload stage & 96MB USR sandboxes!
+const ARMV7_CANVAS_ADDR: usize = 0x0400_0000;
+var v6_canvas_storage: [if (hw.IS_ARMV7) 1 else (960 * 540)]u32 align(32) = undefined;
 
-// Braun / Dieter Rams Matte Graphite Palette (zero neon vibe-code, 3 AM OLED-friendly!)
-const COL_STONE: u32 = 0xFF15_1412; // Matte warm charcoal desk (zero glare on 65" OLED!)
-const COL_TICK: u32 = 0xFF28_2622; // Subtle architectural drafting ticks
-const COL_PAPER: u32 = 0xFF20_1F1C; // Anodized matte warm graphite sheet
-const COL_PAPER_ALT: u32 = 0xFF18_1715; // Recessed instrument tray
-const COL_SHADOW: u32 = 0xFF0A_0A09; // Hard matte ink shadow
-const COL_INK: u32 = 0xFFE6_E1D7; // Warm bone-paper primary ink
-const COL_MUTED: u32 = 0xFF94_8E82; // Warm stone secondary ink
-const COL_RULE: u32 = 0xFF3A_3732; // Crisp machined hairline divider
-const COL_FRAME: u32 = 0xFF47_433C; // Anodized aluminum window border
-const COL_HDR_ACT: u32 = 0xFF12_1110; // Deep matte header band
-const COL_HDR_DIM: u32 = 0xFF2A_2824; // Inactive graphite header
-const COL_RED: u32 = 0xFFE0_4828; // Braun Signal Vermilion / Swiss Red
-const COL_RED_TINT: u32 = 0xFF2E_1814; // Matte vermilion alert plate
-const COL_COBALT: u32 = 0xFF7A_9EB8; // Muted blueprint steel
-const COL_COBALT_TINT: u32 = 0xFF26_2E34; // Subtle steel selection plate
-const COL_PINE: u32 = 0xFF6D_A37E; // Muted Nordic sage/pine (USR sandbox / OK)
-const COL_PINE_TINT: u32 = 0xFF1A_2820; // Matte pine tray
-const COL_OCHRE: u32 = 0xFFD4_9A38; // Warm Bauhaus ochre
+pub inline fn canvasPtr() [*]u32 {
+    if (hw.IS_ARMV7) return @ptrFromInt(ARMV7_CANVAS_ADDR);
+    return &v6_canvas_storage;
+}
+
+// Extreme Minimalist OLED Palette — True Black + 1px #777777 + Architectural Ink
+const COL_BLACK: u32 = 0xFF00_0000; // True OLED pixel-off black!
+const COL_BORDER: u32 = 0xFF77_7777; // Exact 1px #777777 architectural frame
+const COL_BORDER_DIM: u32 = 0xFF44_4444; // Quiet hairline for unfocused/internal dividers
+const COL_RULE: u32 = 0xFF2E_2E2E; // Hairline inner separator
+const COL_INK: u32 = 0xFFEB_EBEB; // Crisp neutral white vector typography
+const COL_MUTED: u32 = 0xFF82_8282; // Neutral secondary ink
+const COL_SIGNAL: u32 = 0xFFE0_4828; // Single surgical vermilion accent (active / Core 3 / trap)
+const COL_SAGE: u32 = 0xFF6D_A37E; // Quiet sage for isolated USR sandbox & live heals
 
 pub const AppChoice = enum {
     none,
@@ -68,35 +67,11 @@ const IconDef = struct {
 };
 
 const ICONS = [_]IconDef{
-    .{ .id = 0, .label = "Nexus 7", .desc = "Andromeda 1994 Amiga demo (5x ESC or 5x L+R exit)", .rel_x = 24, .rel_y = 36 },
-    .{ .id = 1, .label = "TV Calib", .desc = "1080p broadcast test card (1px green/red border)", .rel_x = 132, .rel_y = 36 },
-    .{ .id = 2, .label = "Monitor", .desc = "Focus 4-Core Multikernel & Security Vault", .rel_x = 240, .rel_y = 36 },
-    .{ .id = 3, .label = "Exploit", .desc = "Test ARMv7 USR/MMU trap (targets kernel 0x8000)", .rel_x = 348, .rel_y = 36 },
-    .{ .id = 4, .label = "Reboot", .desc = "Clean hardware watchdog reboot to SD ROM", .rel_x = 456, .rel_y = 36 },
-};
-
-// Crisp Swiss Black-Ink / White-Core Arrow Cursor (12x18)
-const CURSOR_W: usize = 12;
-const CURSOR_H: usize = 18;
-const CURSOR_BMP = [CURSOR_H][CURSOR_W]u8{
-    .{ 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
-    .{ 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
-    .{ 1, 2, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
-    .{ 1, 2, 2, 1, 0, 0, 0, 0, 0, 0, 0, 0 },
-    .{ 1, 2, 2, 2, 1, 0, 0, 0, 0, 0, 0, 0 },
-    .{ 1, 2, 2, 2, 2, 1, 0, 0, 0, 0, 0, 0 },
-    .{ 1, 2, 2, 2, 2, 2, 1, 0, 0, 0, 0, 0 },
-    .{ 1, 2, 2, 2, 2, 2, 2, 1, 0, 0, 0, 0 },
-    .{ 1, 2, 2, 2, 2, 2, 2, 2, 1, 0, 0, 0 },
-    .{ 1, 2, 2, 2, 2, 2, 2, 2, 2, 1, 0, 0 },
-    .{ 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 1, 0 },
-    .{ 1, 2, 2, 2, 2, 2, 1, 1, 1, 1, 1, 1 },
-    .{ 1, 2, 2, 1, 2, 2, 1, 0, 0, 0, 0, 0 },
-    .{ 1, 2, 1, 0, 1, 2, 2, 1, 0, 0, 0, 0 },
-    .{ 1, 1, 0, 0, 1, 2, 2, 1, 0, 0, 0, 0 },
-    .{ 1, 0, 0, 0, 0, 1, 2, 2, 1, 0, 0, 0 },
-    .{ 0, 0, 0, 0, 0, 1, 2, 2, 1, 0, 0, 0 },
-    .{ 0, 0, 0, 0, 0, 0, 1, 1, 0, 0, 0, 0 },
+    .{ .id = 0, .label = "Nexus 7", .desc = "Andromeda 1994 Amiga demo (5x ESC or 5x L+R exit)", .rel_x = 46, .rel_y = 74 },
+    .{ .id = 1, .label = "TV Calib", .desc = "1080p broadcast test card (1px green/red border)", .rel_x = 250, .rel_y = 74 },
+    .{ .id = 2, .label = "Monitor", .desc = "Focus 4-Core Multikernel & Security Vault", .rel_x = 454, .rel_y = 74 },
+    .{ .id = 3, .label = "Exploit", .desc = "Test ARMv7 USR/MMU trap (targets kernel 0x8000)", .rel_x = 658, .rel_y = 74 },
+    .{ .id = 4, .label = "Reboot", .desc = "Clean hardware watchdog reboot to SD ROM", .rel_x = 862, .rel_y = 74 },
 };
 
 pub const DesktopInfo = struct {
@@ -120,15 +95,15 @@ pub const Desktop = struct {
     fb: mailbox.Framebuffer = undefined,
     page: u32 = 0,
     double_buf: bool = false,
-    cursor_x: i32 = 240,
-    cursor_y: i32 = 160,
+    cursor_x: i32 = 960,
+    cursor_y: i32 = 540,
     selected_icon: u8 = 0,
     hover_icon: ?u8 = null,
     last_click_us: u64 = 0,
     last_click_icon: u8 = 255,
 
-    win_apps: Window = .{ .x = 30, .y = 46, .w = 576, .h = 196, .title = "01 / APPLICATIONS & SANDBOX", .visible = true },
-    win_sys: Window = .{ .x = 30, .y = 252, .w = 880, .h = 256, .title = "02 / 4-CORE MULTIKERNEL & SECURITY VAULT", .visible = true },
+    win_apps: Window = .{ .x = 66, .y = 92, .w = 1100, .h = 382, .title = "01  APPLICATIONS & USR SANDBOX", .visible = true },
+    win_sys: Window = .{ .x = 66, .y = 498, .w = 1760, .h = 512, .title = "02  4-CORE MULTIKERNEL & SECURITY VAULT", .visible = true },
     front_win: u8 = 0,
     dragging_win: ?u8 = null,
     drag_off_x: i32 = 0,
@@ -137,9 +112,18 @@ pub const Desktop = struct {
     last_spawn_pid: u32 = 0,
     dirty: bool = true,
 
+    inline fn sc(v: i32) i32 {
+        return if (HD_SCALE == 2) v else @divTrunc(v, 2);
+    }
+
+    inline fn fs(v: f32) f32 {
+        return if (HD_SCALE == 2) v else (v * 0.5);
+    }
+
     pub fn enter(self: *Desktop, cal: *const testcard.CalibRect) bool {
-        self.fb = mailbox.initFramebufferPages(DESK_W, DESK_H, 3);
-        if (!self.fb.ok) self.fb = mailbox.initFramebufferPages(DESK_W, DESK_H, 2);
+        // Native 1920x1080 double-buffered (16.6 MB VC RAM -> silky tear-free Full HD!)
+        self.fb = mailbox.initFramebufferPages(DESK_W, DESK_H, 2);
+        if (!self.fb.ok) self.fb = mailbox.initFramebufferPages(DESK_W, DESK_H, 1);
         if (!self.fb.ok) return false;
         self.double_buf = (self.fb.virt_height >= self.fb.height * 2);
         self.page = 0;
@@ -163,30 +147,25 @@ pub const Desktop = struct {
             self.last_click_icon = 255;
             self.cursor_x = ml + @divTrunc(vis_w, 2);
             self.cursor_y = mt + @divTrunc(vis_h, 2);
-            const panel_w = @min(vis_w - 28, 886);
+            const panel_w = @min(vis_w - sc(56), sc(1770));
             self.win_apps = .{
-                .x = ml + 14,
-                .y = mt + 36,
-                .w = @min(panel_w, 578),
-                .h = 194,
-                .title = "01 / APPLICATIONS & USR SANDBOX",
+                .x = ml + sc(28),
+                .y = mt + sc(72),
+                .w = @min(panel_w, sc(1120)),
+                .h = sc(386),
+                .title = "01  APPLICATIONS & USR SANDBOX",
                 .visible = true,
             };
             self.win_sys = .{
-                .x = ml + 14,
-                .y = mt + 242,
+                .x = ml + sc(28),
+                .y = mt + sc(482),
                 .w = panel_w,
-                .h = @min(vis_h - 252, 260),
-                .title = "02 / 4-CORE MULTIKERNEL & SECURITY VAULT",
+                .h = @min(vis_h - sc(502), sc(520)),
+                .title = "02  4-CORE MULTIKERNEL & SECURITY VAULT",
                 .visible = true,
             };
         }
         return true;
-    }
-
-    inline fn putPx(buf: [*]u32, pitch: usize, x: i32, y: i32, col: u32) void {
-        if (x < 0 or y < 0 or x >= DESK_W or y >= DESK_H) return;
-        buf[@as(usize, @intCast(y)) * pitch + @as(usize, @intCast(x))] = col;
     }
 
     fn fillBox(buf: [*]u32, pitch: usize, x: i32, y: i32, w: i32, h: i32, col: u32) void {
@@ -202,6 +181,7 @@ pub const Desktop = struct {
         }
     }
 
+    /// Razor-sharp TRUE 1-pixel architectural border at native Full HD!
     fn strokeBox(buf: [*]u32, pitch: usize, x: i32, y: i32, w: i32, h: i32, col: u32) void {
         fillBox(buf, pitch, x, y, w, 1, col);
         fillBox(buf, pitch, x, y + h - 1, w, 1, col);
@@ -209,245 +189,265 @@ pub const Desktop = struct {
         fillBox(buf, pitch, x + w - 1, y, 1, h, col);
     }
 
-    fn drawText(buf: [*]u32, pitch: usize, x: i32, y: i32, txt: []const u8, col: u32) void {
-        console_mod.drawStringSans(buf, pitch, DESK_W, DESK_H, x, y, txt, col, 1);
+    fn drawProp(buf: [*]u32, pitch: usize, x: i32, y: i32, txt: []const u8, col: u32, h_px: f32, stroke_px: f32) void {
+        vector.drawTextProp(buf, pitch, DESK_W, DESK_H, x, y, txt, col, fs(h_px), fs(stroke_px));
     }
 
-    /// Bauhaus / Braun Geometric Instrument Icons (48x48)
-    fn drawAppIcon(buf: [*]u32, pitch: usize, icon_id: u8, ix: i32, iy: i32) void {
-        const sz: i32 = 48;
-        fillBox(buf, pitch, ix, iy, sz, sz, COL_PAPER_ALT);
-        strokeBox(buf, pitch, ix, iy, sz, sz, COL_FRAME);
+    fn measureProp(txt: []const u8, h_px: f32) i32 {
+        return vector.measureTextProp(txt, fs(h_px));
+    }
+
+    fn drawMono(buf: [*]u32, pitch: usize, x: i32, y: i32, txt: []const u8, col: u32, h_px: f32, stroke_px: f32) void {
+        vector.drawTextMono(buf, pitch, DESK_W, DESK_H, x, y, txt, col, fs(h_px), fs(stroke_px));
+    }
+
+    const TopItem = struct {
+        label: []const u8,
+        x0: i32,
+        x1: i32,
+    };
+
+    fn computeTopBar(vis_x0: i32) [5]TopItem {
+        const labels = [5][]const u8{ "REMOX 2.0", "Deck", "Monitor", "Calib", "Nexus 7" };
+        var out: [5]TopItem = undefined;
+        var cx: i32 = vis_x0 + sc(38);
+        for (labels, 0..) |lbl, i| {
+            const w = measureProp(lbl, 18.0);
+            out[i] = .{ .label = lbl, .x0 = cx, .x1 = cx + w };
+            cx += w + sc(44);
+        }
+        return out;
+    }
+
+    /// Crisp Anti-Aliased SVG Vector Icons (92x92 Full HD inside exact 1px architectural frame!)
+    fn drawAppIcon(buf: [*]u32, pitch: usize, icon_id: u8, ix: i32, iy: i32, active: bool) void {
+        const sz: i32 = sc(92);
+        strokeBox(buf, pitch, ix, iy, sz, sz, if (active) COL_INK else COL_BORDER_DIM);
+
+        const ox: f32 = @floatFromInt(ix);
+        const oy: f32 = @floatFromInt(iy);
+        const s: f32 = @as(f32, @floatFromInt(sz)) / 100.0; // SVG viewBox 0 0 100 100!
+        const sw: f32 = fs(1.85);
 
         switch (icon_id) {
             0 => {
-                // Nexus 7: Warm Bone & Blueprint Steel prism on matte ink
-                var ty: i32 = 0;
-                while (ty < 24) : (ty += 1) {
-                    const half = @divTrunc(ty * 15, 24);
-                    const y = iy + 11 + ty;
-                    putPx(buf, pitch, ix + 24 - half, y, COL_INK);
-                    putPx(buf, pitch, ix + 24 - half + 1, y, COL_COBALT);
-                    putPx(buf, pitch, ix + 24 + half, y, COL_INK);
-                    putPx(buf, pitch, ix + 24 + half - 1, y, COL_COBALT);
-                }
-                fillBox(buf, pitch, ix + 9, iy + 35, 31, 2, COL_RED);
+                // Nexus 7: Pure anti-aliased SVG geometric prism + vermilion horizon
+                vector.drawSvgPath(buf, pitch, DESK_W, DESK_H, ox, oy, s, sw, COL_INK, "M50 18 L82 74 H18 Z");
+                vector.drawSvgPath(buf, pitch, DESK_W, DESK_H, ox, oy, s, fs(1.4), COL_BORDER, "M50 18 V74");
+                vector.drawSvgPath(buf, pitch, DESK_W, DESK_H, ox, oy, s, fs(2.1), COL_SIGNAL, "M16 74 H84");
             },
             1 => {
-                // TV Calib: Crisp Red outer / Pine inner frame + Braun studio stripes
-                strokeBox(buf, pitch, ix + 4, iy + 4, sz - 8, sz - 8, COL_RED);
-                strokeBox(buf, pitch, ix + 5, iy + 5, sz - 10, sz - 10, COL_PINE);
-                const bars = [_]u32{ COL_INK, COL_OCHRE, COL_COBALT, COL_PINE, COL_RED, COL_MUTED };
-                var bx: i32 = 0;
-                while (bx < 34) : (bx += 1) {
-                    const col = bars[@min(@as(usize, @intCast(@divTrunc(bx * 6, 34))), 5)];
-                    fillBox(buf, pitch, ix + 7 + bx, iy + 12, 1, 24, col);
-                }
+                // TV Calib: SVG nested 1px outer vermilion / inner sage testcard + vector circle & crosshair
+                vector.drawSvgPath(buf, pitch, DESK_W, DESK_H, ox, oy, s, fs(1.6), COL_SIGNAL, "M15 21 H85 V79 H15 Z");
+                vector.drawSvgPath(buf, pitch, DESK_W, DESK_H, ox, oy, s, fs(1.6), COL_SAGE, "M20 26 H80 V74 H20 Z");
+                vector.drawCircleAA(buf, pitch, DESK_W, DESK_H, ox + 50 * s, oy + 50 * s, 17 * s, fs(1.5), COL_INK);
+                vector.drawSvgPath(buf, pitch, DESK_W, DESK_H, ox, oy, s, fs(1.3), COL_BORDER, "M50 30 V70 M30 50 H70");
             },
             2 => {
-                // Monitor: 4-Core Multikernel instrument bars (Core 3 in Braun Vermilion!)
-                fillBox(buf, pitch, ix + 8, iy + 24, 6, 15, COL_INK);
-                fillBox(buf, pitch, ix + 17, iy + 16, 6, 23, COL_COBALT);
-                fillBox(buf, pitch, ix + 26, iy + 20, 6, 19, COL_PINE);
-                fillBox(buf, pitch, ix + 35, iy + 10, 6, 29, COL_RED);
-                fillBox(buf, pitch, ix + 6, iy + 40, 36, 2, COL_MUTED);
+                // Monitor: 4 clean vector core bars (Core 3 in surgical vermilion)
+                vector.drawSvgPath(buf, pitch, DESK_W, DESK_H, ox, oy, s, fs(6.0), COL_INK, "M25 76 V48");
+                vector.drawSvgPath(buf, pitch, DESK_W, DESK_H, ox, oy, s, fs(6.0), COL_BORDER, "M42 76 V36");
+                vector.drawSvgPath(buf, pitch, DESK_W, DESK_H, ox, oy, s, fs(6.0), COL_SAGE, "M59 76 V42");
+                vector.drawSvgPath(buf, pitch, DESK_W, DESK_H, ox, oy, s, fs(6.0), COL_SIGNAL, "M76 76 V22");
+                vector.drawSvgPath(buf, pitch, DESK_W, DESK_H, ox, oy, s, fs(1.4), COL_BORDER_DIM, "M15 80 H85");
             },
             3 => {
-                // Exploit Test: Braun Vermilion precision target reticle
-                strokeBox(buf, pitch, ix + 10, iy + 10, 28, 28, COL_RED);
-                strokeBox(buf, pitch, ix + 11, iy + 11, 26, 26, COL_RED);
-                fillBox(buf, pitch, ix + 23, iy + 6, 2, 36, COL_INK);
-                fillBox(buf, pitch, ix + 6, iy + 23, 36, 2, COL_INK);
-                fillBox(buf, pitch, ix + 20, iy + 20, 8, 8, COL_RED);
+                // Exploit Test: Anti-aliased SVG precision reticle + vermilion target dot
+                vector.drawCircleAA(buf, pitch, DESK_W, DESK_H, ox + 50 * s, oy + 50 * s, 26 * s, sw, COL_BORDER);
+                vector.drawSvgPath(buf, pitch, DESK_W, DESK_H, ox, oy, s, sw, COL_INK, "M50 14 V38 M50 62 V86 M14 50 H38 M62 50 H86");
+                vector.fillCircleAA(buf, pitch, DESK_W, DESK_H, ox + 50 * s, oy + 50 * s, 5.5 * s, COL_SIGNAL);
             },
             else => {
-                // Reboot: Braun minimal geometric power switch
-                strokeBox(buf, pitch, ix + 12, iy + 12, 24, 24, COL_INK);
-                strokeBox(buf, pitch, ix + 13, iy + 13, 22, 22, COL_INK);
-                fillBox(buf, pitch, ix + 19, iy + 9, 10, 8, COL_PAPER_ALT);
-                fillBox(buf, pitch, ix + 23, iy + 7, 2, 16, COL_OCHRE);
+                // Reboot: Pure SVG open power ring (Bezier curves!) + vermilion vertical stem
+                vector.drawSvgPath(buf, pitch, DESK_W, DESK_H, ox, oy, s, sw, COL_INK, "M36 28 Q20 38 22 57 Q24 78 50 78 Q76 78 78 57 Q80 38 64 28");
+                vector.drawSvgPath(buf, pitch, DESK_W, DESK_H, ox, oy, s, fs(2.2), COL_SIGNAL, "M50 18 V48");
             },
         }
     }
 
-    fn drawWindowChrome(buf: [*]u32, pitch: usize, win: *const Window, active: bool) void {
-        // Hard 4px matte drop-shadow
-        fillBox(buf, pitch, win.x + 4, win.y + 4, win.w, win.h, COL_SHADOW);
-        // Anodized matte warm graphite body
-        fillBox(buf, pitch, win.x, win.y, win.w, win.h, COL_PAPER);
-        // Crisp machined aluminum border
-        const bcol: u32 = if (active) COL_MUTED else COL_FRAME;
-        strokeBox(buf, pitch, win.x, win.y, win.w, win.h, bcol);
-        strokeBox(buf, pitch, win.x + 1, win.y + 1, win.w - 2, win.h - 2, COL_HDR_ACT);
+    /// Extreme Minimalist Full HD Window: Pure #000000 black + EXACT 1-pixel #777777 border!
+    /// No Windows 95 [X] button: minimal 13x13 hollow 1px dismiss square in top-right (fills vermilion on hover).
+    fn drawWindowChrome(self: *const Desktop, buf: [*]u32, pitch: usize, win: *const Window, active: bool) void {
+        fillBox(buf, pitch, win.x, win.y, win.w, win.h, COL_BLACK);
+        strokeBox(buf, pitch, win.x, win.y, win.w, win.h, COL_BORDER);
 
-        // Matte title band (24px)
-        const tb_col: u32 = if (active) COL_HDR_ACT else COL_HDR_DIM;
-        fillBox(buf, pitch, win.x + 2, win.y + 2, win.w - 4, 23, tb_col);
-        fillBox(buf, pitch, win.x + 2, win.y + 25, win.w - 4, 1, COL_RULE);
-        // Single Braun Signal Vermilion active square indicator
-        if (active) fillBox(buf, pitch, win.x + 9, win.y + 9, 8, 8, COL_RED);
-        drawText(buf, pitch, win.x + 24, win.y + 6, win.title, if (active) COL_INK else COL_MUTED);
+        const hdr_h = sc(46);
+        if (active) {
+            fillBox(buf, pitch, win.x + sc(18), win.y + sc(19), sc(7), sc(7), COL_SIGNAL);
+        }
+        drawProp(buf, pitch, win.x + sc(40), win.y + sc(14), win.title, if (active) COL_INK else COL_MUTED, 18.0, 1.75);
+        fillBox(buf, pitch, win.x + 1, win.y + hdr_h, win.w - 2, 1, COL_RULE);
 
-        // Close button [x]
-        const cx = win.x + win.w - 22;
-        const cy = win.y + 5;
-        fillBox(buf, pitch, cx, cy, 16, 15, COL_PAPER_ALT);
-        strokeBox(buf, pitch, cx, cy, 16, 15, COL_FRAME);
-        drawText(buf, pitch, cx + 4, cy + 1, "x", COL_INK);
+        // Minimal non-Win95 Dismiss Control: hollow 1px square (fills vermilion on hover!)
+        const dsz = sc(13);
+        const dx = win.x + win.w - sc(32);
+        const dy = win.y + sc(17);
+        const hover_dismiss = hitRect(self.cursor_x, self.cursor_y, dx - sc(10), dy - sc(10), dsz + sc(20), dsz + sc(20));
+        if (hover_dismiss) {
+            fillBox(buf, pitch, dx, dy, dsz, dsz, COL_SIGNAL);
+        } else {
+            strokeBox(buf, pitch, dx, dy, dsz, dsz, COL_BORDER);
+        }
     }
 
     fn drawAppsWindow(self: *const Desktop, buf: [*]u32, pitch: usize, active: bool) void {
         const w = &self.win_apps;
         if (!w.visible) return;
-        drawWindowChrome(buf, pitch, w, active);
+        self.drawWindowChrome(buf, pitch, w, active);
 
         const sel_idx: usize = @min(@as(usize, self.selected_icon), ICONS.len - 1);
 
         for (ICONS) |ic| {
-            const bx = w.x + ic.rel_x;
-            const by = w.y + ic.rel_y;
+            const bx = w.x + sc(ic.rel_x);
+            const by = w.y + sc(ic.rel_y);
             const is_sel = (sel_idx == ic.id);
             const is_hov = (self.hover_icon != null and self.hover_icon.? == ic.id);
 
+            // Minimalist 1px top accent bar over selected icon
             if (is_sel) {
-                fillBox(buf, pitch, bx - 8, by - 6, 86, 76, COL_COBALT_TINT);
-                strokeBox(buf, pitch, bx - 8, by - 6, 86, 76, COL_COBALT);
-                fillBox(buf, pitch, bx - 8, by - 6, 86, 3, COL_RED);
+                fillBox(buf, pitch, bx + sc(20), by - sc(8), sc(92), 2, COL_SIGNAL);
             } else if (is_hov) {
-                fillBox(buf, pitch, bx - 8, by - 6, 86, 76, COL_PAPER_ALT);
-                strokeBox(buf, pitch, bx - 8, by - 6, 86, 76, COL_MUTED);
+                fillBox(buf, pitch, bx + sc(20), by - sc(8), sc(92), 1, COL_BORDER);
             }
 
-            drawAppIcon(buf, pitch, ic.id, bx + 11, by);
-            const lbl_w: i32 = @intCast(ic.label.len * 8);
-            const lx = bx + 35 - @divTrunc(lbl_w, 2);
-            drawText(buf, pitch, lx, by + 53, ic.label, if (is_sel) COL_COBALT else COL_INK);
+            drawAppIcon(buf, pitch, ic.id, bx + sc(20), by, is_sel or is_hov);
+            const lbl_w: i32 = measureProp(ic.label, 16.0);
+            const lx = bx + sc(66) - @divTrunc(lbl_w, 2);
+            drawProp(buf, pitch, lx, by + sc(106), ic.label, if (is_sel) COL_INK else COL_MUTED, 16.0, 1.55);
         }
 
         // Sandbox `.rapp` strip
-        fillBox(buf, pitch, w.x + 12, w.y + w.h - 68, w.w - 24, 1, COL_RULE);
-        const rapp_y = w.y + w.h - 62;
-        var chip_x = w.x + 14;
+        fillBox(buf, pitch, w.x + sc(24), w.y + w.h - sc(132), w.w - sc(48), 1, COL_RULE);
+        const rapp_y = w.y + w.h - sc(118);
+        var chip_x = w.x + sc(28);
         var any_rapp = false;
         for (&app_loader.apps) |*a| {
             if (!a.used) continue;
             any_rapp = true;
             var cb: [36]u8 = undefined;
             const ctxt = std.fmt.bufPrint(&cb, "> {s} v{d}", .{ a.nameSlice(), a.version }) catch a.nameSlice();
-            const cw: i32 = @intCast(ctxt.len * 8 + 14);
-            if (chip_x + cw > w.x + w.w - 14) break;
-            fillBox(buf, pitch, chip_x, rapp_y, cw, 20, COL_PINE_TINT);
-            strokeBox(buf, pitch, chip_x, rapp_y, cw, 20, COL_PINE);
-            drawText(buf, pitch, chip_x + 7, rapp_y + 3, ctxt, COL_PINE);
-            chip_x += cw + 8;
+            const cw: i32 = measureProp(ctxt, 16.0) + sc(28);
+            if (chip_x + cw > w.x + w.w - sc(28)) break;
+            strokeBox(buf, pitch, chip_x, rapp_y, cw, sc(38), COL_SAGE);
+            drawProp(buf, pitch, chip_x + sc(14), rapp_y + sc(11), ctxt, COL_SAGE, 16.0, 1.55);
+            chip_x += cw + sc(16);
         }
         if (!any_rapp) {
-            drawText(buf, pitch, w.x + 14, rapp_y + 3, "USR Sandbox ready  |  ssh remox@remox.local -> fs-run / exploit", COL_MUTED);
+            drawProp(buf, pitch, w.x + sc(28), rapp_y + sc(10), "USR Sandbox ready  |  ssh remox@remox.local -> fs-run / exploit", COL_MUTED, 16.0, 1.45);
         }
 
-        // Contextual footer + Braun matte LAUNCH switch
+        // Minimal 1px framed LAUNCH action + clean description
         const sel = ICONS[sel_idx];
-        const btn_w: i32 = 86;
-        const btn_x = w.x + w.w - btn_w - 14;
-        const btn_y = w.y + w.h - 32;
-        fillBox(buf, pitch, btn_x, btn_y, btn_w, 24, COL_HDR_ACT);
-        strokeBox(buf, pitch, btn_x, btn_y, btn_w, 24, COL_FRAME);
-        fillBox(buf, pitch, btn_x, btn_y, 5, 24, COL_RED);
-        drawText(buf, pitch, btn_x + 21, btn_y + 5, "LAUNCH", COL_INK);
+        const btn_lbl = "LAUNCH";
+        const btn_w: i32 = measureProp(btn_lbl, 16.0) + sc(56);
+        const btn_x = w.x + w.w - btn_w - sc(28);
+        const btn_y = w.y + w.h - sc(64);
+        strokeBox(buf, pitch, btn_x, btn_y, btn_w, sc(42), COL_BORDER);
+        fillBox(buf, pitch, btn_x + 1, btn_y + 1, sc(5), sc(40), COL_SIGNAL);
+        drawProp(buf, pitch, btn_x + sc(30), btn_y + sc(13), btn_lbl, COL_INK, 16.0, 1.65);
 
-        const max_chars = @min(sel.desc.len, 54);
-        drawText(buf, pitch, w.x + 14, w.y + w.h - 27, sel.desc[0..max_chars], COL_INK);
+        drawProp(buf, pitch, w.x + sc(28), w.y + w.h - sc(50), sel.desc, COL_INK, 16.0, 1.5);
     }
 
     fn drawSysWindow(self: *const Desktop, buf: [*]u32, pitch: usize, active: bool, info: *const DesktopInfo) void {
         const w = &self.win_sys;
         if (!w.visible) return;
-        drawWindowChrome(buf, pitch, w, active);
+        self.drawWindowChrome(buf, pitch, w, active);
 
-        const lx = w.x + 14;
-        var ly = w.y + 34;
-        var b: [128]u8 = undefined;
+        const lx = w.x + sc(28);
+        var ly = w.y + sc(66);
+        var b: [144]u8 = undefined;
 
-        // === TOP BAND: 4-Core Barrelfish Multikernel Telemetry ===
-        const mk_hdr = std.fmt.bufPrint(&b, "MULTIKERNEL 4-OS  |  QUANTUM {d}ms  |  SYSCALLS {d}  |  REMOXFS txg=#{d} ({d} files)", .{
+        const mk_hdr = std.fmt.bufPrint(&b, "MULTIKERNEL 4-OS   |   QUANTUM {d}ms   |   SYSCALLS {d}   |   REMOXFS txg=#{d} ({d} files)", .{
             smp.quantum_ms, sched.syscall_count, remoxfs.fs.sb.txg, remoxfs.fs.sb.file_count,
         }) catch b[0..0];
-        drawText(buf, pitch, lx, ly, mk_hdr, COL_INK);
-        ly += 20;
+        drawProp(buf, pitch, lx, ly, mk_hdr, COL_INK, 16.5, 1.55);
+        ly += sc(40);
 
-        const tags = [_][]const u8{ "C0:UI ", "C1:USR", "C2:VLT", "C3:DBG" };
+        // 4 minimalist 1px-bordered core telemetry bars (proportional tag + fixed-width numeric %)
+        const tags = [_][]const u8{ "C0:UI", "C1:USR", "C2:VLT", "C3:DBG" };
         var c: usize = 0;
         while (c < 4) : (c += 1) {
-            const bx: i32 = lx + @as(i32, @intCast(c * 212));
+            const bx: i32 = lx + @as(i32, @intCast(c)) * sc(424);
             const online = smp.isCoreOnline(c);
             const pct = sched.core_stats[c].load_pct;
-            const bar_w: i32 = 104;
-            const clbl = std.fmt.bufPrint(&b, "{s} {d: >3}%", .{ tags[c], pct }) catch "C?";
-            const tcol: u32 = if (c == 3) COL_RED else if (online) COL_INK else COL_MUTED;
-            drawText(buf, pitch, bx, ly, clbl, tcol);
-            fillBox(buf, pitch, bx + 90, ly + 2, bar_w, 10, COL_PAPER_ALT);
-            strokeBox(buf, pitch, bx + 90, ly + 2, bar_w, 10, COL_FRAME);
+            const bar_w: i32 = sc(178);
+            const tcol: u32 = if (c == 3) COL_SIGNAL else if (online) COL_INK else COL_MUTED;
+            drawProp(buf, pitch, bx, ly, tags[c], tcol, 16.0, 1.55);
+            const pct_s = std.fmt.bufPrint(&b, "{d: >3}%", .{pct}) catch "  0%";
+            drawMono(buf, pitch, bx + sc(116), ly, pct_s, tcol, 16.0, 1.55);
+            strokeBox(buf, pitch, bx + sc(214), ly + sc(3), bar_w, sc(12), COL_BORDER_DIM);
             if (online) {
                 const fill_w: i32 = if (c == 3) (bar_w - 2) else @divTrunc(@as(i32, pct) * (bar_w - 2), 100);
-                const col: u32 = if (c == 3) COL_RED else if (pct > 75) COL_RED else if (pct > 25) COL_COBALT else COL_PINE;
-                if (fill_w > 0) fillBox(buf, pitch, bx + 91, ly + 3, fill_w, 8, col);
+                const col: u32 = if (c == 3) COL_SIGNAL else if (pct > 75) COL_SIGNAL else if (pct > 25) COL_INK else COL_SAGE;
+                if (fill_w > 0) fillBox(buf, pitch, bx + sc(214) + 1, ly + sc(3) + 1, fill_w, sc(12) - 2, col);
             }
         }
-        ly += 20;
+        ly += sc(40);
 
-        fillBox(buf, pitch, w.x + 12, ly, w.w - 24, 1, COL_RULE);
-        ly += 8;
+        fillBox(buf, pitch, w.x + sc(24), ly, w.w - sc(48), 1, COL_RULE);
+        ly += sc(22);
 
-        // === SPLIT GRID: Left = Hardware Security Vault, Right = Process Table ===
-        const split_x = w.x + 414;
-        fillBox(buf, pitch, split_x, ly, 1, w.y + w.h - ly - 10, COL_RULE);
+        const split_x = w.x + sc(836);
+        fillBox(buf, pitch, split_x, ly, 1, w.y + w.h - ly - sc(22), COL_RULE);
 
         var sy = ly;
-        drawText(buf, pitch, lx, sy, "SECURITY VAULT & CORE 3 WATCHDOG", COL_COBALT);
-        sy += 18;
-        drawText(buf, pitch, lx, sy, "ISOLATION : ARMv7 USR/SVC + 16 MMU DOMAINS", COL_INK);
-        sy += 16;
-        drawText(buf, pitch, lx, sy, "SSH-2     : CURVE25519 + ED25519 + CHACHA20", COL_INK);
-        sy += 16;
+        const val_x = lx + sc(174);
+        drawProp(buf, pitch, lx, sy, "SECURITY VAULT & CORE 3 SELF-HEALING WATCHDOG", COL_MUTED, 15.0, 1.45);
+        sy += sc(36);
+        drawProp(buf, pitch, lx, sy, "ISOLATION", COL_MUTED, 16.0, 1.5);
+        drawProp(buf, pitch, val_x, sy, ":  ARMv7 USR/SVC + 16 MMU DOMAINS", COL_INK, 16.0, 1.55);
+        sy += sc(32);
+        drawProp(buf, pitch, lx, sy, "SSH-2", COL_MUTED, 16.0, 1.5);
+        drawProp(buf, pitch, val_x, sy, ":  CURVE25519 + ED25519 + CHACHA20", COL_INK, 16.0, 1.55);
+        sy += sc(32);
         const dbg_hb = @atomicLoad(u32, &multikernel.core_ticks[3], .acquire);
-        const net_s = std.fmt.bufPrint(&b, "CORE 3 OS : IMMORTAL DEBUGGER ARMED (hb={d})", .{dbg_hb}) catch b[0..0];
-        drawText(buf, pitch, lx, sy, net_s, COL_RED);
-        sy += 16;
-        const disp_s = std.fmt.bufPrint(&b, "NET/DISP  : remox.local ({d}.{d}.{d}.{d}) {d}x{d}", .{
+        const heals = @atomicLoad(u32, &multikernel.core0_reincarnate_count, .acquire);
+        const net_s = std.fmt.bufPrint(&b, ":  SELF-HEALING ARMED (heals={d}  hb={d})", .{ heals, dbg_hb }) catch b[0..0];
+        drawProp(buf, pitch, lx, sy, "CORE 3 OS", COL_SIGNAL, 16.0, 1.55);
+        drawProp(buf, pitch, val_x, sy, net_s, COL_SIGNAL, 16.0, 1.55);
+        sy += sc(32);
+        const disp_s = std.fmt.bufPrint(&b, ":  remox.local ({d}.{d}.{d}.{d})  {d}x{d} VECTOR", .{
             info.ip[0], info.ip[1], info.ip[2], info.ip[3], info.cal.activeW(), info.cal.activeH(),
         }) catch b[0..0];
-        drawText(buf, pitch, lx, sy, disp_s, COL_MUTED);
-        sy += 20;
+        drawProp(buf, pitch, lx, sy, "NET/DISP", COL_MUTED, 16.0, 1.5);
+        drawProp(buf, pitch, val_x, sy, disp_s, COL_MUTED, 16.0, 1.5);
+        sy += sc(40);
 
-        // Live Perimeter / Hardware MMU Trap Card
-        const box_w: i32 = split_x - lx - 14;
-        if (sched.sec_faults_blocked == 0) {
-            fillBox(buf, pitch, lx, sy, box_w, 42, COL_PINE_TINT);
-            strokeBox(buf, pitch, lx, sy, box_w, 42, COL_PINE);
-            fillBox(buf, pitch, lx, sy, 5, 42, COL_PINE);
-            drawText(buf, pitch, lx + 12, sy + 5, "PERIMETER CLEAN  (0 HARDWARE TRAPS)", COL_PINE);
-            drawText(buf, pitch, lx + 12, sy + 22, "Click [Exploit] or run ssh -> crash0 / exploit", COL_MUTED);
-        } else {
-            fillBox(buf, pitch, lx, sy, box_w, 42, COL_RED_TINT);
-            strokeBox(buf, pitch, lx, sy, box_w, 42, COL_RED);
-            fillBox(buf, pitch, lx, sy, 6, 42, COL_RED);
+        // 1px framed Perimeter / MMU Trap / OS-3 Live Heal Box (pure black interior!)
+        const box_w: i32 = split_x - lx - sc(28);
+        const box_h: i32 = sc(84);
+        if (sched.sec_faults_blocked > 0) {
+            strokeBox(buf, pitch, lx, sy, box_w, box_h, COL_SIGNAL);
+            fillBox(buf, pitch, lx + 1, sy + 1, sc(5), box_h - 2, COL_SIGNAL);
             const kstr = sched.sec_last_kind[0..sched.sec_last_kind_len];
             const pstr = sched.sec_last_proc[0..sched.sec_last_proc_len];
             const t1 = std.fmt.bufPrint(&b, "TRAP x{d}: {s} KILLED PID {d} ({s})", .{
                 sched.sec_faults_blocked, kstr, sched.sec_last_pid, pstr,
             }) catch b[0..0];
-            drawText(buf, pitch, lx + 14, sy + 5, t1, COL_RED);
-            const t2 = std.fmt.bufPrint(&b, "USR/D{d} -> DFAR=0x{X:0>8} FSR=0x{X:0>4} BLOCKED", .{
+            drawProp(buf, pitch, lx + sc(22), sy + sc(16), t1, COL_SIGNAL, 16.0, 1.55);
+            const t2 = std.fmt.bufPrint(&b, "USR/D{d} -> DFAR=0x{X:0>8}  FSR=0x{X:0>4}  BLOCKED", .{
                 sched.sec_last_domain, sched.sec_last_addr, sched.sec_last_fsr & 0xFFFF,
             }) catch b[0..0];
-            drawText(buf, pitch, lx + 14, sy + 22, t2, COL_INK);
+            drawMono(buf, pitch, lx + sc(22), sy + sc(48), t2, COL_INK, 15.0, 1.45);
+        } else if (heals > 0) {
+            strokeBox(buf, pitch, lx, sy, box_w, box_h, COL_SAGE);
+            fillBox(buf, pitch, lx + 1, sy + 1, sc(5), box_h - 2, COL_SAGE);
+            const h1 = std.fmt.bufPrint(&b, "OS-3 HEALED OS-0 LIVE x{d}  (ZERO REBOOT!)", .{heals}) catch b[0..0];
+            drawProp(buf, pitch, lx + sc(22), sy + sc(16), h1, COL_SAGE, 16.0, 1.55);
+            const rsn = multikernel.last_heal_reason[0..@min(multikernel.last_heal_reason_len, 52)];
+            drawProp(buf, pitch, lx + sc(22), sy + sc(48), rsn, COL_INK, 15.0, 1.45);
+        } else {
+            strokeBox(buf, pitch, lx, sy, box_w, box_h, COL_SAGE);
+            drawProp(buf, pitch, lx + sc(20), sy + sc(16), "PERIMETER CLEAN   (0 HARDWARE TRAPS)", COL_SAGE, 16.0, 1.55);
+            drawProp(buf, pitch, lx + sc(20), sy + sc(48), "Click [Exploit] or ssh -> crash0 / exploit", COL_MUTED, 15.0, 1.45);
         }
 
-        // Right Column: Live Process Table
-        const rx = split_x + 14;
+        // Right Column: Live Process Table (STRICT FIXED-WIDTH VECTOR MONOSPACE FOR TABULAR COLUMNS!)
+        const rx = split_x + sc(28);
         var py = ly;
-        drawText(buf, pitch, rx, py, "PID  ST   RING    CPU  C  PROCESS", COL_COBALT);
-        py += 18;
+        drawMono(buf, pitch, rx, py, "PID  ST   RING    CPU  C  PROCESS", COL_MUTED, 15.5, 1.45);
+        py += sc(36);
         var shown: usize = 0;
         for (&sched.procs) |*p| {
             if (p.state == .unused or p.pid == 0) continue;
@@ -460,36 +460,34 @@ pub const Desktop = struct {
                 "KRN/D0"
             else
                 (std.fmt.bufPrint(&rbuf, "USR/D{d}", .{p.domain_id}) catch "USR   ");
-            const pl = std.fmt.bufPrint(&b, "{d: >3}  {s} {s:<6} {d: >3}%  {c}  {s}", .{
+            const pl = std.fmt.bufPrint(&b, "{d: >3}  {s:<3}  {s:<6} {d: >3}%  {c}  {s}", .{
                 p.pid, p.state.shortName(), ring, p.cpu_pct, core_ch, p.nameSlice(),
             }) catch b[0..0];
-            const pcol: u32 = if (p.state == .zombie) COL_RED else if (p.core_affinity == 3) COL_RED else if (!p.is_kernel) COL_PINE else COL_INK;
-            drawText(buf, pitch, rx, py, pl, pcol);
-            py += 16;
+            const pcol: u32 = if (p.state == .zombie) COL_SIGNAL else if (p.core_affinity == 3) COL_SIGNAL else if (!p.is_kernel) COL_SAGE else COL_INK;
+            drawMono(buf, pitch, rx, py, pl, pcol, 15.5, 1.5);
+            py += sc(32);
             shown += 1;
         }
     }
 
+    /// Razor-sharp Anti-Aliased SVG Vector Pointer Cursor (scales cleanly to 1080p!)
     fn drawCursor(self: *const Desktop, buf: [*]u32, pitch: usize) void {
-        var cy: usize = 0;
-        while (cy < CURSOR_H) : (cy += 1) {
-            var cx: usize = 0;
-            while (cx < CURSOR_W) : (cx += 1) {
-                const v = CURSOR_BMP[cy][cx];
-                if (v == 0) continue;
-                const col: u32 = if (v == 1) 0xFF0A_0A09 else COL_INK;
-                putPx(buf, pitch, self.cursor_x + @as(i32, @intCast(cx)), self.cursor_y + @as(i32, @intCast(cy)), col);
-            }
-        }
+        const cx: f32 = @floatFromInt(self.cursor_x);
+        const cy: f32 = @floatFromInt(self.cursor_y);
+        const s: f32 = if (HD_SCALE == 2) 1.55 else 0.9;
+        // Fill triangle core cleanly then stroke crisp black + white vector contour
+        const path = "M0 0 L0 19 L5.2 14.2 L9.2 22 L12.0 20.6 L8.0 13.0 L14.5 12.6 Z";
+        vector.drawSvgPath(buf, pitch, DESK_W, DESK_H, cx, cy, s, fs(3.6), COL_BLACK, path);
+        vector.drawSvgPath(buf, pitch, DESK_W, DESK_H, cx, cy, s, fs(1.8), COL_INK, path);
     }
 
     pub fn render(self: *Desktop, info: *const DesktopInfo, stats: *net_mod.LiveStats) void {
         if (!self.fb.ok) return;
 
         const now = hw.nowUs();
-        if (self.last_flip_us != 0 and (now -% self.last_flip_us) < 8_000) return;
+        if (self.last_flip_us != 0 and (now -% self.last_flip_us) < 12_000) return;
 
-        const buf: [*]u32 = &desk_canvas;
+        const buf: [*]u32 = canvasPtr();
         const pitch: usize = DESK_W;
 
         const fw: i32 = @intCast(@max(info.cal.fb_w, 1));
@@ -501,41 +499,29 @@ pub const Desktop = struct {
         const vis_x0 = ml;
         const vis_y0 = mt;
         const vis_x1 = @as(i32, DESK_W) - mr;
-        const vis_y1 = @as(i32, DESK_H) - mb;
+        _ = mb;
 
-        // 1. Warm Matte Stone Architectural Desk (pure OLED black outside calibrated margins)
-        var y: i32 = 0;
-        while (y < DESK_H) : (y += 1) {
-            const row = buf[@as(usize, @intCast(y)) * pitch ..][0..DESK_W];
-            if (y < vis_y0 or y >= vis_y1) {
-                @memset(row, 0xFF00_0000);
-                continue;
-            }
-            if (vis_x0 > 0) @memset(row[0..@intCast(vis_x0)], 0xFF00_0000);
-            if (vis_x1 < DESK_W) @memset(row[@intCast(vis_x1)..DESK_W], 0xFF00_0000);
-            const tick_y = (@rem(y - vis_y0, 32) == 0);
-            var x = vis_x0;
-            while (x < vis_x1) : (x += 1) {
-                row[@intCast(x)] = if (tick_y and @rem(x - vis_x0, 32) == 0) COL_TICK else COL_STONE;
-            }
-        }
+        // 1. Pure True-OLED Black (#000000) Infinite Canvas — ZERO clutter, ZERO pixelation!
+        @memset(buf[0 .. DESK_W * DESK_H], COL_BLACK);
 
-        // 2. Matte Charcoal Instrument Top Bar (26px tall, single Braun Vermilion bar!)
-        const bar_h: i32 = 26;
-        fillBox(buf, pitch, vis_x0, vis_y0, vis_x1 - vis_x0, bar_h, COL_HDR_ACT);
-        fillBox(buf, pitch, vis_x0, vis_y0, 8, bar_h, COL_RED);
-        fillBox(buf, pitch, vis_x0, vis_y0 + bar_h - 1, vis_x1 - vis_x0, 1, COL_RULE);
+        // 2. Minimalist Top Strip — pure black + exact 1px #777777 hairline rule
+        const bar_h: i32 = sc(48);
+        fillBox(buf, pitch, vis_x0, vis_y0 + bar_h - 1, vis_x1 - vis_x0, 1, COL_BORDER_DIM);
 
         var b: [140]u8 = undefined;
-        drawText(buf, pitch, vis_x0 + 16, vis_y0 + 6, "REMOX 1.7  |  [Deck]  [Monitor]  [Calib]  [Nexus 7]", COL_INK);
+        fillBox(buf, pitch, vis_x0 + sc(16), vis_y0 + sc(20), sc(7), sc(7), COL_SIGNAL);
+        const top_items = computeTopBar(vis_x0);
+        for (top_items) |item| {
+            drawProp(buf, pitch, item.x0, vis_y0 + sc(15), item.label, COL_INK, 18.0, 1.75);
+        }
 
-        const right_bar = std.fmt.bufPrint(&b, "remox.local  |  4-OS  |  SSH-2  |  {d}s", .{
+        const right_bar = std.fmt.bufPrint(&b, "remox.local    1080p SVG    4-OS    SSH-2    {d}s", .{
             now / 1_000_000,
         }) catch b[0..0];
-        const rx = @max(vis_x1 - @as(i32, @intCast(right_bar.len * 8)) - 14, vis_x0 + 440);
-        drawText(buf, pitch, rx, vis_y0 + 6, right_bar, COL_MUTED);
+        const rx = @max(vis_x1 - measureProp(right_bar, 17.0) - sc(20), vis_x0 + sc(900));
+        drawProp(buf, pitch, rx, vis_y0 + sc(16), right_bar, COL_MUTED, 17.0, 1.55);
 
-        // 3. Draw Swiss Paper sheets in Z-order
+        // 3. Draw 1px #777777 Full HD windows in Z-order
         if (self.front_win == 0) {
             self.drawSysWindow(buf, pitch, false, info);
             self.drawAppsWindow(buf, pitch, true);
@@ -544,22 +530,22 @@ pub const Desktop = struct {
             self.drawSysWindow(buf, pitch, true, info);
         }
 
-        // 4. Crisp Ink-Black Pointer
+        // 4. Anti-Aliased Vector Pointer
         self.drawCursor(buf, pitch);
 
-        // 5. Atomic Triple-Buffer copy + flip!
-        const num_pages: u32 = if (self.fb.virt_height >= self.fb.height * 3) 3 else if (self.double_buf) 2 else 1;
+        // 5. Atomic Double-Buffer copy + flip!
+        const num_pages: u32 = if (self.double_buf) 2 else 1;
         const draw_page: u32 = (self.page + 1) % num_pages;
         const page_addr = self.fb.arm_addr + @as(usize, draw_page) * @as(usize, self.fb.height) * @as(usize, self.fb.pitch);
         const fb_dst: [*]u32 = @ptrFromInt(page_addr);
         const fb_pitch_u32: usize = @as(usize, self.fb.pitch) / 4;
 
         if (fb_pitch_u32 == DESK_W) {
-            @memcpy(fb_dst[0 .. DESK_W * DESK_H], &desk_canvas);
+            @memcpy(fb_dst[0 .. DESK_W * DESK_H], buf[0 .. DESK_W * DESK_H]);
         } else {
             var ry: usize = 0;
             while (ry < DESK_H) : (ry += 1) {
-                @memcpy(fb_dst[ry * fb_pitch_u32 ..][0..DESK_W], desk_canvas[ry * DESK_W ..][0..DESK_W]);
+                @memcpy(fb_dst[ry * fb_pitch_u32 ..][0..DESK_W], buf[ry * DESK_W ..][0..DESK_W]);
             }
         }
         hw.dsb();
@@ -635,23 +621,23 @@ pub const Desktop = struct {
         }
 
         if (ev.mouse_dx != 0 or ev.mouse_dy != 0) {
-            self.cursor_x = std.math.clamp(self.cursor_x + ev.mouse_dx, ml, @as(i32, DESK_W) - mr - 1);
-            self.cursor_y = std.math.clamp(self.cursor_y + ev.mouse_dy, mt, @as(i32, DESK_H) - mb - 1);
+            self.cursor_x = std.math.clamp(self.cursor_x + ev.mouse_dx * HD_SCALE, ml, @as(i32, DESK_W) - mr - 1);
+            self.cursor_y = std.math.clamp(self.cursor_y + ev.mouse_dy * HD_SCALE, mt, @as(i32, DESK_H) - mb - 1);
             self.dirty = true;
 
             if (self.dragging_win) |dw| {
                 const win: *Window = if (dw == 0) &self.win_apps else &self.win_sys;
-                win.x = std.math.clamp(self.cursor_x - self.drag_off_x, ml, @as(i32, DESK_W) - mr - 60);
-                win.y = std.math.clamp(self.cursor_y - self.drag_off_y, mt + 26, @as(i32, DESK_H) - mb - 30);
+                win.x = std.math.clamp(self.cursor_x - self.drag_off_x, ml, @as(i32, DESK_W) - mr - sc(120));
+                win.y = std.math.clamp(self.cursor_y - self.drag_off_y, mt + sc(50), @as(i32, DESK_H) - mb - sc(60));
             }
         }
 
         var new_hover: ?u8 = null;
         if (self.win_apps.visible) {
             for (ICONS) |ic| {
-                const bx = self.win_apps.x + ic.rel_x - 8;
-                const by = self.win_apps.y + ic.rel_y - 6;
-                if (hitRect(self.cursor_x, self.cursor_y, bx, by, 86, 76)) {
+                const bx = self.win_apps.x + sc(ic.rel_x) - sc(16);
+                const by = self.win_apps.y + sc(ic.rel_y) - sc(12);
+                if (hitRect(self.cursor_x, self.cursor_y, bx, by, sc(164), sc(146))) {
                     new_hover = ic.id;
                     break;
                 }
@@ -666,22 +652,39 @@ pub const Desktop = struct {
             self.dragging_win = null;
         }
 
+        // Minimal gesture: right-click anywhere on a window's header collapses/dismisses it!
+        if (ev.mouse_click_right) {
+            const mx = self.cursor_x;
+            const my = self.cursor_y;
+            const order = if (self.front_win == 0) [2]u8{ 0, 1 } else [2]u8{ 1, 0 };
+            for (order) |wid| {
+                const win: *Window = if (wid == 0) &self.win_apps else &self.win_sys;
+                if (!win.visible) continue;
+                if (hitRect(mx, my, win.x, win.y, win.w, sc(48))) {
+                    win.visible = false;
+                    self.dirty = true;
+                    return .none;
+                }
+            }
+        }
+
         if (ev.mouse_click_left) {
             const mx = self.cursor_x;
             const my = self.cursor_y;
 
-            if (my >= mt and my < mt + 26) {
-                if (mx >= ml + 125 and mx < ml + 190) {
+            if (my >= mt and my < mt + sc(48)) {
+                const top_items = computeTopBar(ml);
+                if (mx >= top_items[1].x0 - sc(16) and mx < top_items[1].x1 + sc(16)) {
                     self.win_apps.visible = true;
                     self.front_win = 0;
                     self.dirty = true;
-                } else if (mx >= ml + 190 and mx < ml + 280) {
+                } else if (mx >= top_items[2].x0 - sc(16) and mx < top_items[2].x1 + sc(16)) {
                     self.win_sys.visible = true;
                     self.front_win = 1;
                     self.dirty = true;
-                } else if (mx >= ml + 280 and mx < ml + 355) {
+                } else if (mx >= top_items[3].x0 - sc(16) and mx < top_items[3].x1 + sc(16)) {
                     return .launch_testcard;
-                } else if (mx >= ml + 355 and mx < ml + 445) {
+                } else if (mx >= top_items[4].x0 - sc(16) and mx < top_items[4].x1 + sc(16)) {
                     return .launch_nexus7;
                 }
                 return .none;
@@ -696,11 +699,12 @@ pub const Desktop = struct {
                 self.front_win = wid;
                 self.dirty = true;
 
-                if (hitRect(mx, my, win.x + win.w - 22, win.y + 5, 16, 15)) {
+                // Minimal 13x13 hollow square dismiss target in top-right (no Win95 [X]!)
+                if (hitRect(mx, my, win.x + win.w - sc(44), win.y + sc(6), sc(36), sc(36))) {
                     win.visible = false;
                     return .none;
                 }
-                if (my < win.y + 25) {
+                if (my < win.y + sc(48)) {
                     self.dragging_win = wid;
                     self.drag_off_x = mx - win.x;
                     self.drag_off_y = my - win.y;
@@ -708,31 +712,32 @@ pub const Desktop = struct {
                 }
 
                 if (wid == 0) {
-                    const rapp_y = win.y + win.h - 62;
-                    if (my >= rapp_y and my < rapp_y + 20) {
-                        var chip_x = win.x + 14;
+                    const rapp_y = win.y + win.h - sc(118);
+                    if (my >= rapp_y and my < rapp_y + sc(38)) {
+                        var chip_x = win.x + sc(28);
                         for (&app_loader.apps, 0..) |*a, sidx| {
                             if (!a.used) continue;
                             var cb: [36]u8 = undefined;
                             const ctxt = std.fmt.bufPrint(&cb, "> {s} v{d}", .{ a.nameSlice(), a.version }) catch a.nameSlice();
-                            const cw: i32 = @intCast(ctxt.len * 8 + 14);
+                            const cw: i32 = measureProp(ctxt, 16.0) + sc(28);
                             if (mx >= chip_x and mx < chip_x + cw) {
                                 self.last_spawn_pid = app_loader.launchSlot(sidx);
                                 self.dirty = true;
                                 return .none;
                             }
-                            chip_x += cw + 8;
+                            chip_x += cw + sc(16);
                         }
                     }
-                    const btn_x = win.x + win.w - 100;
-                    const btn_y = win.y + win.h - 32;
-                    if (hitRect(mx, my, btn_x, btn_y, 86, 24)) {
+                    const btn_w: i32 = measureProp("LAUNCH", 16.0) + sc(56);
+                    const btn_x = win.x + win.w - btn_w - sc(28);
+                    const btn_y = win.y + win.h - sc(64);
+                    if (hitRect(mx, my, btn_x, btn_y, btn_w, sc(42))) {
                         return self.activateIcon(self.selected_icon);
                     }
                     for (ICONS) |ic| {
-                        const bx = win.x + ic.rel_x - 8;
-                        const by = win.y + ic.rel_y - 6;
-                        if (hitRect(mx, my, bx, by, 86, 76)) {
+                        const bx = win.x + sc(ic.rel_x) - sc(16);
+                        const by = win.y + sc(ic.rel_y) - sc(12);
+                        if (hitRect(mx, my, bx, by, sc(164), sc(146))) {
                             const now = hw.nowUs();
                             if (self.last_click_icon == ic.id and (now -% self.last_click_us) < 480_000) {
                                 self.last_click_icon = 255;

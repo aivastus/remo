@@ -11,6 +11,7 @@ const mmu = @import("mmu.zig");
 const smp = @import("smp.zig");
 const multikernel = @import("multikernel.zig");
 const log_mod = @import("log.zig");
+const hdmi_audio = @import("hdmi_audio.zig");
 
 pub const MAX_PROCS: usize = 16;
 const STACK_SIZE: usize = 16384; // 16 KB stack per process
@@ -562,6 +563,18 @@ export fn remoxIrqPreempt(cid: u32, cur_sp: usize) callconv(.c) usize {
 
     if (cid >= 4 or !initialized) return cur_sp;
 
+    // Sample Core 0's live PC/LR/SP/CPSR from the 84-word IRQ stack frame for Core 3 JTAG-like crash dumps!
+    if (cid == 0 and cur_sp != 0) {
+        const frame: [*]const u32 = @ptrFromInt(cur_sp);
+        multikernel.sampleCore0Regs(frame[82], frame[81], @truncate(cur_sp), frame[83]);
+        // Live Self-Healing Reincarnation: if OS-3 commanded OS-0 to resurrect from a hung loop,
+        // hijack Core 0 right here in hardware IRQ context (zero locks held!) -> fresh Desktop!
+        if (hw.IS_ARMV7 and multikernel.isCore0ReincarnateRequested()) {
+            const reinc = @extern(*const fn () callconv(.c) noreturn, .{ .name = "remox_core0_reincarnate" });
+            reinc();
+        }
+    }
+
     // 2. If Core 0 requested hot-reload park, secondary cores park cleanly right now!
     if (cid != 0 and smp.isParkRequested()) {
         smp.enterParkStub(cid);
@@ -753,12 +766,14 @@ export fn remoxSecurityTrap(kind: u32, fsr: u32, far: u32, fault_pc: u32) callco
     }
     recordSecurityTrapLocked(kname, pid, pname_buf[0..pname_len], dom, fsr, far, fault_pc);
 
-    // If Core 0 itself hit a fatal kernel fault, hand control directly to Core 3 Immortal Debugger!
+    // If Core 0 itself hit a fatal kernel fault, silence DMA audio immediately & wait for OS-3 live reincarnation!
     if (cid == 0) {
+        hdmi_audio.emergencyMute();
+        sched_lock.unlockIrqRestore(flags);
         multikernel.reportCore0Crash(kname, fault_pc, 0, 0, 0x13, fsr, far);
         smp.disableIrq();
         smp.disableCoreTimer(0);
-        while (true) asm volatile ("wfi");
+        multikernel.waitForCore3Reincarnation();
     }
 
     // Pick next healthy task on this core and switch DACR!

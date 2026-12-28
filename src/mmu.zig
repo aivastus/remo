@@ -124,6 +124,39 @@ fn invalidateDcacheV7() void {
     maintainAllCachesV7(false);
 }
 
+/// Clean & invalidate ONLY this core's private L1 D-cache (level 0, DCCISW) without touching shared L2.
+/// Essential before a secondary Cortex-A7 core disables SCTLR.C|M and exits ACTLR.SMP during hot-reload!
+pub fn cleanInvalidateL1DcacheV7() void {
+    if (!hw.IS_ARMV7) return;
+    asm volatile ("mcr p15, 2, %[v], c0, c0, 0"
+        :
+        : [v] "r" (@as(u32, 0)),
+        : .{ .memory = true }
+    );
+    hw.isb();
+    const ccsidr = asm volatile ("mrc p15, 1, %[r], c0, c0, 0"
+        : [r] "=r" (-> u32),
+    );
+    const line_len_shift: u5 = @truncate((ccsidr & 0x7) + 4);
+    const max_way: u32 = (ccsidr >> 3) & 0x3FF;
+    const max_set: u32 = (ccsidr >> 13) & 0x7FFF;
+    const way_shift: u5 = if (max_way == 0) 0 else @intCast(@clz(max_way));
+    var way: u32 = 0;
+    while (way <= max_way) : (way += 1) {
+        var set: u32 = 0;
+        while (set <= max_set) : (set += 1) {
+            const val: u32 = (way << way_shift) | (set << line_len_shift);
+            asm volatile ("mcr p15, 0, %[v], c7, c14, 2" // DCCISW
+                :
+                : [v] "r" (val),
+                : .{ .memory = true }
+            );
+        }
+    }
+    hw.dsb();
+    hw.isb();
+}
+
 /// Enable 1:1 flat MMU + L1/L2 caches + branch prediction.
 /// Keeps `.dma_uncached` and the entire VideoCore RAM aperture Non-Cacheable so runtime
 /// framebuffer resolution switching (640x360 <-> 1920x1080) is always coherent!

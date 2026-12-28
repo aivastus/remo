@@ -11,8 +11,9 @@
 const std = @import("std");
 const hw = @import("hw.zig");
 const smp = @import("smp.zig");
-const console_mod = @import("console.zig");
+const vector = @import("vector.zig");
 const log_mod = @import("log.zig");
+const hdmi_audio = @import("hdmi_audio.zig");
 
 pub const CoreRole = enum(u8) {
     ui_graphics = 0, // Core 0
@@ -52,6 +53,43 @@ pub var core0_watchdog_armed: u32 align(32) = 0;
 pub var rescue_active: u32 align(32) = 0;
 pub var crash: CrashSnapshot align(32) = .{};
 
+// Live Self-Healing Reincarnation Server (OS-3 -> OS-0, inspired by Minix 3 & Barrelfish!)
+pub var core0_reincarnate_req: u32 align(32) = 0;
+pub var core0_reincarnate_count: u32 align(32) = 0;
+pub var last_heal_reason_len: usize = 0;
+pub var last_heal_reason: [128]u8 = @splat(0);
+pub var last_heal_pc: u32 = 0;
+
+pub inline fn isCore0ReincarnateRequested() bool {
+    return @atomicLoad(u32, &core0_reincarnate_req, .acquire) != 0;
+}
+
+/// Called by Core 0 after reporting a panic or kernel fault: parks cleanly in WFE until
+/// OS-3 (Core 3) silences audio, records the post-mortem, and signals live resurrection!
+pub fn waitForCore3Reincarnation() noreturn {
+    if (hw.IS_ARMV7) {
+        while (@atomicLoad(u32, &core0_reincarnate_req, .acquire) == 0) {
+            asm volatile ("wfe");
+        }
+        const reinc = @extern(*const fn () callconv(.c) noreturn, .{ .name = "remox_core0_reincarnate" });
+        reinc();
+    }
+    while (true) {}
+}
+
+// Live 100Hz JTAG-like PC/LR/SP/CPSR sampler for Core 0 so hangs report exact frozen PC!
+pub var core0_last_pc: u32 align(32) = 0;
+pub var core0_last_lr: u32 align(32) = 0;
+pub var core0_last_sp: u32 align(32) = 0;
+pub var core0_last_cpsr: u32 align(32) = 0;
+
+pub inline fn sampleCore0Regs(pc: u32, lr: u32, sp: u32, cpsr: u32) void {
+    @atomicStore(u32, &core0_last_pc, pc, .monotonic);
+    @atomicStore(u32, &core0_last_lr, lr, .monotonic);
+    @atomicStore(u32, &core0_last_sp, sp, .monotonic);
+    @atomicStore(u32, &core0_last_cpsr, cpsr, .monotonic);
+}
+
 // Shared active framebuffer geometry so Core 3 can draw post-mortem screen even if Core 0 died!
 pub var rescue_fb_addr: usize align(32) = 0;
 pub var rescue_fb_w: u32 align(32) = 960;
@@ -74,6 +112,10 @@ pub fn init() void {
     }
     @atomicStore(u32, &core0_watchdog_armed, 0, .release);
     @atomicStore(u32, &rescue_active, 0, .release);
+    @atomicStore(u32, &core0_reincarnate_req, 0, .release);
+    @atomicStore(u32, &core0_reincarnate_count, 0, .release);
+    last_heal_reason_len = 0;
+    last_heal_pc = 0;
     crash = .{};
 }
 
@@ -119,7 +161,7 @@ pub fn reportCore0Crash(reason: []const u8, pc: u32, lr: u32, sp: u32, cpsr: u32
     hw.dsb();
 }
 
-/// Render a sharp Swiss Modernist Red-Band Post-Mortem Debugger screen directly from Core 3!
+/// Render an extreme minimalist OLED post-mortem crash screen directly from Core 3!
 pub fn drawCore3RescueScreen() void {
     const fb_addr = @atomicLoad(usize, &rescue_fb_addr, .acquire);
     const fw = @atomicLoad(u32, &rescue_fb_w, .acquire);
@@ -130,54 +172,78 @@ pub fn drawCore3RescueScreen() void {
     const buf: [*]u32 = @ptrFromInt(fb_addr);
     const p32: usize = @as(usize, pitch) / 4;
 
-    // Warm Swiss archival paper background + bold Swiss International Red top band!
-    const PAPER: u32 = 0xFFF4_F0E8;
-    const RED: u32 = 0xFFD6_2828;
-    const INK: u32 = 0xFF14_1413;
-    const MUTED: u32 = 0xFF5A_564E;
+    const BLACK: u32 = 0xFF00_0000;
+    const BORDER: u32 = 0xFF77_7777;
+    const RED: u32 = 0xFFE0_4828;
+    const INK: u32 = 0xFFEB_EBEB;
+    const MUTED: u32 = 0xFF82_8282;
 
     var y: usize = 0;
     while (y < fh) : (y += 1) {
-        const row = buf + y * p32;
-        const fill: u32 = if (y < 64) RED else PAPER;
-        @memset(row[0..fw], fill);
+        @memset((buf + y * p32)[0..fw], BLACK);
     }
-    // 3px black Swiss divider line
-    var dy: usize = 64;
-    while (dy < 67 and dy < fh) : (dy += 1) @memset((buf + dy * p32)[0..fw], INK);
+    const sf: f32 = @as(f32, @floatFromInt(fw)) / 960.0;
+    const m: usize = @intFromFloat(28.0 * sf);
+    const hdr_off: usize = @intFromFloat(38.0 * sf);
+    if (fw > m * 2 + 20 and fh > m * 2 + hdr_off + 20) {
+        const bw: usize = fw - m * 2;
+        const bh: usize = fh - m * 2;
+        @memset((buf + m * p32)[m .. m + bw], BORDER);
+        @memset((buf + (m + bh - 1) * p32)[m .. m + bw], BORDER);
+        @memset((buf + (m + hdr_off) * p32)[m + 1 .. m + bw - 1], RED);
+        var ry: usize = m;
+        while (ry < m + bh) : (ry += 1) {
+            (buf + ry * p32)[m] = BORDER;
+            (buf + ry * p32)[m + bw - 1] = BORDER;
+        }
+    }
 
-    console_mod.drawStringSans(buf, p32, fw, fh, 32, 18, "CORE 3 IMMORTAL DEBUGGER // CORE 0 HALTED", 0xFFFF_FFFF, 2);
+    const tx: i32 = @intFromFloat(46.0 * sf);
+    const ty0: i32 = @intFromFloat(41.0 * sf);
+    const th: f32 = 11.5 * sf;
+    const ts: f32 = @max(1.1 * sf, 1.0);
+    vector.drawTextProp(buf, p32, fw, fh, tx, ty0, "CORE 3 IMMORTAL DEBUGGER  //  CORE 0 HALTED", RED, th, ts);
 
     var b: [140]u8 = undefined;
-    var ly: i32 = 86;
+    var ly: i32 = @intFromFloat(84.0 * sf);
+    const step_s: i32 = @intFromFloat(22.0 * sf);
+    const bh_px: f32 = 9.5 * sf;
+    const bs_px: f32 = @max(0.95 * sf, 0.9);
     const rsn = crash.reason[0..crash.reason_len];
-    const l0 = std.fmt.bufPrint(&b, "REASON : {s}", .{if (rsn.len > 0) rsn else "CORE 0 HEARTBEAT TIMEOUT (>3.5s)"}) catch b[0..0];
-    console_mod.drawStringSans(buf, p32, fw, fh, 32, ly, l0, RED, 1);
-    ly += 24;
+    const l0 = std.fmt.bufPrint(&b, "REASON : {s}", .{if (rsn.len > 0) rsn else "CORE 0 HEARTBEAT TIMEOUT (>4.5s)"}) catch b[0..0];
+    vector.drawTextProp(buf, p32, fw, fh, tx, ly, l0, RED, bh_px, bs_px);
+    ly += step_s;
 
-    const l1 = std.fmt.bufPrint(&b, "CPU    : CORE 0 FROZEN   |   CORE 3 RESCUE OS ACTIVE (NETWORK SEIZED)", .{}) catch b[0..0];
-    console_mod.drawStringSans(buf, p32, fw, fh, 32, ly, l1, INK, 1);
-    ly += 22;
+    const l1 = std.fmt.bufPrint(&b, "STATUS : CORE 0 FROZEN  |  CORE 3 RESCUE OS ACTIVE (AUDIO MUTED, NET SEIZED)", .{}) catch b[0..0];
+    vector.drawTextProp(buf, p32, fw, fh, tx, ly, l1, INK, bh_px, bs_px);
+    ly += step_s + @as(i32, @intFromFloat(6.0 * sf));
 
-    const l2 = std.fmt.bufPrint(&b, "REGS   : PC=0x{X:0>8}  LR=0x{X:0>8}  SP=0x{X:0>8}  CPSR=0x{X:0>8}", .{
-        crash.pc, crash.lr, crash.sp, crash.cpsr,
+    const l2a = std.fmt.bufPrint(&b, "PC=0x{X:0>8}  LR=0x{X:0>8}  SP=0x{X:0>8}", .{
+        crash.pc, crash.lr, crash.sp,
     }) catch b[0..0];
-    console_mod.drawStringSans(buf, p32, fw, fh, 32, ly, l2, INK, 1);
-    ly += 20;
+    vector.drawTextMono(buf, p32, fw, fh, tx, ly, l2a, INK, bh_px, bs_px);
+    ly += step_s;
 
-    const l3 = std.fmt.bufPrint(&b, "MMU    : DFSR=0x{X:0>8}  DFAR=0x{X:0>8}  UPTIME={d}s", .{
-        crash.dfsr, crash.dfar, crash.timestamp_us / 1_000_000,
+    const l2b = std.fmt.bufPrint(&b, "CPSR=0x{X:0>8}  DFSR=0x{X:0>8}  DFAR=0x{X:0>8}", .{
+        crash.cpsr, crash.dfsr, crash.dfar,
     }) catch b[0..0];
-    console_mod.drawStringSans(buf, p32, fw, fh, 32, ly, l3, MUTED, 1);
-    ly += 30;
+    vector.drawTextMono(buf, p32, fw, fh, tx, ly, l2b, MUTED, bh_px, bs_px);
+    ly += step_s;
 
-    console_mod.drawStringSans(buf, p32, fw, fh, 32, ly, "REMOTE RECOVERY ONLINE ON CORE 3:", INK, 1);
-    ly += 22;
-    console_mod.drawStringSans(buf, p32, fw, fh, 44, ly, "1. ssh remox@remox.local \"crashdump\"   (inspect post-mortem & log)", MUTED, 1);
-    ly += 20;
-    console_mod.drawStringSans(buf, p32, fw, fh, 44, ly, "2. ./tools/remo.py sd-put ...          (remotely patch SD card)", MUTED, 1);
-    ly += 20;
-    console_mod.drawStringSans(buf, p32, fw, fh, 44, ly, "3. ssh remox@remox.local \"reboot\"      (clean remote hardware reboot)", MUTED, 1);
+    const l3 = std.fmt.bufPrint(&b, "UPTIME={d}s  CORE 3 WATCHDOG=ONLINE", .{
+        crash.timestamp_us / 1_000_000,
+    }) catch b[0..0];
+    vector.drawTextProp(buf, p32, fw, fh, tx, ly, l3, MUTED, bh_px, bs_px);
+    ly += step_s + @as(i32, @intFromFloat(10.0 * sf));
+
+    vector.drawTextProp(buf, p32, fw, fh, tx, ly, "REMOTE RECOVERY ONLINE ON CORE 3:", INK, bh_px, bs_px);
+    ly += step_s;
+    const tx2 = tx + @as(i32, @intFromFloat(14.0 * sf));
+    vector.drawTextProp(buf, p32, fw, fh, tx2, ly, "1. ssh remox@remox.local \"crashdump\"   (inspect post-mortem & log)", MUTED, bh_px, bs_px);
+    ly += step_s;
+    vector.drawTextProp(buf, p32, fw, fh, tx2, ly, "2. ./tools/remo.py sd-put ...          (remotely patch SD card)", MUTED, bh_px, bs_px);
+    ly += step_s;
+    vector.drawTextProp(buf, p32, fw, fh, tx2, ly, "3. ssh remox@remox.local \"reboot\"      (clean remote hardware reboot)", MUTED, bh_px, bs_px);
     hw.dsb();
 }
 
@@ -186,6 +252,7 @@ pub fn drawCore3RescueScreen() void {
 pub fn core3ImmortalDebuggerMain(_: usize) callconv(.c) void {
     log_mod.logFmt("MULTIKERNEL: OS-3 Immortal Debugger ONLINE on Core 3 (monitoring Core 0!)", .{});
     while (true) {
+        if (smp.isParkRequested()) smp.enterParkStub(3);
         beat(3);
 
         // Check if Core 0 explicitly reported a panic/fault OR stopped beating for > 4.5 seconds!
@@ -196,14 +263,66 @@ pub fn core3ImmortalDebuggerMain(_: usize) callconv(.c) void {
             const last0 = @atomicLoad(u32, &core_hb_ms[0], .acquire);
             if ((now -% last0) > 4500) {
                 hung = true;
-                reportCore0Crash("Core 0 Watchdog Hang (>4.5s without heartbeat!)", 0, 0, 0, 0, 0, 0);
+                reportCore0Crash(
+                    "Core 0 Watchdog Hang (>4.5s without heartbeat!)",
+                    @atomicLoad(u32, &core0_last_pc, .monotonic),
+                    @atomicLoad(u32, &core0_last_lr, .monotonic),
+                    @atomicLoad(u32, &core0_last_sp, .monotonic),
+                    @atomicLoad(u32, &core0_last_cpsr, .monotonic),
+                    0,
+                    0,
+                );
             }
         }
 
         if (panicked or hung) {
+            // 1. INSTANTLY silence HDMI DMA audio so zero repeating crash noise plays!
+            hdmi_audio.emergencyMute();
+
+            // Record post-mortem reason for live UI + SSH crashdump
+            const n = @min(crash.reason_len, last_heal_reason.len);
+            @memcpy(last_heal_reason[0..n], crash.reason[0..n]);
+            last_heal_reason_len = n;
+            last_heal_pc = crash.pc;
+
+            hw.uartPuts("\n!!! [OS-3 SELF-HEALER] CORE 0 FAULTED/HUNG -> AUDIO MUTED, REINCARNATING OS-0 LIVE !!!\n");
+            log_mod.logFmt("[OS-3 HEALER] OS-0 fault/hang ({s} PC=0x{X:0>8}) -> audio muted, resurrecting OS-0 live!", .{
+                crash.reason[0..crash.reason_len], crash.pc,
+            });
+
+            // 2. Signal Core 0 to live-reincarnate (catches BOTH WFE panics AND hung loops via 10ms timer IRQ!)
+            @atomicStore(u32, &core0_reincarnate_req, 1, .release);
+            hw.dsb();
+            if (hw.IS_ARMV7) asm volatile ("sev" ::: .{ .memory = true });
+
+            // 3. Wait up to 1.5s for OS-0 to resurrect cleanly back into Desktop!
+            var healed = false;
+            var waited_ms: u32 = 0;
+            while (waited_ms < 1500) : (waited_ms += 25) {
+                if (smp.isParkRequested()) smp.enterParkStub(3);
+                beat(3);
+                if (@atomicLoad(u32, &core0_reincarnate_req, .acquire) == 0) {
+                    healed = true;
+                    break;
+                }
+                hw.delayMs(25);
+            }
+
+            if (healed) {
+                const prev = @atomicLoad(u32, &core0_reincarnate_count, .monotonic);
+                @atomicStore(u32, &core0_reincarnate_count, prev +% 1, .release);
+                @atomicStore(u32, &crash.active, 0, .release);
+                @atomicStore(u32, &rescue_active, 0, .release);
+                armCore0Watchdog();
+                log_mod.logFmt("[OS-3 HEALER] OS-0 REINCARNATED LIVE (heal #{d})! Zero reboot, SSH & Cores 1-2 untouched!", .{prev +% 1});
+                hw.delayMs(100);
+                continue;
+            }
+
+            // 4. Only if OS-0 is truly hard-wedged (IRQs masked & dead): take over Display + Ethernet!
             @atomicStore(u32, &rescue_active, 1, .release);
-            hw.uartPuts("\n!!! [OS-3 IMMORTAL DEBUGGER] CORE 0 LOST -> SEIZING DISPLAY & ETHERNET !!!\n");
-            log_mod.logFmt("[OS-3 DEBUGGER] Core 0 crashed/hung! Core 3 seized display & network!", .{});
+            hw.uartPuts("\n!!! [OS-3 IMMORTAL DEBUGGER] CORE 0 HARD-WEDGED -> SEIZING DISPLAY & ETHERNET !!!\n");
+            log_mod.logFmt("[OS-3 DEBUGGER] Core 0 hard-wedged! Core 3 seized display & network!", .{});
             drawCore3RescueScreen();
             if (rescue_net_loop) |loop_fn| {
                 loop_fn();
@@ -221,8 +340,10 @@ pub fn core3ImmortalDebuggerMain(_: usize) callconv(.c) void {
 pub fn formatStatus(out: []u8) []const u8 {
     const now = nowMs32();
     var pos: usize = 0;
-    const hdr = std.fmt.bufPrint(out[pos..], "REMOX 4-CORE BARRELFISH MULTIKERNEL (Rescue={s}):\n", .{
-        if (@atomicLoad(u32, &rescue_active, .acquire) != 0) "CORE-3 ACTIVE!" else "standby",
+    const heals = @atomicLoad(u32, &core0_reincarnate_count, .acquire);
+    const hdr = std.fmt.bufPrint(out[pos..], "REMOX 4-CORE BARRELFISH MULTIKERNEL (Rescue={s}, LiveHeals={d}):\n", .{
+        if (@atomicLoad(u32, &rescue_active, .acquire) != 0) "CORE-3 ACTIVE!" else "self-healing",
+        heals,
     }) catch return out[0..0];
     pos += hdr.len;
 
@@ -237,11 +358,11 @@ pub fn formatStatus(out: []u8) []const u8 {
         pos += line.len;
     }
 
-    if (@atomicLoad(u32, &crash.active, .acquire) != 0) {
-        const rsn = crash.reason[0..crash.reason_len];
+    if (@atomicLoad(u32, &crash.active, .acquire) != 0 or heals > 0) {
+        const rsn = if (crash.reason_len > 0) crash.reason[0..crash.reason_len] else last_heal_reason[0..last_heal_reason_len];
         const cl = std.fmt.bufPrint(
             out[pos..],
-            "\nCORE 0 CRASH POST-MORTEM:\n  Reason: {s}\n  PC=0x{X:0>8} LR=0x{X:0>8} SP=0x{X:0>8} CPSR=0x{X:0>8}\n  DFSR=0x{X:0>8} DFAR=0x{X:0>8}\n",
+            "\nLAST OS-0 FAULT / LIVE HEAL POST-MORTEM:\n  Reason: {s}\n  PC=0x{X:0>8} LR=0x{X:0>8} SP=0x{X:0>8} CPSR=0x{X:0>8}\n  DFSR=0x{X:0>8} DFAR=0x{X:0>8}\n",
             .{ rsn, crash.pc, crash.lr, crash.sp, crash.cpsr, crash.dfsr, crash.dfar },
         ) catch return out[0..pos];
         pos += cl.len;

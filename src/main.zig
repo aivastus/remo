@@ -5,6 +5,7 @@ const mmu = @import("mmu.zig");
 const mailbox = @import("mailbox.zig");
 const hdmi_audio = @import("hdmi_audio.zig");
 const console_mod = @import("console.zig");
+const vector = @import("vector.zig");
 const net_mod = @import("net.zig");
 const hotload = @import("hotload.zig");
 const log_mod = @import("log.zig");
@@ -38,7 +39,17 @@ var net_stack: net_mod.NetStack = .{};
 var tc_state: testcard.TestCardState = .{};
 var desk: desktop_mod.Desktop = .{};
 
+var g_cal: testcard.CalibRect = .{};
+var g_stats: net_mod.LiveStats = .{};
+var g_board_name: []const u8 = "Raspberry Pi";
+var g_cpu_name: []const u8 = "ARM";
+var g_core_mhz: u32 = 500;
+var g_ram_mb: u32 = 1024;
+var g_clk_pixel: u32 = 148_500_000;
+
 pub fn panic(msg: []const u8, _: ?*std.builtin.StackTrace, ret_addr: ?usize) noreturn {
+    hdmi_audio.emergencyMute();
+    audio_dev.active = false;
     hw.uartPuts("\n!!! REMO KERNEL PANIC: ");
     hw.uartPuts(msg);
     hw.uartPuts(" !!!\n");
@@ -55,19 +66,55 @@ pub fn panic(msg: []const u8, _: ?*std.builtin.StackTrace, ret_addr: ?usize) nor
     );
     const pc_val: u32 = if (ret_addr) |ra| @truncate(ra) else lr_val;
     if (smp.coreId() == 0) {
-        // Hand control to OS-3 Immortal Debugger on Core 3!
+        // Hand control to OS-3 Self-Healing Reincarnation Server on Core 3!
         multikernel.reportCore0Crash(msg, pc_val, lr_val, sp_val, cpsr_val, 0, 0);
         smp.disableIrq();
         smp.disableCoreTimer(0);
+        multikernel.waitForCore3Reincarnation();
     }
     while (true) {
         asm volatile ("wfi");
     }
 }
 
+/// Live Self-Healing Reincarnation entry point for OS-0 (called from `remox_core0_reincarnate` on fresh stack!).
+/// Restores Core 0 timers/IRQs, re-initializes quiet HDMI audio, and resurrects Desktop GUI with ZERO reboot!
+export fn remoxCore0RecoverMain() callconv(.c) noreturn {
+    hdmi_audio.emergencyMute();
+    audio_dev.active = false;
+    @atomicStore(u32, &multikernel.core0_reincarnate_req, 0, .release);
+    multikernel.beat(0);
+    hw.dsb();
+
+    // Re-arm Core 0 timer + IRQs cleanly
+    smp.initCoreTimer(0);
+    smp.enableIrq();
+
+    // Re-arm quiet HDMI audio so Nexus 7 works again later (stays silent on Desktop!)
+    _ = audio_dev.init(g_clk_pixel);
+    desk.dragging_win = null;
+    desk.dirty = true;
+    desk.win_sys.visible = true;
+
+    runOsModeLoop(.desktop);
+}
+
+noinline fn runOsModeLoop(initial: OsMode) noreturn {
+    var mode: OsMode = initial;
+    while (true) {
+        mode = switch (mode) {
+            .desktop => runDesktopLoop(&g_cal, &g_stats, g_board_name, g_cpu_name, g_core_mhz, g_ram_mb),
+            .testcard => runTestCardLoop(&g_cal, &g_stats),
+            .nexus7 => runNexus7Loop(&g_cal, &g_stats),
+        };
+    }
+}
+
 /// Runs on Physical Core 3 (OS-3 Immortal Debugger) after Core 0 crashes or hangs!
 /// Seizes LAN9514 Ethernet so SSH (`crashdump`, `log`, `reboot`) & `remo.py` stay 100% online!
 fn core3RescueNetLoop() callconv(.c) noreturn {
+    hdmi_audio.emergencyMute();
+    audio_dev.active = false;
     smp.disableCoreTimer(0);
     var rescue_stats: net_mod.LiveStats = .{
         .arm_mhz = 1000,
@@ -284,28 +331,34 @@ fn drawUploadOverlay(fb: mailbox.Framebuffer, page_ptr: *u32, up: *const net_mod
         up.chunks_rx,
     }) catch msg[0..];
 
-    // If on Desktop (960x540), composite cleanly into cached desk_canvas & flip to off-screen Triple-Buffer page!
+    // If on Desktop (1920x1080 or 960x540), composite cleanly into cached shadow canvas & flip off-screen page!
     if (fw == desktop_mod.DESK_W and fh == desktop_mod.DESK_H) {
-        const buf: [*]u32 = &desktop_mod.desk_canvas;
+        const hd: usize = if (fw >= 1600) 2 else 1;
+        const cbw: usize = @min(480 * hd, fw - 40);
+        const cbh: usize = 96 * hd;
+        const cbx: usize = (fw - cbw) / 2;
+        const cby: usize = (fh - cbh) / 2;
+
+        const buf: [*]u32 = desktop_mod.canvasPtr();
         const p32: usize = desktop_mod.DESK_W;
         const bvol: [*]volatile u32 = @ptrCast(buf);
-        // Offset shadow + Swiss Archival Paper card + solid Ink Black frame + Swiss Red progress bar
-        console_mod.fillRect(bvol, p32, fw, fh, bx + 4, by + 4, bw, bh, 0xFF2B_2926);
-        console_mod.fillRect(bvol, p32, fw, fh, bx, by, bw, bh, 0xFFF4_F0E8);
-        console_mod.fillRect(bvol, p32, fw, fh, bx, by, bw, 2, 0xFF14_1413);
-        console_mod.fillRect(bvol, p32, fw, fh, bx, by + bh - 2, bw, 2, 0xFF14_1413);
-        console_mod.fillRect(bvol, p32, fw, fh, bx, by, 2, bh, 0xFF14_1413);
-        console_mod.fillRect(bvol, p32, fw, fh, bx + bw - 2, by, 2, bh, 0xFF14_1413);
-        console_mod.fillRect(bvol, p32, fw, fh, bx + 2, by + 2, bw - 4, 24, 0xFF14_1413);
-        console_mod.drawStringSans(buf, p32, fw, fh, @intCast(bx + 14), @intCast(by + 7), "REMOX // LIVE KERNEL HOT-RELOAD", 0xFFF4_F0E8, 1);
-        console_mod.drawStringSans(buf, p32, fw, fh, @intCast(bx + 14), @intCast(by + 36), txt, 0xFF14_1413, 1);
+        // Extreme minimal pure black card + exact 1px #777777 border + crisp vermilion progress bar
+        console_mod.fillRect(bvol, p32, fw, fh, cbx, cby, cbw, cbh, 0xFF00_0000);
+        console_mod.fillRect(bvol, p32, fw, fh, cbx, cby, cbw, 1, 0xFF77_7777);
+        console_mod.fillRect(bvol, p32, fw, fh, cbx, cby + cbh - 1, cbw, 1, 0xFF77_7777);
+        console_mod.fillRect(bvol, p32, fw, fh, cbx, cby, 1, cbh, 0xFF77_7777);
+        console_mod.fillRect(bvol, p32, fw, fh, cbx + cbw - 1, cby, 1, cbh, 0xFF77_7777);
+        console_mod.fillRect(bvol, p32, fw, fh, cbx + 1, cby + 26 * hd, cbw - 2, 1, 0xFF33_3333);
+        const fhd: f32 = @floatFromInt(hd);
+        vector.drawTextProp(buf, p32, fw, fh, @intCast(cbx + 16 * hd), @intCast(cby + 8 * hd), "REMOX  LIVE KERNEL HOT-RELOAD", 0xFFEB_EBEB, 10.0 * fhd, 0.9 * fhd);
+        vector.drawTextProp(buf, p32, fw, fh, @intCast(cbx + 16 * hd), @intCast(cby + 38 * hd), txt, 0xFF82_8282, 8.5 * fhd, 0.8 * fhd);
 
-        const bar_x = bx + 14;
-        const bar_y = by + 58;
-        const bar_w = bw - 28;
-        console_mod.fillRect(bvol, p32, fw, fh, bar_x, bar_y, bar_w, 18, 0xFFD8_D2C6);
+        const bar_x = cbx + 16 * hd;
+        const bar_y = cby + 64 * hd;
+        const bar_w = cbw - 32 * hd;
+        console_mod.fillRect(bvol, p32, fw, fh, bar_x, bar_y, bar_w, 6 * hd, 0xFF22_2222);
         const fill_w = (bar_w * @min(pct, 100)) / 100;
-        if (fill_w > 0) console_mod.fillRect(bvol, p32, fw, fh, bar_x, bar_y, fill_w, 18, 0xFFD6_2828);
+        if (fill_w > 0) console_mod.fillRect(bvol, p32, fw, fh, bar_x, bar_y, fill_w, 6 * hd, 0xFFE0_4828);
 
         const num_pages: u32 = if (fb.virt_height >= fb.height * 3) 3 else if (fb.virt_height >= fb.height * 2) 2 else 1;
         const next_page: u32 = (page_ptr.* + 1) % num_pages;
@@ -313,11 +366,11 @@ fn drawUploadOverlay(fb: mailbox.Framebuffer, page_ptr: *u32, up: *const net_mod
         const fb_dst: [*]u32 = @ptrFromInt(page_addr);
         const fb_p32: usize = @as(usize, fb.pitch) / 4;
         if (fb_p32 == desktop_mod.DESK_W) {
-            @memcpy(fb_dst[0 .. desktop_mod.DESK_W * desktop_mod.DESK_H], &desktop_mod.desk_canvas);
+            @memcpy(fb_dst[0 .. desktop_mod.DESK_W * desktop_mod.DESK_H], buf[0 .. desktop_mod.DESK_W * desktop_mod.DESK_H]);
         } else {
             var ry: usize = 0;
             while (ry < desktop_mod.DESK_H) : (ry += 1) {
-                @memcpy(fb_dst[ry * fb_p32 ..][0..desktop_mod.DESK_W], desktop_mod.desk_canvas[ry * desktop_mod.DESK_W ..][0..desktop_mod.DESK_W]);
+                @memcpy(fb_dst[ry * fb_p32 ..][0..desktop_mod.DESK_W], buf[ry * desktop_mod.DESK_W ..][0..desktop_mod.DESK_W]);
             }
         }
         hw.dsb();
@@ -908,16 +961,16 @@ export fn kernelMain(r0: u32, r1: u32, r2: u32, boot_cpsr: u32) callconv(.c) nor
         hotload.disarmWatchdog();
     }
 
-    // Arm Core 3 Immortal Debugger watchdog for Core 0 now that boot is complete!
+    // Arm Core 3 Self-Healing Reincarnation Watchdog for Core 0 now that boot is complete!
+    g_cal = cal;
+    g_stats = stats;
+    g_board_name = board_name;
+    g_cpu_name = cpu_name;
+    g_core_mhz = core_mhz;
+    g_ram_mb = ram_mb;
+    g_clk_pixel = board.clk_pixel;
     multikernel.armCore0Watchdog();
 
-    // Master OS mode loop: boot straight into the Swiss Modernist REMOX Desktop!
-    var mode: OsMode = .desktop;
-    while (true) {
-        mode = switch (mode) {
-            .desktop => runDesktopLoop(&cal, &stats, board_name, cpu_name, core_mhz, ram_mb),
-            .testcard => runTestCardLoop(&cal, &stats),
-            .nexus7 => runNexus7Loop(&cal, &stats),
-        };
-    }
+    // Master OS mode loop: boot straight into the Extreme Minimalist REMOX Desktop!
+    runOsModeLoop(.desktop);
 }

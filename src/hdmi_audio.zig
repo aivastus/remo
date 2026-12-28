@@ -431,9 +431,14 @@ pub const HdmiAudio = struct {
     pub fn stop(self: *HdmiAudio) void {
         if (!self.active) return;
         self.active = false;
-        // Stop DMA Channel 5 and reset MAI cleanly before kernel hot-reload
-        hw.write32(DMA_CS, 1 << 31);
-        hw.write32(HD_MAI_CTL, MAI_CTL_RESET | MAI_CTL_FLUSH | MAI_CTL_DLATE | MAI_CTL_ERRORE | MAI_CTL_ERRORF);
-        hw.dsb();
+        emergencyMute();
     }
 };
+
+/// Unconditionally halt BCM DMA Channel 5 and flush/mute HDMI MAI audio hardware!
+/// Safe to invoke from Core 3 Immortal Debugger or panic/abort handlers to kill repeating crash noise instantly.
+pub fn emergencyMute() void {
+    hw.write32(DMA_CS, 1 << 31);
+    hw.write32(HD_MAI_CTL, MAI_CTL_RESET | MAI_CTL_FLUSH | MAI_CTL_DLATE | MAI_CTL_ERRORE | MAI_CTL_ERRORF);
+    hw.dsb();
+}

@@ -3,6 +3,7 @@ const hw = @import("hw.zig");
 const mailbox = @import("mailbox.zig");
 const log_mod = @import("log.zig");
 const font = @import("font.zig");
+const font_raw = @import("font_raw.zig");
 
 // Clean 8x8 monochrome bitmap font for printable ASCII 32..126 (95 glyphs)
 // Bit 7 is leftmost pixel, bit 0 is rightmost pixel.
@@ -201,6 +202,114 @@ pub fn drawString(
     scale: usize,
 ) void {
     drawStringXY(buf, pitch_u32, fb_w, fb_h, x, y, text, fg, bg, scale, scale);
+}
+
+/// Measure pixel width of a string rendered in our Raw Minimal Proportional 5px-cap font!
+pub fn measureStringProp(text: []const u8, scale: usize) i32 {
+    if (text.len == 0 or scale == 0) return 0;
+    var total: usize = 0;
+    for (text, 0..) |raw_ch, idx| {
+        const ch: u8 = if (raw_ch >= 32 and raw_ch <= 126) raw_ch else ' ';
+        const gl = font_raw.RAW_PROP[ch - 32];
+        total += @as(usize, gl.w) * scale;
+        if (idx + 1 < text.len) total += scale; // 1px proportional gap!
+    }
+    return @intCast(total);
+}
+
+/// Render our Raw Minimal Proportional 5px-cap font (zero design, pure 1px geometric strokes!).
+pub fn drawStringProp(
+    buf: [*]u32,
+    pitch_u32: usize,
+    fb_w: usize,
+    fb_h: usize,
+    x: i32,
+    y: i32,
+    text: []const u8,
+    fg: u32,
+    scale: usize,
+) void {
+    if (scale == 0) return;
+    var cx: i32 = x;
+    for (text) |raw_ch| {
+        const ch: u8 = if (raw_ch >= 32 and raw_ch <= 126) raw_ch else ' ';
+        const gl = font_raw.RAW_PROP[ch - 32];
+        const adv: i32 = @intCast((@as(usize, gl.w) + 1) * scale);
+        if (cx + @as(i32, @intCast(@as(usize, gl.w) * scale)) > @as(i32, @intCast(fb_w))) break;
+        if (cx >= 0) {
+            var gy: usize = 0;
+            while (gy < 6) : (gy += 1) {
+                const bits = gl.rows[gy];
+                if (bits == 0) continue;
+                var sy: usize = 0;
+                while (sy < scale) : (sy += 1) {
+                    const py = y + @as(i32, @intCast(gy * scale + sy));
+                    if (py < 0 or py >= @as(i32, @intCast(fb_h))) continue;
+                    const row = buf + @as(usize, @intCast(py)) * pitch_u32;
+                    var gx: usize = 0;
+                    while (gx < gl.w) : (gx += 1) {
+                        if ((bits & (@as(u8, 0x10) >> @intCast(gx))) != 0) {
+                            const bx: usize = @intCast(cx + @as(i32, @intCast(gx * scale)));
+                            var sx: usize = 0;
+                            while (sx < scale) : (sx += 1) {
+                                if (bx + sx < fb_w) row[bx + sx] = fg;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        cx += adv;
+    }
+}
+
+/// Render our Raw Minimal 5px-cap font on a strict fixed-width 6-unit monospace grid
+/// (5px cell + 1px gap -> 12px/char at scale=2). Use strictly where tabular alignment is needed!
+pub fn drawStringRawFixed(
+    buf: [*]u32,
+    pitch_u32: usize,
+    fb_w: usize,
+    fb_h: usize,
+    x: i32,
+    y: i32,
+    text: []const u8,
+    fg: u32,
+    scale: usize,
+) void {
+    if (scale == 0) return;
+    var cx: i32 = x;
+    const step: i32 = @intCast(6 * scale);
+    for (text) |raw_ch| {
+        if (cx + @as(i32, @intCast(5 * scale)) > @as(i32, @intCast(fb_w))) break;
+        const ch: u8 = if (raw_ch >= 32 and raw_ch <= 126) raw_ch else ' ';
+        const gl = font_raw.RAW_PROP[ch - 32];
+        // Center narrow glyphs (1..3 px wide) inside the 5px fixed cell; left-align 4..5 px glyphs
+        const x_off: i32 = if (gl.w <= 3) @intCast(((5 - @as(usize, gl.w)) / 2) * scale) else 0;
+        if (cx + x_off >= 0) {
+            var gy: usize = 0;
+            while (gy < 6) : (gy += 1) {
+                const bits = gl.rows[gy];
+                if (bits == 0) continue;
+                var sy: usize = 0;
+                while (sy < scale) : (sy += 1) {
+                    const py = y + @as(i32, @intCast(gy * scale + sy));
+                    if (py < 0 or py >= @as(i32, @intCast(fb_h))) continue;
+                    const row = buf + @as(usize, @intCast(py)) * pitch_u32;
+                    var gx: usize = 0;
+                    while (gx < gl.w) : (gx += 1) {
+                        if ((bits & (@as(u8, 0x10) >> @intCast(gx))) != 0) {
+                            const bx: usize = @intCast(cx + x_off + @as(i32, @intCast(gx * scale)));
+                            var sx: usize = 0;
+                            while (sx < scale) : (sx += 1) {
+                                if (bx + sx < fb_w) row[bx + sx] = fg;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        cx += step;
+    }
 }
 
 /// Render crisp original REMOX Sans 8x14 geometric font directly to any 32-bit surface.
