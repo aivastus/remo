@@ -350,96 +350,69 @@ fn drawExitPill(dst: [*]volatile u32, pitch_u32: usize, taps: u8, cal: *const te
     console_mod.drawStringXY(dst, pitch_u32, FB_W, FB_H, px + 8, py + 5, txt, 0xFFFF_E080, 0xFF28_1018, 1, 1);
 }
 
-/// Flicker-free double-buffered Swiss Modernist hot-reload progress card!
+/// Full-Screen 1080p Minimal True-OLED Vector Hot-Reload Screen (matches REMOX boot screen seamlessly!).
 fn drawUploadOverlay(fb: mailbox.Framebuffer, page_ptr: *u32, up: *const net_mod.UploadState) void {
     if (!fb.ok) return;
     const fw: usize = fb.width;
     const fh: usize = fb.height;
+    const hd: usize = if (fw >= 1600) 2 else 1;
+    const fhd: f32 = @floatFromInt(hd);
 
     const pct: u32 = if (up.total_size > 0) @intCast((@as(u64, up.bytes_written) * 100) / up.total_size) else 0;
-    var msg: [80]u8 = undefined;
-    const txt = std.fmt.bufPrint(&msg, "{d:>4} / {d:>4} KB  |  {d:>3}%  |  pkts={d:>4}", .{
+    var msg1: [96]u8 = undefined;
+    var msg2: [96]u8 = undefined;
+    const stats_line = std.fmt.bufPrint(&msg1, "STAGED {d:>5} / {d:>5} KB   |   {d:>3}%   |   CHUNKS {d:>5}   |   WDOG 15s", .{
         up.bytes_written / 1024,
         up.total_size / 1024,
         pct,
         up.chunks_rx,
-    }) catch msg[0..];
+    }) catch msg1[0..0];
+    const sub_line = std.fmt.bufPrint(&msg2, "THE FOUNDATION QUORUM: ARMED   |   CRC32C VERIFY -> CHAINLOAD 0x00008000", .{}) catch msg2[0..0];
 
-    // If on Desktop (1920x1080 or 960x540), composite cleanly into cached shadow canvas & flip off-screen page!
-    if (fw == desktop_mod.DESK_W and fh == desktop_mod.DESK_H) {
-        const hd: usize = if (fw >= 1600) 2 else 1;
-        const cbw: usize = @min(480 * hd, fw - 40);
-        const cbh: usize = 96 * hd;
-        const cbx: usize = (fw - cbw) / 2;
-        const cby: usize = (fh - cbh) / 2;
+    const num_pages: u32 = if (fb.virt_height >= fb.height * 3) 3 else if (fb.virt_height >= fb.height * 2) 2 else 1;
+    const next_page: u32 = if (num_pages > 1) (page_ptr.* + 1) % num_pages else page_ptr.*;
+    const page_addr = fb.arm_addr + @as(usize, next_page) * @as(usize, fb.height) * @as(usize, fb.pitch);
+    const dst: [*]u32 = @ptrFromInt(page_addr);
+    const vdst: [*]volatile u32 = @ptrFromInt(page_addr);
+    const p32: usize = @as(usize, fb.pitch) / 4;
 
-        const buf: [*]u32 = desktop_mod.canvasPtr();
-        const p32: usize = desktop_mod.DESK_W;
-        const bvol: [*]volatile u32 = @ptrCast(buf);
-        // Extreme minimal pure black card + exact 1px #777777 border + crisp vermilion progress bar
-        console_mod.fillRect(bvol, p32, fw, fh, cbx, cby, cbw, cbh, 0xFF00_0000);
-        console_mod.fillRect(bvol, p32, fw, fh, cbx, cby, cbw, 1, 0xFF77_7777);
-        console_mod.fillRect(bvol, p32, fw, fh, cbx, cby + cbh - 1, cbw, 1, 0xFF77_7777);
-        console_mod.fillRect(bvol, p32, fw, fh, cbx, cby, 1, cbh, 0xFF77_7777);
-        console_mod.fillRect(bvol, p32, fw, fh, cbx + cbw - 1, cby, 1, cbh, 0xFF77_7777);
-        console_mod.fillRect(bvol, p32, fw, fh, cbx + 1, cby + 26 * hd, cbw - 2, 1, 0xFF33_3333);
-        const fhd: f32 = @floatFromInt(hd);
-        vector.drawTextProp(buf, p32, fw, fh, @intCast(cbx + 16 * hd), @intCast(cby + 8 * hd), "REMOX  LIVE KERNEL HOT-RELOAD", 0xFFEB_EBEB, 10.0 * fhd, 0.9 * fhd);
-        vector.drawTextMono(buf, p32, fw, fh, @intCast(cbx + 16 * hd), @intCast(cby + 38 * hd), txt, 0xFF82_8282, 8.5 * fhd, 0.8 * fhd);
+    // Clean full-screen pure OLED #000000 canvas (zero flicker, matches boot screen!)
+    console_mod.fillRect(vdst, p32, fw, fh, 0, 0, fw, fh, 0xFF00_0000);
 
-        const bar_x = cbx + 16 * hd;
-        const bar_y = cby + 64 * hd;
-        const bar_w = cbw - 32 * hd;
-        console_mod.fillRect(bvol, p32, fw, fh, bar_x, bar_y, bar_w, 6 * hd, 0xFF22_2222);
-        const fill_w = (bar_w * @min(pct, 100)) / 100;
-        if (fill_w > 0) console_mod.fillRect(bvol, p32, fw, fh, bar_x, bar_y, fill_w, 6 * hd, 0xFFE0_4828);
+    const m: usize = 42 * hd;
+    const bw: usize = if (fw > m * 2) fw - m * 2 else fw;
+    const bh: usize = if (fh > m * 2) fh - m * 2 else fh;
+    // Outer 1px #777777 architectural frame (identical to boot screen!)
+    console_mod.fillRect(vdst, p32, fw, fh, m, m, bw, 1, 0xFF77_7777);
+    console_mod.fillRect(vdst, p32, fw, fh, m, m + bh - 1, bw, 1, 0xFF77_7777);
+    console_mod.fillRect(vdst, p32, fw, fh, m, m, 1, bh, 0xFF77_7777);
+    console_mod.fillRect(vdst, p32, fw, fh, m + bw - 1, m, 1, bh, 0xFF77_7777);
 
-        const num_pages: u32 = if (fb.virt_height >= fb.height * 3) 3 else if (fb.virt_height >= fb.height * 2) 2 else 1;
-        const next_page: u32 = (page_ptr.* + 1) % num_pages;
-        const page_addr = fb.arm_addr + @as(usize, next_page) * @as(usize, fb.height) * @as(usize, fb.pitch);
-        const fb_dst: [*]u32 = @ptrFromInt(page_addr);
-        const fb_p32: usize = @as(usize, fb.pitch) / 4;
-        if (fb_p32 == desktop_mod.DESK_W) {
-            @memcpy(fb_dst[0 .. desktop_mod.DESK_W * desktop_mod.DESK_H], buf[0 .. desktop_mod.DESK_W * desktop_mod.DESK_H]);
-        } else {
-            var ry: usize = 0;
-            while (ry < desktop_mod.DESK_H) : (ry += 1) {
-                @memcpy(fb_dst[ry * fb_p32 ..][0..desktop_mod.DESK_W], buf[ry * desktop_mod.DESK_W ..][0..desktop_mod.DESK_W]);
-            }
-        }
-        hw.dsb();
-        if (num_pages > 1) {
-            page_ptr.* = next_page;
-            _ = mailbox.setVirtualOffset(0, next_page * fb.height);
-        }
-        return;
-    }
+    // Top-left vermilion badge + scalable minimal Sans-Serif header
+    const tx: i32 = @intCast(m + 32 * hd);
+    const ty: i32 = @intCast(m + 28 * hd);
+    console_mod.fillRect(vdst, p32, fw, fh, m + 32 * hd, m + 34 * hd, 10 * hd, 10 * hd, 0xFFE0_4828);
+    vector.drawTextProp(dst, p32, fw, fh, tx + @as(i32, @intCast(22 * hd)), ty, "REMOX OS  //  LIVE KERNEL HOT-RELOAD", 0xFFEB_EBEB, 18.0 * fhd, 1.6 * fhd);
+    console_mod.fillRect(vdst, p32, fw, fh, m + 1, m + 64 * hd, bw - 2, 1, 0xFF33_3333);
 
-    // Fallback for non-desktop modes (TestCard / Nexus7 / V3D) — pure OLED vector overlay, zero pixel fonts!
-    const dst = fb.backBuffer(page_ptr.*);
-    const udst: [*]u32 = @ptrFromInt(fb.arm_addr + @as(usize, page_ptr.*) * @as(usize, fb.height) * @as(usize, fb.pitch));
-    const pitch_u32: usize = @as(usize, fb.pitch) / 4;
-    const fhd: f32 = if (fw >= 1600) 2.0 else 1.0;
-    const hd: usize = if (fw >= 1600) 2 else 1;
-    const obw: usize = @min(480 * hd, fw - 32);
-    const obh: usize = 96 * hd;
-    const obx: usize = (fw - obw) / 2;
-    const oby: usize = (fh - obh) / 2;
-    console_mod.fillRect(dst, pitch_u32, fw, fh, obx, oby, obw, obh, 0xFF00_0000);
-    console_mod.fillRect(dst, pitch_u32, fw, fh, obx, oby, obw, 1, 0xFF77_7777);
-    console_mod.fillRect(dst, pitch_u32, fw, fh, obx, oby + obh - 1, obw, 1, 0xFF77_7777);
-    console_mod.fillRect(dst, pitch_u32, fw, fh, obx, oby, 1, obh, 0xFF77_7777);
-    console_mod.fillRect(dst, pitch_u32, fw, fh, obx + obw - 1, oby, 1, obh, 0xFF77_7777);
-    console_mod.fillRect(dst, pitch_u32, fw, fh, obx + 1, oby + 26 * hd, obw - 2, 1, 0xFF33_3333);
-    vector.drawTextProp(udst, pitch_u32, fw, fh, @intCast(obx + 16 * hd), @intCast(oby + 8 * hd), "REMOX  LIVE KERNEL HOT-RELOAD", 0xFFEB_EBEB, 10.0 * fhd, 0.9 * fhd);
-    vector.drawTextMono(udst, pitch_u32, fw, fh, @intCast(obx + 16 * hd), @intCast(oby + 38 * hd), txt, 0xFF82_8282, 8.5 * fhd, 0.8 * fhd);
-    const bar_x = obx + 16 * hd;
-    const bar_y = oby + 64 * hd;
-    const bar_w = obw - 32 * hd;
-    console_mod.fillRect(dst, pitch_u32, fw, fh, bar_x, bar_y, bar_w, 6 * hd, 0xFF22_2222);
-    const fill_w = (bar_w * @min(pct, 100)) / 100;
-    if (fill_w > 0) console_mod.fillRect(dst, pitch_u32, fw, fh, bar_x, bar_y, fill_w, 6 * hd, 0xFFE0_4828);
+    // Centered progress block with fixed monospace columns (zero horizontal jitter!)
+    const bar_w: usize = @min(620 * hd, bw - 64 * hd);
+    const bar_x: usize = (fw - bar_w) / 2;
+    const bar_y: usize = fh / 2;
+    vector.drawTextMono(dst, p32, fw, fh, @intCast(bar_x), @intCast(bar_y - 34 * hd), stats_line, 0xFFEB_EBEB, 11.0 * fhd, 1.0 * fhd);
+    console_mod.fillRect(vdst, p32, fw, fh, bar_x, bar_y, bar_w, 1, 0xFF77_7777);
+    console_mod.fillRect(vdst, p32, fw, fh, bar_x, bar_y + 10 * hd, bar_w, 1, 0xFF77_7777);
+    console_mod.fillRect(vdst, p32, fw, fh, bar_x, bar_y, 1, 10 * hd, 0xFF77_7777);
+    console_mod.fillRect(vdst, p32, fw, fh, bar_x + bar_w - 1, bar_y, 1, 10 * hd, 0xFF77_7777);
+    const fill_w = ((bar_w - 4) * @min(pct, 100)) / 100;
+    if (fill_w > 0) console_mod.fillRect(vdst, p32, fw, fh, bar_x + 2, bar_y + 2, fill_w, 10 * hd - 4, 0xFFE0_4828);
+    vector.drawTextMono(dst, p32, fw, fh, @intCast(bar_x), @intCast(bar_y + 24 * hd), sub_line, 0xFF7A_7A7A, 9.5 * fhd, 0.9 * fhd);
+
     hw.dsb();
+    if (num_pages > 1) {
+        page_ptr.* = next_page;
+        _ = mailbox.setVirtualOffset(0, next_page * fb.height);
+    }
 }
 
 fn jumpStageByNumber(eng: *engine.DemoEngine, stage_num: u8) void {
@@ -543,11 +516,21 @@ noinline fn runDesktopLoop(
 
         const act = net_stack.poll(stats);
         if (net_stack.upload.active) {
+            var last_ov_us: u64 = 0;
             while (net_stack.upload.active) {
                 multikernel.beat(0);
                 const uact = net_stack.poll(stats);
-                if (uact == .exec_hotload) doHotload(uact.exec_hotload);
+                if (uact == .exec_hotload) {
+                    drawUploadOverlay(desk.fb, &desk.page, &net_stack.upload);
+                    doHotload(uact.exec_hotload);
+                }
+                const now_ov = hw.nowUs();
+                if (last_ov_us == 0 or (now_ov -% last_ov_us) >= 160_000) {
+                    last_ov_us = now_ov;
+                    drawUploadOverlay(desk.fb, &desk.page, &net_stack.upload);
+                }
             }
+            desk.dirty = true;
             continue;
         }
         switch (act) {
@@ -657,11 +640,21 @@ noinline fn runTestCardLoop(cal: *testcard.CalibRect, stats: *net_mod.LiveStats)
 
         const act = net_stack.poll(stats);
         if (net_stack.upload.active) {
+            var last_ov_us: u64 = 0;
             while (net_stack.upload.active) {
                 multikernel.beat(0);
                 const uact = net_stack.poll(stats);
-                if (uact == .exec_hotload) doHotload(uact.exec_hotload);
+                if (uact == .exec_hotload) {
+                    drawUploadOverlay(desk.fb, &desk.page, &net_stack.upload);
+                    doHotload(uact.exec_hotload);
+                }
+                const now_ov = hw.nowUs();
+                if (last_ov_us == 0 or (now_ov -% last_ov_us) >= 160_000) {
+                    last_ov_us = now_ov;
+                    drawUploadOverlay(desk.fb, &desk.page, &net_stack.upload);
+                }
             }
+            desk.dirty = true;
             continue;
         }
         switch (act) {
@@ -1221,11 +1214,21 @@ noinline fn runRexDemoLoop(cal: *testcard.CalibRect, stats: *net_mod.LiveStats) 
 
         const act = net_stack.poll(stats);
         if (net_stack.upload.active) {
+            var last_ov_us: u64 = 0;
             while (net_stack.upload.active) {
                 multikernel.beat(0);
                 const uact = net_stack.poll(stats);
-                if (uact == .exec_hotload) doHotload(uact.exec_hotload);
+                if (uact == .exec_hotload) {
+                    drawUploadOverlay(desk.fb, &desk.page, &net_stack.upload);
+                    doHotload(uact.exec_hotload);
+                }
+                const now_ov = hw.nowUs();
+                if (last_ov_us == 0 or (now_ov -% last_ov_us) >= 160_000) {
+                    last_ov_us = now_ov;
+                    drawUploadOverlay(desk.fb, &desk.page, &net_stack.upload);
+                }
             }
+            desk.dirty = true;
             continue;
         }
         switch (act) {
@@ -1395,10 +1398,19 @@ noinline fn runV3dDemoLoop(cal: *testcard.CalibRect, stats: *net_mod.LiveStats) 
                 } else break;
                 const vact = net_stack.poll(stats);
                 if (net_stack.upload.active) {
+                    var last_ov_us: u64 = 0;
                     while (net_stack.upload.active) {
                         multikernel.beat(0);
                         const uact = net_stack.poll(stats);
-                        if (uact == .exec_hotload) doHotload(uact.exec_hotload);
+                        if (uact == .exec_hotload) {
+                            drawUploadOverlay(fb, &cur_page, &net_stack.upload);
+                            doHotload(uact.exec_hotload);
+                        }
+                        const now_ov = hw.nowUs();
+                        if (last_ov_us == 0 or (now_ov -% last_ov_us) >= 160_000) {
+                            last_ov_us = now_ov;
+                            drawUploadOverlay(fb, &cur_page, &net_stack.upload);
+                        }
                     }
                     break;
                 }

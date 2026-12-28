@@ -15,6 +15,7 @@ const mailbox = @import("mailbox.zig");
 const fat32 = @import("fat32.zig");
 const remoxfs = @import("remoxfs.zig");
 const multikernel = @import("multikernel.zig");
+const foundation = @import("foundation.zig");
 const log_mod = @import("log.zig");
 const ipv6 = @import("ipv6.zig");
 
@@ -48,9 +49,9 @@ pub fn banner(ctx: *const ShellCtx, out: []u8) []const u8 {
     const v6_str = ctx.v6.formatLinkLocal(&v6_buf);
     return std.fmt.bufPrint(
         out,
-        "\x1b[1;36m=== REMOX OS v1.5 (Bare-Metal Zig | 4-Core SMP | REMOXFS v1 | QuickJS ES2023) ===\x1b[0m\r\n" ++
+        "\x1b[1;36m=== REMOX OS v3.0 (The Foundation 4-Core Quorum | The Matrix | Sin City | VC4 H.264+AAC) ===\x1b[0m\r\n" ++
             "Host: \x1b[1;33mremox.local\x1b[0m  IPv4: {d}.{d}.{d}.{d}  IPv6: {s}  CPU: {d}MHz ({d} cores)\r\n" ++
-            "Type \x1b[1;32mhelp\x1b[0m for commands, \x1b[1;32mjs <code>\x1b[0m for ES2023 JS, \x1b[1;32mexit\x1b[0m to disconnect.\r\n",
+            "Type \x1b[1;32mquorum\x1b[0m / \x1b[1;32msincity\x1b[0m / \x1b[1;32mhelp\x1b[0m, \x1b[1;32mexit\x1b[0m to disconnect.\r\n",
         .{ ctx.ip4[0], ctx.ip4[1], ctx.ip4[2], ctx.ip4[3], v6_str, ctx.arm_mhz, smp.online_core_count },
     ) catch out[0..0];
 }
@@ -72,7 +73,8 @@ pub fn execute(cmdline: []const u8, ctx: *const ShellCtx, out: []u8) ShellResult
             "  ps / trace        - 4-core SMP process table & OSDI '26 kSTEP trace\r\n" ++
             "  tune <ms|prio|fair> - OSDI '26 Xkernel live scheduler tuning\r\n" ++
             "  apps / run <name> / kill <pid> - Manage isolated USR-mode .rapp apps\r\n" ++
-            "  exploit           - Launch rogue USR-mode exploit -> test hardware MMU trap!\r\n" ++
+            "  quorum / sincity  - The Foundation 4-Core Quorum Matrix & Sin City Tribunal\r\n" ++
+            "  exploit / wcet-test - Test hardware MMU Data Abort & CNTP WCET Sin City banishment!\r\n" ++
             "  cores / crashdump - Show 4-Core Multikernel status & Core 3 Debugger dump\r\n" ++
             "  crash0            - Intentionally panic Core 0 -> watch Core 3 seize control!\r\n" ++
             "  ls / cat <f> / write <f> <txt> / rm <f> - REMOXFS v1 CoW filesystem\r\n" ++
@@ -246,6 +248,21 @@ pub fn execute(cmdline: []const u8, ctx: *const ShellCtx, out: []u8) ShellResult
     if (std.mem.eql(u8, cmd, "vchiq")) {
         _ = vchiq.probeAndOpenMmal();
         return .{ .text = vchiq.formatInfo(out) };
+    }
+
+    if (std.mem.eql(u8, cmd, "quorum") or std.mem.eql(u8, cmd, "foundation")) {
+        return .{ .text = foundation.formatQuorum(out) };
+    }
+
+    if (std.mem.eql(u8, cmd, "sincity")) {
+        return .{ .text = foundation.formatSinCity(out) };
+    }
+
+    if (std.mem.eql(u8, cmd, "wcet-test")) {
+        const pid = app_loader.launchWcetHogTest();
+        if (pid == 0) return .{ .text = copyOut(out, "Failed to spawn wcet_hog (process table full)\n") };
+        const s = std.fmt.bufPrint(out, "Spawned rogue USR CPU hog (PID {d}, USR/D7, 50ms hardware CNTP fuse) -> watch `sincity`!\n", .{pid}) catch out[0..0];
+        return .{ .text = s };
     }
 
     if (std.mem.eql(u8, cmd, "h264-test")) {

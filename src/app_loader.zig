@@ -216,6 +216,24 @@ pub fn launchRogueExploitTest() u32 {
     return pid;
 }
 
+/// Built-in live WCET RTOS hardware fuse test: spawns a rogue ARMv7 USR-mode infinite loop (`b .`)
+/// in Domain 7 with a strict 50 ms WCET budget -> ARMv7 CNTP Hardware Timer banishes it straight to Sin City!
+pub fn launchWcetHogTest() u32 {
+    const slot: usize = MAX_APPS - 2; // Slot 6 -> Domain 7 @ 0x0660_0000
+    const base_addr = APP_MEM_BASE + slot * APP_SLOT_STRIDE;
+    const code_ptr: [*]u32 = @ptrFromInt(base_addr + 0x40);
+    code_ptr[0] = 0xEAFF_FFFE; // b . (tight infinite CPU hog in USR mode — tries to starve the core!)
+    const tramp_ptr: [*]u32 = @ptrFromInt(base_addr + 0x000F_FFE0);
+    tramp_ptr[0] = 0xE3A0_7001;
+    tramp_ptr[1] = 0xEF00_0000;
+    syncCodeCaches(base_addr, 256);
+    syncCodeCaches(base_addr + 0x000F_FFE0, 64);
+
+    const pid = sched.spawnUserSandboxWithWcet("wcet_hog", base_addr + 0x40, base_addr, 7, 0, 50_000);
+    log_mod.logFmt("WCET-TEST: Spawned wcet_hog (PID {d}) in USR/Domain 7 with 50ms hardware CNTP fuse!", .{pid});
+    return pid;
+}
+
 /// Launch an installed `.rapp` app by name (or numeric slot string "0".."7").
 pub fn launchByName(query: []const u8) u32 {
     if (query.len == 1 and query[0] >= '0' and query[0] <= '7') {

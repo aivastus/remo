@@ -17,6 +17,7 @@ const hdmi_audio = @import("hdmi_audio.zig");
 const hotload = @import("hotload.zig");
 const vchiq = @import("vchiq.zig");
 const hls = @import("hls.zig");
+const foundation = @import("foundation.zig");
 
 pub const CoreRole = enum(u8) {
     ui_graphics = 0, // Core 0
@@ -427,11 +428,14 @@ inline fn nowMs32() u32 {
     return @truncate(hw.nowUs() / 1000);
 }
 
+var last_vote_ms: [4]u32 align(32) = .{ 0, 0, 0, 0 };
+
 pub fn init() void {
     const now = nowMs32();
     for (0..4) |i| {
         @atomicStore(u32, &core_hb_ms[i], now, .release);
         @atomicStore(u32, &core_ticks[i], 0, .release);
+        last_vote_ms[i] = 0;
     }
     @atomicStore(u32, &core0_watchdog_armed, 0, .release);
     @atomicStore(u32, &rescue_active, 0, .release);
@@ -440,6 +444,7 @@ pub fn init() void {
     last_heal_reason_len = 0;
     last_heal_pc = 0;
     crash = .{};
+    foundation.init();
 }
 
 pub fn armCore0Watchdog() void {
@@ -453,9 +458,22 @@ pub fn disarmCore0Watchdog() void {
 
 pub inline fn beat(core_id: usize) void {
     if (core_id < 4) {
-        @atomicStore(u32, &core_hb_ms[core_id], nowMs32(), .release);
+        const now = nowMs32();
+        @atomicStore(u32, &core_hb_ms[core_id], now, .release);
         const prev = @atomicLoad(u32, &core_ticks[core_id], .monotonic);
         @atomicStore(u32, &core_ticks[core_id], prev +% 1, .monotonic);
+        // Publish signed 64-byte SWMR vote into The Foundation Quorum Matrix (every >= 10ms per core!)
+        if ((now -% last_vote_ms[core_id]) >= 10 or last_vote_ms[core_id] == 0) {
+            last_vote_ms[core_id] = now;
+            foundation.publishVote(core_id, 0, 0, .{
+                @bitCast(prev +% 1),
+                @bitCast(@atomicLoad(u32, &h264_frame_seq, .monotonic)),
+                @bitCast(@atomicLoad(u32, &hls.published_seq, .monotonic)),
+                @bitCast(@atomicLoad(u32, &core0_reincarnate_count, .monotonic)),
+                @bitCast(@atomicLoad(u32, &vchiq.v3d_running, .monotonic)),
+                @bitCast(@atomicLoad(u32, &foundation.sin_city_total, .monotonic)),
+            });
+        }
     }
 }
 
@@ -577,9 +595,13 @@ pub fn core3ImmortalDebuggerMain(_: usize) callconv(.c) void {
     while (true) {
         if (smp.isParkRequested()) smp.enterParkStub(3);
         beat(3);
-        // Feed BCM2836 Hardware Silicon Watchdog ONLY while Core 3 is running cleanly!
-        // If a catastrophic AXI/GPU/VPU lockup ever freezes all cores, PM_WDOG auto-reboots in 12s (zero power-cycling!).
-        hotload.feedWatchdog(12);
+        // Evaluate 4-Core Avionics Foundation Quorum! Feed BCM2836 Silicon Watchdog ONLY while Quorum holds!
+        const quorum_ok = foundation.evaluateQuorum();
+        if (quorum_ok) {
+            hotload.feedWatchdog(12);
+        } else {
+            hdmi_audio.emergencyMute();
+        }
 
         // Check if Core 0 explicitly reported a panic/fault OR stopped beating for > 4.5 seconds!
         const panicked = @atomicLoad(u32, &crash.active, .acquire) != 0;

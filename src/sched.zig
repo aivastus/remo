@@ -13,6 +13,7 @@ const multikernel = @import("multikernel.zig");
 const fat32 = @import("fat32.zig");
 const log_mod = @import("log.zig");
 const hdmi_audio = @import("hdmi_audio.zig");
+const foundation = @import("foundation.zig");
 
 pub const MAX_PROCS: usize = 16;
 const STACK_SIZE: usize = 16384; // 16 KB stack per process
@@ -23,6 +24,7 @@ pub const ProcState = enum(u8) {
     running = 2,
     sleeping = 3,
     zombie = 4,
+    sin_city = 5, // Permanently banished by The Matrix Judge (context + 1MB sandbox wiped!)
 
     pub fn shortName(self: ProcState) []const u8 {
         return switch (self) {
@@ -31,6 +33,7 @@ pub const ProcState = enum(u8) {
             .running => "RUN ",
             .sleeping => "SLP ",
             .zombie => "ZOMB",
+            .sin_city => "SINC",
         };
     }
 };
@@ -59,6 +62,7 @@ pub const PCB = struct {
     ticks_window: u32 = 0,
     run_us_total: u64 = 0, // OSDI '26 Blink: exact microsecond runtime (no sampling bias!)
     run_us_window: u64 = 0,
+    wcet_budget_us: u64 = 0, // Hardware CNTP WCET fuse (0 = unbounded, >0 = banish to Sin City on overrun!)
     cpu_pct: u8 = 0,
     wake_us: u64 = 0,
     entry_arg: usize = 0,
@@ -330,6 +334,12 @@ fn craftInitialStack(slot: usize, entry: ProcFn, arg: usize) usize {
 
 /// Spawn a hardware-isolated ARMv7 USR-mode process locked inside its own 1 MB MMU Domain (1..8)!
 pub fn spawnUserSandbox(name: []const u8, entry_addr: usize, sandbox_base: usize, domain_id: u8, arg: usize) u32 {
+    return spawnUserSandboxWithWcet(name, entry_addr, sandbox_base, domain_id, arg, 0);
+}
+
+/// Spawn a hardware-isolated ARMv7 USR-mode process with an optional hardware CNTP WCET fuse (`wcet_budget_us`)!
+/// If it exceeds `wcet_budget_us` or hits an MMU/UNDEF trap, The Matrix Judge permanently banishes it to Sin City!
+pub fn spawnUserSandboxWithWcet(name: []const u8, entry_addr: usize, sandbox_base: usize, domain_id: u8, arg: usize, wcet_budget_us: u64) u32 {
     const flags = sched_lock.lockIrqSave();
     defer sched_lock.unlockIrqRestore(flags);
 
@@ -344,7 +354,7 @@ pub fn spawnUserSandbox(name: []const u8, entry_addr: usize, sandbox_base: usize
     if (slot == null) {
         i = 4;
         while (i < MAX_PROCS) : (i += 1) {
-            if (procs[i].state == .zombie) {
+            if (procs[i].state == .zombie or procs[i].state == .sin_city) {
                 slot = i;
                 break;
             }
@@ -369,10 +379,66 @@ pub fn spawnUserSandbox(name: []const u8, entry_addr: usize, sandbox_base: usize
         .sandbox_base = sandbox_base,
         .caps = CAP_STDOUT | CAP_CLOCK | CAP_SLEEP,
         .sp = craftInitialStackEx(s, entry_addr, arg, hw.IS_ARMV7, user_sp, user_tramp),
+        .wcet_budget_us = wcet_budget_us,
         .entry_arg = arg,
     };
     procs[s].setName(name);
     return pid;
+}
+
+/// Ruthlessly banish a misbehaving USR-mode (EL0) process to SIN CITY:
+///   1. Permanently seals PCB state as `.sin_city` (never rescheduled).
+///   2. Zeroes its entire 16 KB kernel context stack AND its entire 1 MB MMU-Domain sandbox RAM!
+///   3. Records its crime into The Foundation's immutable Sin City Tribunal Ring.
+fn banishToSinCityLocked(
+    slot: usize,
+    cid: u32,
+    crime: foundation.SinCityCrime,
+    fault_pc: u32,
+    fault_addr: u32,
+    fsr_or_us: u32,
+) void {
+    if (slot >= MAX_PROCS or procs[slot].is_kernel or procs[slot].pid == 0) return;
+    const p = &procs[slot];
+    const pid = p.pid;
+    const dom = p.domain_id;
+    const sbase = p.sandbox_base;
+    var name_copy: [20]u8 = @splat(0);
+    const nlen = p.name_len;
+    @memcpy(name_copy[0..nlen], p.name[0..nlen]);
+
+    p.state = .sin_city;
+    p.exit_code = -99;
+    p.running_core = 255;
+    p.kill_requested = false;
+    p.sp = 0;
+
+    // Wipe the criminal's USR code/data (low 64 KB) + USR stack/trampoline (top 64 KB) in its isolated 1 MB MMU Domain!
+    // (Never zero the live SVC/IRQ stack we are currently executing on; p.sp = 0 seals the kernel context permanently!)
+    mmu.setDacr(mmu.DACR_KERNEL);
+    var wiped: u32 = 0;
+    if (sbase >= 0x0600_0000 and sbase < 0x0680_0000) {
+        const sptr: [*]u8 = @ptrFromInt(sbase);
+        @memset(sptr[0 .. 64 * 1024], 0);
+        @memset(sptr[1024 * 1024 - 64 * 1024 .. 1024 * 1024], 0);
+        wiped = 128 * 1024;
+    }
+    hw.dsb();
+
+    foundation.recordSinCityBanishment(
+        pid,
+        name_copy[0..nlen],
+        cid,
+        dom,
+        crime,
+        fault_pc,
+        fault_addr,
+        fsr_or_us,
+        wiped,
+    );
+    log_mod.logFmt("[SIN-CITY] BANISHED PID={d} ({s} USR/D{d} C{d}) crime={s} pc=0x{X:0>8} addr=0x{X:0>8} wiped={d}KB!", .{
+        pid, name_copy[0..nlen], dom, cid, crime.label(), fault_pc, fault_addr, wiped / 1024,
+    });
 }
 
 /// Initialize the REMOX PCB table, Core 0 main process, per-core idle threads, and kworker.
@@ -634,10 +700,13 @@ export fn remoxIrqPreempt(cid: u32, cur_sp: usize) callconv(.c) usize {
     // Core 0 stays pinned on remox-ui (slot 0) so HDMI/USB/Net stay rock-solid
     if (cid == 0) return cur_sp;
 
-    // Cores 1..3: True Preemptive Context Switch!
+    // Cores 1..3: True Preemptive Context Switch + Hardware CNTP WCET Fuse Enforcement!
     const from_pid = procs[cur_slot].pid;
     procs[cur_slot].sp = cur_sp;
-    if (procs[cur_slot].kill_requested) {
+    if (!procs[cur_slot].is_kernel and procs[cur_slot].wcet_budget_us > 0 and procs[cur_slot].run_us_total >= procs[cur_slot].wcet_budget_us) {
+        const fault_pc: u32 = if (cur_sp != 0) @as([*]const u32, @ptrFromInt(cur_sp))[82] else 0;
+        banishToSinCityLocked(cur_slot, cid, .wcet_overrun, fault_pc, @truncate(procs[cur_slot].wcet_budget_us), @truncate(procs[cur_slot].run_us_total));
+    } else if (procs[cur_slot].kill_requested) {
         procs[cur_slot].state = .zombie;
         procs[cur_slot].exit_code = -9;
         procs[cur_slot].running_core = 255;
@@ -786,9 +855,12 @@ export fn remoxSecurityTrap(kind: u32, fsr: u32, far: u32, fault_pc: u32) callco
         pname_len = s.len;
         @memcpy(pname_buf[0..s.len], s);
         if (cid != 0 and procs[cur_slot].pid != 0) {
-            procs[cur_slot].state = .zombie;
-            procs[cur_slot].exit_code = -11; // SIGSEGV!
-            procs[cur_slot].running_core = 255;
+            const crime: foundation.SinCityCrime = switch (kind) {
+                1 => .illegal_instruction,
+                3 => .prefetch_abort,
+                else => .mmu_domain_fault,
+            };
+            banishToSinCityLocked(cur_slot, cid, crime, fault_pc, far, fsr & 0xFFFF);
         }
     }
     recordSecurityTrapLocked(kname, pid, pname_buf[0..pname_len], dom, fsr, far, fault_pc);

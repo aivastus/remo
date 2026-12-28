@@ -17,6 +17,7 @@ const sched = @import("sched.zig");
 const app_loader = @import("app_loader.zig");
 const remoxfs = @import("remoxfs.zig");
 const multikernel = @import("multikernel.zig");
+const foundation = @import("foundation.zig");
 const log_mod = @import("log.zig");
 
 pub const DESK_W: u32 = if (hw.IS_ARMV7) 1920 else 960;
@@ -524,17 +525,21 @@ pub const Desktop = struct {
 
         var sy = ly;
         const val_x = lx + sc(174);
-        drawProp(buf, pitch, lx, sy, "SECURITY VAULT & CORE 3 SELF-HEALING WATCHDOG", COL_MUTED, 15.0, 1.45);
+        drawProp(buf, pitch, lx, sy, "THE FOUNDATION + MATRIX + SIN CITY", COL_MUTED, 15.0, 1.45);
         sy += sc(36);
-        drawProp(buf, pitch, lx, sy, "ISOLATION", COL_MUTED, 16.0, 1.5);
-        drawProp(buf, pitch, val_x, sy, ":  ARMv7 USR/SVC + 16 MMU DOMAINS", COL_INK, 16.0, 1.55);
+        const qv = foundation.currentVerdict();
+        const sins = @atomicLoad(u32, &foundation.sin_city_total, .acquire);
+        const qcol: u32 = if (qv == .unanimous_4_of_4) COL_SAGE else COL_SIGNAL;
+        const fq_s = std.fmt.bufPrint(&b, ":  {s}  |  SIN CITY: {d}", .{ qv.label(), sins }) catch b[0..0];
+        drawProp(buf, pitch, lx, sy, "QUORUM", qcol, 16.0, 1.55);
+        drawProp(buf, pitch, val_x, sy, fq_s, qcol, 16.0, 1.55);
         sy += sc(32);
-        drawProp(buf, pitch, lx, sy, "SSH-2", COL_MUTED, 16.0, 1.5);
-        drawProp(buf, pitch, val_x, sy, ":  CURVE25519 + ED25519 + CHACHA20", COL_INK, 16.0, 1.55);
+        drawProp(buf, pitch, lx, sy, "ISOLATION", COL_MUTED, 16.0, 1.5);
+        drawProp(buf, pitch, val_x, sy, ":  ARMv7 USR/SVC + 16 MMU DOMAINS + CNTP WCET", COL_INK, 16.0, 1.55);
         sy += sc(32);
         const dbg_hb = @atomicLoad(u32, &multikernel.core_ticks[3], .acquire);
         const heals = @atomicLoad(u32, &multikernel.core0_reincarnate_count, .acquire);
-        const net_s = std.fmt.bufPrint(&b, ":  SELF-HEALING ARMED (heals={d}  hb={d})", .{ heals, dbg_hb }) catch b[0..0];
+        const net_s = std.fmt.bufPrint(&b, ":  SWMR 4x64B ARMED (heals={d}  hb={d})", .{ heals, dbg_hb }) catch b[0..0];
         drawProp(buf, pitch, lx, sy, "CORE 3 OS", COL_SIGNAL, 16.0, 1.55);
         drawProp(buf, pitch, val_x, sy, net_s, COL_SIGNAL, 16.0, 1.55);
         sy += sc(32);
