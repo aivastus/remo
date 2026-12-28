@@ -1381,6 +1381,8 @@ noinline fn runV3dDemoLoop(cal: *testcard.CalibRect, stats: *net_mod.LiveStats) 
             cur_page = draw_page;
             _ = mailbox.setVirtualOffset(0, cur_page * fb.height);
         }
+        // Safe synchronous V3D-idle polite DMA Ch 4 snapshot -> 100% tear-free + ZERO V3D L2 contention!
+        vchiq.v3dServiceSnapshotIfRequested(page_arm, fb.height * fb.pitch);
         // Wait for HVS VBlank WHILE servicing Ethernet/UDP packets at full line speed (~0.4ms RTT -> 20-30 FPS live stream!)
         if (mailbox.currentHvsFrame()) |start_f| {
             const vt0 = hw.nowUs();

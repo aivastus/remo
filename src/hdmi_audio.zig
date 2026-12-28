@@ -90,10 +90,10 @@ pub fn popTapStereo1024(out_l: *[1024]i16, out_r: *[1024]i16) bool {
     const wr = @atomicLoad(u32, &tap_wr, .acquire);
     var rd = @atomicLoad(u32, &tap_rd, .monotonic);
     var avail = wr -% rd;
-    // Keep a ~140 ms cushion (6144 frames > one 105ms video burst!) so zero silence dropouts occur!
-    if (avail > 12288) {
-        rd = wr -% 6144;
-        avail = 6144;
+    // Keep a tight ~93 ms cushion (4096 frames) for crisp A/V sync without silence dropouts!
+    if (avail > 8192) {
+        rd = wr -% 4096;
+        avail = 4096;
     }
     if (avail < 1024) {
         @memset(out_l, 0);

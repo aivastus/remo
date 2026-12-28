@@ -208,8 +208,10 @@ pub fn captureH264FrameOnCore3() void {
     const n = vchiq.encodeFrameEx(fb_addr, fw, fh, pitch / 4, dst, want_idr) orelse return;
     if (n == 0) return;
 
-    // Feed live Apple HLS 188-byte MPEG-TS muxer for QuickTime Player & Safari <video>!
-    hls.pushH264Frame(dst[0..n], vchiq.hw_enc.last_flags);
+    // Feed live Apple HLS 188-byte MPEG-TS muxer with exact capture timestamp for tight A/V lip-sync!
+    hw.dmb();
+    const cap_us = vchiq.last_capture_us;
+    hls.pushH264Frame(dst[0..n], vchiq.hw_enc.last_flags, if (cap_us != 0) cap_us else hw.nowUs());
 
     hw.dsb();
     @atomicStore(u32, &h264_slot_len[wr_idx], @intCast(n), .release);
@@ -672,7 +674,6 @@ pub fn core3ImmortalDebuggerMain(_: usize) callconv(.c) void {
 
         if (h264_active) {
             captureH264FrameOnCore3();
-            hw.delayMs(1);
         } else if (rle_active) {
             captureStreamFrameOnCore3();
             hw.delayMs(2);

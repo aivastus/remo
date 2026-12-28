@@ -372,8 +372,9 @@ pub fn shouldForceKeyframe() bool {
 }
 
 /// Called on Core 3 right after VideoCore IV produces a live H.264 Annex-B frame!
-pub fn pushH264Frame(h264: []const u8, flags: u32) void {
-    const now: u64 = hw.nowUs();
+/// `capture_us` is the exact microsecond the framebuffer snapshot was latched (eliminating encoder lag from A/V sync!).
+pub fn pushH264Frame(h264: []const u8, flags: u32, capture_us: u64) void {
+    const now: u64 = capture_us;
     const is_key = (flags & vchiq.BUF_FLAG_KEYFRAME) != 0;
 
     // Crystal-locked 90 kHz wall-clock PTS (explicit u64 math — ZERO u19 narrowing wrap & ZERO drift!)
@@ -403,10 +404,10 @@ pub fn pushH264Frame(h264: []const u8, flags: u32) void {
     last_frame_us = now;
 
     // If we already have frames in the active segment and hit a new Keyframe (after >= 750ms),
-    // drain the remaining AAC-LC stereo audio up to `frame_pts` BEFORE publishing for gapless A/V!
+    // force-drain ALL remaining AAC-LC stereo audio up to `frame_pts` so audio NEVER bleeds into the next segment!
     const seg_elapsed: u64 = now -% cur_start_us;
     if (cur_frames > 0 and is_key and (seg_elapsed >= 750_000 or cur_len + h264.len + 4096 >= HLS_SEG_CAP)) {
-        drainAudioUpTo(segPtr(cur_slot), &cur_len, frame_pts, false);
+        drainAudioUpTo(segPtr(cur_slot), &cur_len, frame_pts, true);
         publishActiveSegment(frame_pts);
     }
 
