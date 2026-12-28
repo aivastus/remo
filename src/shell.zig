@@ -9,6 +9,7 @@ const sched = @import("sched.zig");
 const app_loader = @import("app_loader.zig");
 const js_runtime = @import("js_runtime.zig");
 const rex_lang = @import("rex_lang.zig");
+const v3d = @import("v3d.zig");
 const mailbox = @import("mailbox.zig");
 const fat32 = @import("fat32.zig");
 const remoxfs = @import("remoxfs.zig");
@@ -225,6 +226,14 @@ pub fn execute(cmdline: []const u8, ctx: *const ShellCtx, out: []u8) ShellResult
 
     if (std.mem.eql(u8, cmd, "rex-demo")) {
         return .{ .text = copyOut(out, "Compiling & launching REMOX-EBT (.rex -> ARMv7 Native 60 FPS 16:9)!\n"), .effect = .{ .set_app = 4 } };
+    }
+
+    if (std.mem.eql(u8, cmd, "v3d")) {
+        return .{ .text = copyOut(out, "Launching Bare-Metal VideoCore IV 12-QPU Hardware 3D (1920x1080 @ 60 FPS)!\n"), .effect = .{ .set_app = 5 } };
+    }
+
+    if (std.mem.eql(u8, cmd, "v3d-info")) {
+        return .{ .text = v3d.formatInfo(out) };
     }
 
     if (std.mem.eql(u8, cmd, "rex")) {

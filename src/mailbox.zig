@@ -386,6 +386,53 @@ pub fn setVirtualOffset(x: u32, y: u32) bool {
     return callProp(8);
 }
 
+/// Power on/off VideoCore IV 12-QPU 3D GPU silicon (`TAG_ENABLE_QPU = 0x0003_0012`).
+pub fn enableQpu(enable: bool) bool {
+    mbox_buf[2] = 0x0003_0012;
+    mbox_buf[3] = 4;
+    mbox_buf[4] = 4;
+    mbox_buf[5] = if (enable) 1 else 0;
+    mbox_buf[6] = 0;
+    return callProp(7) and mbox_buf[5] == 0;
+}
+
+/// Set V3D GPU clock rate (CLK_V3D = 5, e.g. 250_000_000 or 300_000_000 Hz).
+pub fn setV3dClock(hz: u32) u32 {
+    mbox_buf[2] = 0x0003_8002;
+    mbox_buf[3] = 12;
+    mbox_buf[4] = 12;
+    mbox_buf[5] = 5; // CLK_V3D
+    mbox_buf[6] = hz;
+    mbox_buf[7] = 0;
+    mbox_buf[8] = 0;
+    if (!callProp(9)) return 0;
+    return mbox_buf[6];
+}
+
+/// Allocate coherent VideoCore GPU memory (`TAG_ALLOC_MEM = 0x0003_000C`), returns handle (0 on failure).
+pub fn allocGpuMem(size: u32, alignment: u32, flags: u32) u32 {
+    mbox_buf[2] = 0x0003_000C;
+    mbox_buf[3] = 12;
+    mbox_buf[4] = 12;
+    mbox_buf[5] = size;
+    mbox_buf[6] = alignment;
+    mbox_buf[7] = flags;
+    mbox_buf[8] = 0;
+    if (!callProp(9)) return 0;
+    return mbox_buf[5];
+}
+
+/// Lock allocated VideoCore GPU memory handle (`TAG_LOCK_MEM = 0x0003_000D`), returns bus address!
+pub fn lockGpuMem(handle: u32) u32 {
+    mbox_buf[2] = 0x0003_000D;
+    mbox_buf[3] = 4;
+    mbox_buf[4] = 4;
+    mbox_buf[5] = handle;
+    mbox_buf[6] = 0;
+    if (!callProp(7)) return 0;
+    return mbox_buf[5];
+}
+
 // ============================================================================
 // BCM283x Hardware Video Scaler (HVS) Raster-Beam VSync + PixelValve2 + AMD FreeSync Lab
 // ============================================================================

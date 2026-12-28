@@ -48,6 +48,7 @@ pub const AppChoice = enum {
     launch_nexus7,
     launch_js_nexus7,
     launch_rex_demo,
+    launch_v3d_demo,
     launch_testcard,
     reboot_rover,
 };
@@ -331,14 +332,14 @@ pub const Desktop = struct {
         x1: i32,
     };
 
-    fn computeTopBar(vis_x0: i32) [8]TopItem {
-        const labels = [8][]const u8{ "REMOX 2.0", "Deck", "Monitor", "Notepad", "Calib", "Nexus 7", "JS N7", "REX-EBT" };
-        var out: [8]TopItem = undefined;
+    fn computeTopBar(vis_x0: i32) [9]TopItem {
+        const labels = [9][]const u8{ "REMOX 2.0", "Deck", "Monitor", "Notepad", "Calib", "Nexus 7", "JS N7", "RPL", "V3D 3D" };
+        var out: [9]TopItem = undefined;
         var cx: i32 = vis_x0 + sc(38);
         for (labels, 0..) |lbl, i| {
             const w = measureProp(lbl, 18.0);
             out[i] = .{ .label = lbl, .x0 = cx, .x1 = cx + w };
-            cx += w + sc(30);
+            cx += w + sc(26);
         }
         return out;
     }
@@ -1054,6 +1055,8 @@ pub const Desktop = struct {
                     return .launch_js_nexus7;
                 } else if (mx >= top_items[7].x0 - sc(16) and mx < top_items[7].x1 + sc(16)) {
                     return .launch_rex_demo;
+                } else if (mx >= top_items[8].x0 - sc(16) and mx < top_items[8].x1 + sc(16)) {
+                    return .launch_v3d_demo;
                 }
                 return .none;
             }

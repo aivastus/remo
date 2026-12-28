@@ -17,13 +17,14 @@ const sched = @import("sched.zig");
 const app_loader = @import("app_loader.zig");
 const js_runtime = @import("js_runtime.zig");
 const rex_lang = @import("rex_lang.zig");
+const v3d = @import("v3d.zig");
 const n7_assets = @import("n7_assets");
 const emmc = @import("emmc.zig");
 const fat32 = @import("fat32.zig");
 const remoxfs = @import("remoxfs.zig");
 const multikernel = @import("multikernel.zig");
 
-const OsMode = enum { desktop, nexus7, js_nexus7, rex_demo, testcard };
+const OsMode = enum { desktop, nexus7, js_nexus7, rex_demo, v3d_demo, testcard };
 
 // Static in-place Nexus 7 engine & 4:3 480x360 render buffer (zero heap!)
 var demo_engine: engine.DemoEngine = undefined;
@@ -138,6 +139,7 @@ noinline fn runOsModeLoop(initial: OsMode) noreturn {
             .nexus7 => runNexus7Loop(&g_cal, &g_stats),
             .js_nexus7 => runJsNexus7Loop(&g_cal, &g_stats),
             .rex_demo => runRexDemoLoop(&g_cal, &g_stats),
+            .v3d_demo => runV3dDemoLoop(&g_cal, &g_stats),
         };
     }
 }
@@ -519,6 +521,7 @@ noinline fn runDesktopLoop(
                 .launch_nexus7 => return .nexus7,
                 .launch_js_nexus7 => return .js_nexus7,
                 .launch_rex_demo => return .rex_demo,
+                .launch_v3d_demo => return .v3d_demo,
                 .launch_testcard => return .testcard,
                 .reboot_rover => doReboot(),
             }
@@ -535,6 +538,7 @@ noinline fn runDesktopLoop(
                 2 => return .testcard,
                 3 => return .js_nexus7,
                 4 => return .rex_demo,
+                5 => return .v3d_demo,
                 else => {},
             },
             .set_testcard => |on| if (on) return .testcard,
@@ -1202,6 +1206,130 @@ noinline fn runRexDemoLoop(cal: *testcard.CalibRect, stats: *net_mod.LiveStats) 
                     return .testcard;
                 },
                 3 => return .js_nexus7,
+                5 => return .v3d_demo,
+                else => {},
+            },
+            .reboot => doReboot(),
+            .exec_hotload => |sz| doHotload(sz),
+            else => {},
+        }
+
+        fps_frames += 1;
+        const now_fps = hw.nowUs();
+        const win_dt = now_fps -% fps_window_us;
+        if (win_dt >= 1_000_000) {
+            stats.fps_x10 = @intCast((@as(u64, fps_frames) * 10_000_000) / win_dt);
+            fps_frames = 0;
+            fps_window_us = now_fps;
+        }
+    }
+}
+
+/// Mode 6: Bare-Metal VideoCore IV 12-QPU Hardware 3D Engine (1920x1080 @ 60 FPS, zero OpenGL!)
+noinline fn runV3dDemoLoop(cal: *testcard.CalibRect, stats: *net_mod.LiveStats) OsMode {
+    if (!v3d.info.available and !v3d.init()) {
+        log_mod.logFmt("V3D 3D unavailable on this board (IDENT0=0x{X:0>8})", .{v3d.info.ident0});
+        return .desktop;
+    }
+
+    const fb = mailbox.initFramebufferPages(1920, 1080, 2);
+    if (!fb.ok) return .desktop;
+    const pitch_u32: usize = @as(usize, fb.pitch) / 4;
+    const double_buf = (fb.virt_height >= fb.height * 2);
+    var cur_page: u32 = 0;
+
+    setCore2AudioMode(2);
+    demo_engine.initInPlace();
+    setCore2AudioMode(1);
+
+    stats.testcard_on = false;
+    stats.wide_on = true;
+    stats.hud_on = true;
+    stats.stage_label = "V3D 12-QPU Hardware 3D (1920x1080)";
+    log_mod.logFmt("Launched V3D 12-QPU Hardware 3D @ 1920x1080 (zero OpenGL, pure QPU shader!)", .{});
+
+    var angle: f32 = 0.0;
+    var fps_window_us: u64 = hw.nowUs();
+    var fps_frames: u32 = 0;
+    var exit_taps: u8 = 0;
+    var last_tap_us: u64 = 0;
+    var both_btns_down = false;
+    var hud_buf: [140]u8 = undefined;
+
+    while (true) {
+        multikernel.beat(0);
+
+        const draw_page: u32 = if (double_buf) (1 - cur_page) else 0;
+        const page_bus: u32 = fb.bus_addr + draw_page * fb.height * fb.pitch;
+        const page_arm: usize = fb.arm_addr + @as(usize, draw_page) * @as(usize, fb.height) * @as(usize, fb.pitch);
+
+        const ok = v3d.renderHardware3DFrame(page_bus, fb.width, fb.height, angle);
+        stats.ren_us = v3d.info.last_bin_us + v3d.info.last_ren_us;
+
+        if (stats.hud_on) {
+            const dst: [*]u32 = @ptrFromInt(page_arm);
+            const htxt = std.fmt.bufPrint(&hud_buf, "V3D {d}-QPU HARDWARE 3D  |  1920x1080 @ {d}.{d} FPS  |  GPU={d}.{d}ms (bin={d}us ren={d}us)  |  {d} TRIS  |  5xESC", .{
+                v3d.info.total_qpus,
+                stats.fps_x10 / 10,
+                stats.fps_x10 % 10,
+                stats.ren_us / 1000,
+                (stats.ren_us % 1000) / 100,
+                v3d.info.last_bin_us,
+                v3d.info.last_ren_us,
+                v3d.info.last_tris,
+            }) catch hud_buf[0..0];
+            vector.drawTextProp(dst, pitch_u32, fb.width, fb.height, cal.left + 26, cal.top + 22, htxt, if (ok) 0xFFEB_EBEB else 0xFFE0_4828, 17.0, 1.6);
+        }
+        hw.dsb();
+        _ = mailbox.waitVSync();
+        if (double_buf) {
+            cur_page = draw_page;
+            _ = mailbox.setVirtualOffset(0, cur_page * fb.height);
+        }
+        syncFbStats(stats, fb, cur_page);
+        angle += 0.025;
+
+        const now_p = hw.nowUs();
+        if (exit_taps > 0 and (now_p -% last_tap_us) > 2_500_000) exit_taps = 0;
+        const hid = net_stack.eth.pollHid();
+        if (hid.has_event) {
+            const both_now = (hid.mouse_buttons & 3) == 3;
+            if (both_now and !both_btns_down) {
+                exit_taps += 1;
+                last_tap_us = now_p;
+                if (exit_taps >= 5) {
+                    setCore2AudioMode(0);
+                    return .desktop;
+                }
+            }
+            both_btns_down = both_now;
+            if (hid.key_pressed == 0x29) {
+                exit_taps += 1;
+                last_tap_us = now_p;
+                if (exit_taps >= 5) {
+                    setCore2AudioMode(0);
+                    return .desktop;
+                }
+            } else if (hid.key_pressed == 0x0B) {
+                stats.hud_on = !stats.hud_on;
+            }
+        }
+
+        const act = net_stack.poll(stats);
+        switch (act) {
+            .none => {},
+            .set_app => |m| switch (m) {
+                0 => {
+                    setCore2AudioMode(0);
+                    return .desktop;
+                },
+                1 => return .nexus7,
+                2 => {
+                    setCore2AudioMode(0);
+                    return .testcard;
+                },
+                3 => return .js_nexus7,
+                4 => return .rex_demo,
                 else => {},
             },
             .reboot => doReboot(),
@@ -1345,6 +1473,12 @@ export fn kernelMain(r0: u32, r1: u32, r2: u32, boot_cpsr: u32) callconv(.c) nor
         }
         // Enable Core 2 Real-Time 44.1kHz Audio DSP!
         sched.core2_audio_pump = core2AudioPump;
+        // Wake up Broadcom VideoCore IV 12-QPU 3D GPU silicon (0x3FC0_0000)!
+        if (v3d.init()) {
+            con.printLine(0xFF6D_A37E, 1, "V3D GPU  : VideoCore IV {d} QPUs ({d} SIMD lanes) @ {d}MHz READY!", .{
+                v3d.info.total_qpus, v3d.info.total_qpus * 16, v3d.info.v3d_hz / 1_000_000,
+            });
+        }
     }
 
     var stats: net_mod.LiveStats = .{
