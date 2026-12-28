@@ -75,6 +75,46 @@ var dma_cbs: [NUM_CHUNKS]DmaControlBlock align(32) linksection(".dma_uncached") 
 var dma_bufs: [NUM_CHUNKS][WORDS_PER_CHUNK]u32 align(32) linksection(".dma_uncached") = undefined;
 var pcm_scratch: [WORDS_PER_CHUNK]i16 = undefined;
 
+// Lock-free SPSC 44.1 kHz Stereo PCM Tap Ring for Core 3 Live HLS AAC-LC Audio Streaming!
+// 16384 stereo frames (~371 ms buffer, 64 KB total). Core 2/0 writes in fillChunkFromPcm; Core 3 reads 1024-sample AAC frames.
+const TAP_FRAMES: usize = 16384;
+const TAP_MASK: usize = TAP_FRAMES - 1;
+var tap_l: [TAP_FRAMES]i16 align(32) = @splat(0);
+var tap_r: [TAP_FRAMES]i16 align(32) = @splat(0);
+var tap_wr: u32 align(32) = 0;
+var tap_rd: u32 align(32) = 0;
+
+/// Pop 1024 stereo 44.1 kHz PCM frames from the live HDMI audio tap (Core 3 consumer).
+/// Returns true if real audio samples were available; fills clean silence if HDMI audio is paused/idle.
+pub fn popTapStereo1024(out_l: *[1024]i16, out_r: *[1024]i16) bool {
+    const wr = @atomicLoad(u32, &tap_wr, .acquire);
+    var rd = @atomicLoad(u32, &tap_rd, .monotonic);
+    var avail = wr -% rd;
+    // Keep a ~140 ms cushion (6144 frames > one 105ms video burst!) so zero silence dropouts occur!
+    if (avail > 12288) {
+        rd = wr -% 6144;
+        avail = 6144;
+    }
+    if (avail < 1024) {
+        @memset(out_l, 0);
+        @memset(out_r, 0);
+        return false;
+    }
+    for (0..1024) |i| {
+        const idx: usize = @intCast((rd +% @as(u32, @intCast(i))) & TAP_MASK);
+        out_l[i] = tap_l[idx];
+        out_r[i] = tap_r[idx];
+    }
+    @atomicStore(u32, &tap_rd, rd +% 1024, .release);
+    return true;
+}
+
+pub fn tapAvailFrames() u32 {
+    const wr = @atomicLoad(u32, &tap_wr, .acquire);
+    const rd = @atomicLoad(u32, &tap_rd, .monotonic);
+    return wr -% rd;
+}
+
 pub const Status = enum {
     not_initialized,
     no_hdmi_packet_ram,
@@ -238,16 +278,21 @@ pub const HdmiAudio = struct {
 
     fn fillChunkFromPcm(self: *HdmiAudio, chunk_idx: usize, pcm: []const i16) void {
         const dst = &dma_bufs[chunk_idx];
+        const base_wr = @atomicLoad(u32, &tap_wr, .monotonic);
         var f: usize = 0;
         while (f < FRAMES_PER_CHUNK) : (f += 1) {
             const left = pcm[f * 2];
             const right = pcm[f * 2 + 1];
+            const tidx: usize = @intCast((base_wr +% @as(u32, @intCast(f))) & TAP_MASK);
+            tap_l[tidx] = left;
+            tap_r[tidx] = right;
             const idx = self.iec_frame;
             dst[f * 2] = encodeIec958(left, idx, true);
             dst[f * 2 + 1] = encodeIec958(right, idx, false);
             self.iec_frame = if (idx + 1 == IEC958_FRAMES_PER_BLOCK) 0 else idx + 1;
         }
         hw.dsb();
+        @atomicStore(u32, &tap_wr, base_wr +% @as(u32, FRAMES_PER_CHUNK), .release);
         self.diag.chunks_filled +%= 1;
     }
 

@@ -6,17 +6,20 @@
 const std = @import("std");
 const hw = @import("hw.zig");
 const vchiq = @import("vchiq.zig");
+const hdmi_audio = @import("hdmi_audio.zig");
+const aac = @import("aac.zig");
 
 // 12 Rolling 384 KB HLS MPEG-TS segments in untouched high cached RAM (160..164.5 MB, 4.5 MB total!)
 // 10-segment live sliding window (~11s) + #EXT-X-START:-3.5s jitter buffer -> silky-smooth QuickTime & Safari!
 const HLS_RAM_BASE: usize = 0x0A00_0000;
 pub const HLS_NUM_SEGS: usize = 12;
-pub const HLS_SEG_CAP: usize = 384 * 1024; // 384 KB per ~1.1s 1080p H.264 segment (typical size: 40..160 KB)
+pub const HLS_SEG_CAP: usize = 384 * 1024; // 384 KB per ~1.1s 1080p H.264 + AAC-LC segment
 const TS_PKT: usize = 188;
 
 const PID_PAT: u16 = 0x0000;
 const PID_PMT: u16 = 0x1000;
 const PID_VID: u16 = 0x0100;
+const PID_AUD: u16 = 0x0101;
 
 pub const SegMeta = struct {
     seq: u32 = 0, // Monotonic HLS media sequence (1, 2, 3, ...)
@@ -38,9 +41,18 @@ var cur_frames: u32 = 0;
 var cc_pat: u4 = 0;
 var cc_pmt: u4 = 0;
 var cc_vid: u4 = 0;
+var cc_aud: u4 = 0;
 var stream_epoch_us: u64 = 0;
 var last_pts_90k: u64 = 90_000; // Start at 1.0s (clean non-zero PCR/PTS for QuickTime!)
 var last_frame_us: u64 = 0;
+
+// Clean-room MPEG-4 AAC-LC 44.1 kHz Stereo encoder state (owned exclusively by Core 3!)
+var aac_enc: aac.StereoAacEncoder = .{};
+var audio_epoch_pts: u64 = 0;
+var audio_samples_emitted: u64 = 0;
+var aac_pcm_l: [1024]i16 = undefined;
+var aac_pcm_r: [1024]i16 = undefined;
+var aac_pkt_buf: [4096]u8 = undefined;
 
 pub inline fn segPtr(slot: usize) [*]u8 {
     return @ptrFromInt(HLS_RAM_BASE + (slot % HLS_NUM_SEGS) * HLS_SEG_CAP);
@@ -115,10 +127,10 @@ fn emitPmt(dst: [*]u8, pos: *usize) void {
     cc_pmt +%= 1;
 
     p[4] = 0x00; // pointer_field
-    // PMT section (21 bytes including 4B CRC)
+    // PMT section (26 bytes including 4B CRC): H.264 Video (PID 0x0100) + ADTS AAC-LC Audio (PID 0x0101)!
     p[5] = 0x02; // table_id = PMT
     p[6] = 0xB0;
-    p[7] = 0x12; // section_length = 18 (9B hdr + 5B ES + 4B CRC)
+    p[7] = 0x17; // section_length = 23 (9B hdr + 5B video ES + 5B audio ES + 4B CRC)
     p[8] = 0x00; // program_number = 1
     p[9] = 0x01;
     p[10] = 0xC1; // version=0, current_next=1
@@ -134,9 +146,15 @@ fn emitPmt(dst: [*]u8, pos: *usize) void {
     p[19] = @truncate(PID_VID & 0xFF);
     p[20] = 0xF0; // ES_info_length = 0
     p[21] = 0x00;
+    // Audio Elementary Stream: ADTS MPEG-4 AAC-LC (0x0F) on PID 0x0101
+    p[22] = 0x0F; // ISO/IEC 13818-7 ADTS AAC-LC!
+    p[23] = 0xE0 | @as(u8, @truncate((PID_AUD >> 8) & 0x1F));
+    p[24] = @truncate(PID_AUD & 0xFF);
+    p[25] = 0xF0; // ES_info_length = 0
+    p[26] = 0x00;
 
-    const crc = mpeg2Crc32(p[5..22]);
-    std.mem.writeInt(u32, p[22..26], crc, .big);
+    const crc = mpeg2Crc32(p[5..27]);
+    std.mem.writeInt(u32, p[27..31], crc, .big);
     pos.* += TS_PKT;
 }
 
@@ -260,6 +278,90 @@ fn emitVideoFrameTs(dst: [*]u8, pos: *usize, h264: []const u8, is_key: bool, pts
     }
 }
 
+/// Emit one complete ADTS MPEG-4 AAC-LC audio frame (1024 stereo samples @ 44.1 kHz) as PES + MPEG-TS on PID 0x0101!
+fn emitAudioFrameTs(dst: [*]u8, pos: *usize, adts: []const u8, pts: u64) void {
+    if (adts.len == 0) return;
+    var pes_hdr: [14]u8 = undefined;
+    pes_hdr[0] = 0x00;
+    pes_hdr[1] = 0x00;
+    pes_hdr[2] = 0x01;
+    pes_hdr[3] = 0xC0; // Audio stream 0
+    const pes_len: u16 = @intCast(@min(8 + adts.len, 0xFFFF));
+    std.mem.writeInt(u16, pes_hdr[4..6], pes_len, .big);
+    pes_hdr[6] = 0x80; // Marker '10'
+    pes_hdr[7] = 0x80; // PTS present
+    pes_hdr[8] = 0x05; // Header data length = 5
+    writePts(pes_hdr[9..14], pts);
+
+    const total_es = pes_hdr.len + adts.len;
+    var off: usize = 0;
+    var first = true;
+
+    while (off < total_es) {
+        if (pos.* + TS_PKT > HLS_SEG_CAP) return;
+        const p = dst + pos.*;
+        const rem = total_es - off;
+
+        p[0] = 0x47;
+        p[1] = (if (first) @as(u8, 0x40) else @as(u8, 0x00)) | @as(u8, @truncate((PID_AUD >> 8) & 0x1F));
+        p[2] = @truncate(PID_AUD & 0xFF);
+
+        var pay_off: usize = 4;
+        var pay_len: usize = 184;
+        if (rem < 184) {
+            p[3] = 0x30 | @as(u8, cc_aud);
+            cc_aud +%= 1;
+            const af_total = 184 - rem;
+            p[4] = @intCast(af_total - 1);
+            if (af_total >= 2) {
+                p[5] = 0x00;
+                if (af_total > 2) @memset(p[6 .. 4 + af_total], 0xFF);
+            }
+            pay_off = 4 + af_total;
+            pay_len = rem;
+        } else {
+            p[3] = 0x10 | @as(u8, cc_aud);
+            cc_aud +%= 1;
+        }
+
+        var copied: usize = 0;
+        while (copied < pay_len) {
+            const cur = off + copied;
+            if (cur < pes_hdr.len) {
+                const take = @min(pay_len - copied, pes_hdr.len - cur);
+                @memcpy(p[pay_off + copied .. pay_off + copied + take], pes_hdr[cur .. cur + take]);
+                copied += take;
+            } else {
+                const a_off = cur - pes_hdr.len;
+                const take = @min(pay_len - copied, adts.len - a_off);
+                @memcpy(p[pay_off + copied .. pay_off + copied + take], adts[a_off .. a_off + take]);
+                copied += take;
+            }
+        }
+        off += pay_len;
+        pos.* += TS_PKT;
+        first = false;
+    }
+}
+
+/// Encode & interleave 44.1 kHz Stereo AAC-LC frames from the live HDMI PCM tap up to `limit_pts`!
+/// Uses exact rational PTS = audio_epoch_pts + (samples * 90000) / 44100 -> ZERO A/V drift forever!
+/// Avoids silence dropouts when HDMI DMA chunks arrive slightly after a video frame boundary.
+fn drainAudioUpTo(dst: [*]u8, pos: *usize, limit_pts: u64, force_flush: bool) void {
+    if (audio_epoch_pts == 0) return;
+    var guard: u32 = 0;
+    while (guard < 16) : (guard += 1) {
+        const aud_pts: u64 = audio_epoch_pts + (audio_samples_emitted * 90_000) / aac.SAMPLE_RATE;
+        if (aud_pts >= limit_pts) break;
+        // If we haven't fallen > 180ms behind and HDMI tap is momentarily < 1024 frames, wait for next tick (zero clicks!)
+        if (!force_flush and hdmi_audio.tapAvailFrames() < 1024 and (limit_pts -% aud_pts) < 16_200) break;
+        _ = hdmi_audio.popTapStereo1024(&aac_pcm_l, &aac_pcm_r);
+        const adts = aac_enc.encodeFrame(&aac_pcm_l, &aac_pcm_r, &aac_pkt_buf);
+        emitAudioFrameTs(dst, pos, adts, aud_pts);
+        audio_samples_emitted += aac.FRAME_SAMPLES;
+    }
+}
+
 /// Returns true when Core 3 should force an IDR keyframe to start a fresh ~1.0s HLS segment!
 pub fn shouldForceKeyframe() bool {
     if (cur_frames == 0) return true;
@@ -278,11 +380,17 @@ pub fn pushH264Frame(h264: []const u8, flags: u32) void {
     if (stream_epoch_us == 0) {
         stream_epoch_us = now;
         last_pts_90k = 90_000;
+        audio_epoch_pts = 0;
+        audio_samples_emitted = 0;
+        aac_enc.reset();
     } else if (last_frame_us != 0 and (now -% last_frame_us) > 3_000_000) {
         // Stream was idle >3s (no clients connected): re-anchor epoch seamlessly with zero PTS jump!
         const target_pts: u64 = last_pts_90k + 9_000;
         const virt_us: u64 = ((target_pts -% 90_000) * 100) / 9;
         stream_epoch_us = now -% virt_us;
+        audio_epoch_pts = 0;
+        audio_samples_emitted = 0;
+        aac_enc.reset();
         cur_frames = 0;
         cur_len = 0;
     }
@@ -294,9 +402,11 @@ pub fn pushH264Frame(h264: []const u8, flags: u32) void {
     last_pts_90k = frame_pts;
     last_frame_us = now;
 
-    // If we already have frames in the active segment and hit a new Keyframe (after >= 750ms), publish gaplessly!
+    // If we already have frames in the active segment and hit a new Keyframe (after >= 750ms),
+    // drain the remaining AAC-LC stereo audio up to `frame_pts` BEFORE publishing for gapless A/V!
     const seg_elapsed: u64 = now -% cur_start_us;
     if (cur_frames > 0 and is_key and (seg_elapsed >= 750_000 or cur_len + h264.len + 4096 >= HLS_SEG_CAP)) {
+        drainAudioUpTo(segPtr(cur_slot), &cur_len, frame_pts, false);
         publishActiveSegment(frame_pts);
     }
 
@@ -305,6 +415,10 @@ pub fn pushH264Frame(h264: []const u8, flags: u32) void {
         if (!is_key) return; // Wait for IDR keyframe so QuickTime NEVER sees an un-decodable start!
         cur_start_us = now;
         cur_start_pts = frame_pts;
+        if (audio_epoch_pts == 0) {
+            audio_epoch_pts = frame_pts;
+            audio_samples_emitted = 0;
+        }
         cur_len = 0;
         const dst = segPtr(cur_slot);
         emitPat(dst, &cur_len);
@@ -313,10 +427,13 @@ pub fn pushH264Frame(h264: []const u8, flags: u32) void {
 
     const dst = segPtr(cur_slot);
     emitVideoFrameTs(dst, &cur_len, h264, is_key, frame_pts);
+    // Interleave synchronized 44.1 kHz Stereo AAC-LC audio right alongside the video frame!
+    drainAudioUpTo(dst, &cur_len, frame_pts + 2090, false);
     cur_frames += 1;
 
     // Fast cold-start bootstrap: publish first segment quickly after 5 frames (~0.5s) so QuickTime starts ASAP!
     if (@atomicLoad(u32, &published_seq, .acquire) == 0 and cur_frames >= 5) {
+        drainAudioUpTo(dst, &cur_len, frame_pts + 9_000, true);
         publishActiveSegment(frame_pts + 9_000);
     }
 }
