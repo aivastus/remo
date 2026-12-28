@@ -87,7 +87,7 @@ const KernelSpec = struct {
 };
 
 fn addRpiKernel(b: *std.Build, spec: KernelSpec) std.Build.LazyPath {
-    const corridor = spec.is_armv7 and (b.option(bool, "corridor", "Include local zig-out/corridor.bin geometry") orelse false);
+    const corridor = spec.is_armv7 and (b.option(bool, "corridor", "Build the P2D3 corridor from the sibling working tree") orelse false);
     const cfg_opts = b.addOptions();
     cfg_opts.addOption(bool, "corridor", corridor);
     cfg_opts.addOption([]const u8, "kernel_name", spec.name);
@@ -109,7 +109,18 @@ fn addRpiKernel(b: *std.Build, spec: KernelSpec) std.Build.LazyPath {
         .stack_protector = false,
         .sanitize_c = .off,
     });
-    if (corridor) kernel_mod.addAnonymousImport("corridor.bin", .{ .root_source_file = b.path("zig-out/corridor.bin") });
+    if (corridor) {
+        const root = b.option([]const u8, "p2d3", "Path to the P2D3 working tree") orelse "../p2d3";
+        const scene = b.createModule(.{
+            .root_source_file = .{ .cwd_relative = b.pathJoin(&.{ root, "src/corridor.zig" }) },
+            .target = spec.target,
+            .optimize = spec.optimize,
+        });
+        scene.addAnonymousImport("corridor.bin", .{
+            .root_source_file = .{ .cwd_relative = b.pathJoin(&.{ root, "zig-out/corridor.bin" }) },
+        });
+        kernel_mod.addImport("p2d3", scene);
+    }
     kernel_mod.addAssemblyFile(b.path(spec.start_asm));
 
     // Embed Fabrice Bellard's QuickJS ES2023 engine into ARMv7 REMOX (zero Linux, zero glibc!)

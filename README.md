@@ -39,9 +39,9 @@ A zero-Linux, zero-libc, zero-OpenGL, freestanding **Zig (0.17)** operating syst
 | [src/usb_eth.zig](src/usb_eth.zig) & [src/net.zig](src/net.zig) | DWC2 USB 2.0 Host, LAN9514 Hub, SMSC9514 Ethernet, 500 Hz Split-Transaction HID Mouse/Keyboard & REMO-NET UDP protocol |
 | [tools/remo.py](tools/remo.py) | Mars Rover CLI (`stream`, `push`, `status`, `ps`, `apps`, `install`, `run`, `sd-put`, `fs-*`, `screen`, `app`, `js`, `tune`, `trace`, `reboot`) |
 
-## DOOM 3 BFG experiment
+## Optional P2D3 renderer
 
-The [1080p60 engineering plan](docs/doom3-bfg.md) starts with a native Apple Silicon reference build, then uses recorded scenes and NVIDIA FLIP to assess VideoCore IV performance and image quality. The Pi port is proposed work.
+The [P2D3 project](https://github.com/aivastus/p2d3) contains the DOOM 3 BFG scene renderer, Mac capture tools and engineering plan. Run `tools/build-pi.sh` from the P2D3 checkout to compile it together with this working tree. A standard `zig build` has no P2D3 dependency.
 
 ## Build & Boot
 
