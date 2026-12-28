@@ -198,6 +198,7 @@ pub fn mount() bool {
     const data_sectors = vol.part_sectors -| (vol.reserved_sectors + vol.num_fats * vol.fat_size);
     vol.total_clusters = data_sectors / vol.sectors_per_cluster;
     vol.mounted = true;
+    fat_cache_lba = 0xFFFF_FFFF;
 
     log_mod.logFmt("FAT32: mounted '{s}' LBA={d} spc={d} clusters={d}", .{
         &vol.label, vol.part_lba, vol.sectors_per_cluster, vol.total_clusters,
@@ -205,14 +206,22 @@ pub fn mount() bool {
     return true;
 }
 
+var fat_cache_lba: u32 = 0xFFFF_FFFF;
+var fat_cache_buf: [512]u8 = undefined;
+
 fn readFatEntry(cluster: u32) ?u32 {
     if (cluster < 2 or cluster >= vol.total_clusters + 2) return null;
     const fat_offset: u32 = cluster * 4;
     const fat_sec = vol.fat_lba + (fat_offset / 512);
     const ent_off = fat_offset % 512;
-    var sec: [512]u8 = undefined;
-    if (!emmc.readBlock(fat_sec, &sec)) return null;
-    return std.mem.readInt(u32, sec[ent_off..][0..4], .little) & 0x0FFF_FFFF;
+    if (fat_cache_lba != fat_sec) {
+        if (!emmc.readBlock(fat_sec, &fat_cache_buf)) {
+            fat_cache_lba = 0xFFFF_FFFF;
+            return null;
+        }
+        fat_cache_lba = fat_sec;
+    }
+    return std.mem.readInt(u32, fat_cache_buf[ent_off..][0..4], .little) & 0x0FFF_FFFF;
 }
 
 fn writeFatEntry(cluster: u32, val: u32) bool {
@@ -226,6 +235,9 @@ fn writeFatEntry(cluster: u32, val: u32) bool {
     const existing = std.mem.readInt(u32, sec[ent_off..][0..4], .little);
     const updated = (existing & 0xF000_0000) | (val & 0x0FFF_FFFF);
     std.mem.writeInt(u32, sec[ent_off..][0..4], updated, .little);
+    if (fat_cache_lba == vol.fat_lba + rel_sec) {
+        @memcpy(&fat_cache_buf, &sec);
+    }
 
     var f: u32 = 0;
     while (f < vol.num_fats) : (f += 1) {
@@ -239,6 +251,9 @@ fn isEoc(val: u32) bool {
 }
 
 fn flushFatSector(rel_sec: u32, sec: *const [512]u8) bool {
+    if (fat_cache_lba == vol.fat_lba + rel_sec) {
+        @memcpy(&fat_cache_buf, sec);
+    }
     var f: u32 = 0;
     while (f < vol.num_fats) : (f += 1) {
         if (!emmc.writeBlock(vol.fat_lba + f * vol.fat_size + rel_sec, sec)) return false;
