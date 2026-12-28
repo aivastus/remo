@@ -7,10 +7,11 @@ const std = @import("std");
 const hw = @import("hw.zig");
 const vchiq = @import("vchiq.zig");
 
-// 4 Rolling 1 MB HLS MPEG-TS segments in untouched high cached RAM (160..164 MB, zero .bss bloat!)
+// 12 Rolling 384 KB HLS MPEG-TS segments in untouched high cached RAM (160..164.5 MB, 4.5 MB total!)
+// 10-segment live sliding window (~11s) + #EXT-X-START:-3.5s jitter buffer -> silky-smooth QuickTime & Safari!
 const HLS_RAM_BASE: usize = 0x0A00_0000;
-pub const HLS_NUM_SEGS: usize = 4;
-pub const HLS_SEG_CAP: usize = 1024 * 1024; // 1 MB per ~1s 1080p H.264 segment (typical size: 40..150 KB)
+pub const HLS_NUM_SEGS: usize = 12;
+pub const HLS_SEG_CAP: usize = 384 * 1024; // 384 KB per ~1.1s 1080p H.264 segment (typical size: 40..160 KB)
 const TS_PKT: usize = 188;
 
 const PID_PAT: u16 = 0x0000;
@@ -32,11 +33,13 @@ pub var seg_lock: u32 align(32) = 0;
 var cur_slot: usize = 0;
 var cur_len: usize = 0;
 var cur_start_us: u64 = 0;
+var cur_start_pts: u64 = 0;
 var cur_frames: u32 = 0;
 var cc_pat: u4 = 0;
 var cc_pmt: u4 = 0;
 var cc_vid: u4 = 0;
-var pts_90k: u64 = 90_000; // Start at 1.0s (clean non-zero PCR/PTS for QuickTime!)
+var stream_epoch_us: u64 = 0;
+var last_pts_90k: u64 = 90_000; // Start at 1.0s (clean non-zero PCR/PTS for QuickTime!)
 var last_frame_us: u64 = 0;
 
 pub inline fn segPtr(slot: usize) [*]u8 {
@@ -204,10 +207,10 @@ fn emitVideoFrameTs(dst: [*]u8, pos: *usize, h264: []const u8, is_key: bool, pts
             cc_vid +%= 1;
 
             if (rem >= max_pay_no_stuff and first) {
-                // Exact 8-byte AF (1B af_len=7 + 1B flags + 6B PCR)
+                // Exact 8-byte AF (1B af_len=7 + 1B flags + 6B PCR; PCR leads PTS by 30ms = 2700 ticks!)
                 p[4] = 7;
                 p[5] = 0x10 | (if (is_key) @as(u8, 0x40) else @as(u8, 0x00)); // PCR_flag | RAI
-                writePcr(p[6..12], pts);
+                writePcr(p[6..12], pts -| 2700);
                 pay_off = 12;
                 pay_len = 176;
             } else {
@@ -218,7 +221,7 @@ fn emitVideoFrameTs(dst: [*]u8, pos: *usize, h264: []const u8, is_key: bool, pts
                 if (af_total >= 2) {
                     if (first and af_total >= 8) {
                         p[5] = 0x10 | (if (is_key) @as(u8, 0x40) else @as(u8, 0x00));
-                        writePcr(p[6..12], pts);
+                        writePcr(p[6..12], pts -| 2700);
                         if (af_total > 8) @memset(p[12 .. 4 + af_total], 0xFF);
                     } else {
                         p[5] = if (first and is_key) 0x40 else 0x00;
@@ -257,37 +260,51 @@ fn emitVideoFrameTs(dst: [*]u8, pos: *usize, h264: []const u8, is_key: bool, pts
     }
 }
 
-/// Returns true when Core 3 should force an IDR keyframe to start a fresh ~1.2s HLS segment!
+/// Returns true when Core 3 should force an IDR keyframe to start a fresh ~1.0s HLS segment!
 pub fn shouldForceKeyframe() bool {
     if (cur_frames == 0) return true;
-    const elapsed_us = hw.nowUs() -% cur_start_us;
-    if (elapsed_us >= 1_200_000) return true; // ~1.2s target segment duration for snappy live QuickTime/Safari!
+    const elapsed_us: u64 = hw.nowUs() -% cur_start_us;
+    if (elapsed_us >= 950_000) return true; // ~1.0s segment -> exact 1.0x real-time QuickTime & Safari playback!
     if (cur_len + 160_000 >= HLS_SEG_CAP) return true;
     return false;
 }
 
 /// Called on Core 3 right after VideoCore IV produces a live H.264 Annex-B frame!
 pub fn pushH264Frame(h264: []const u8, flags: u32) void {
-    const now = hw.nowUs();
+    const now: u64 = hw.nowUs();
     const is_key = (flags & vchiq.BUF_FLAG_KEYFRAME) != 0;
 
-    // Advance monotonic 90 kHz PTS by actual elapsed microseconds (clamped 16ms..500ms)
-    if (last_frame_us != 0) {
-        const dt_us = @min(@max(now -% last_frame_us, 16_000), 500_000);
-        pts_90k += (dt_us * 9) / 100;
+    // Crystal-locked 90 kHz wall-clock PTS (explicit u64 math — ZERO u19 narrowing wrap & ZERO drift!)
+    if (stream_epoch_us == 0) {
+        stream_epoch_us = now;
+        last_pts_90k = 90_000;
+    } else if (last_frame_us != 0 and (now -% last_frame_us) > 3_000_000) {
+        // Stream was idle >3s (no clients connected): re-anchor epoch seamlessly with zero PTS jump!
+        const target_pts: u64 = last_pts_90k + 9_000;
+        const virt_us: u64 = ((target_pts -% 90_000) * 100) / 9;
+        stream_epoch_us = now -% virt_us;
+        cur_frames = 0;
+        cur_len = 0;
     }
+    const elapsed_stream_us: u64 = now -% stream_epoch_us;
+    var frame_pts: u64 = 90_000 + (elapsed_stream_us * 9) / 100;
+    if (last_frame_us != 0 and frame_pts <= last_pts_90k) {
+        frame_pts = last_pts_90k + 900; // Strictly monotonic (>= 10ms)
+    }
+    last_pts_90k = frame_pts;
     last_frame_us = now;
 
-    // If we already have frames in the active segment and hit a new Keyframe (after >= 700ms), publish!
-    const seg_elapsed = now -% cur_start_us;
-    if (cur_frames > 0 and is_key and (seg_elapsed >= 700_000 or cur_len + h264.len + 4096 >= HLS_SEG_CAP)) {
-        publishActiveSegment(now);
+    // If we already have frames in the active segment and hit a new Keyframe (after >= 750ms), publish gaplessly!
+    const seg_elapsed: u64 = now -% cur_start_us;
+    if (cur_frames > 0 and is_key and (seg_elapsed >= 750_000 or cur_len + h264.len + 4096 >= HLS_SEG_CAP)) {
+        publishActiveSegment(frame_pts);
     }
 
     // Start a fresh segment (always begins on a Keyframe with PAT + PMT!)
     if (cur_frames == 0) {
         if (!is_key) return; // Wait for IDR keyframe so QuickTime NEVER sees an un-decodable start!
         cur_start_us = now;
+        cur_start_pts = frame_pts;
         cur_len = 0;
         const dst = segPtr(cur_slot);
         emitPat(dst, &cur_len);
@@ -295,18 +312,21 @@ pub fn pushH264Frame(h264: []const u8, flags: u32) void {
     }
 
     const dst = segPtr(cur_slot);
-    emitVideoFrameTs(dst, &cur_len, h264, is_key, pts_90k);
+    emitVideoFrameTs(dst, &cur_len, h264, is_key, frame_pts);
     cur_frames += 1;
 
-    // Fast cold-start bootstrap: publish the very first segment quickly (after 4 frames) so QuickTime starts in <1s!
-    if (@atomicLoad(u32, &published_seq, .acquire) == 0 and cur_frames >= 4) {
-        publishActiveSegment(now);
+    // Fast cold-start bootstrap: publish first segment quickly after 5 frames (~0.5s) so QuickTime starts ASAP!
+    if (@atomicLoad(u32, &published_seq, .acquire) == 0 and cur_frames >= 5) {
+        publishActiveSegment(frame_pts + 9_000);
     }
 }
 
-fn publishActiveSegment(now: u64) void {
+fn publishActiveSegment(end_pts: u64) void {
     if (cur_len == 0) return;
-    const dur_ms: u32 = @intCast(@min(@max((now -% cur_start_us) / 1000, 500), 4000));
+    // Exact gapless PTS-derived duration (next_seg_start_pts - cur_start_pts) so #EXTINF == real wall clock!
+    const pts_span: u64 = end_pts -% cur_start_pts;
+    const raw_ms: u64 = pts_span / 90;
+    const dur_ms: u32 = @intCast(@min(@max(raw_ms, @as(u64, 400)), @as(u64, 4000)));
     hw.dsb();
 
     lockMeta();
@@ -337,23 +357,27 @@ pub fn getSegmentSlice(seq: u32) ?[]const u8 {
     return null;
 }
 
-/// Format a spec-compliant Apple HLS RFC 8216 live playlist (`#EXTM3U`) for QuickTime Player & Safari!
+/// Format a spec-compliant Apple HLS RFC 8216 live sliding-window playlist (`#EXTM3U`) for QuickTime Player & Safari!
+/// Omitting `#EXT-X-ENDLIST` explicitly marks the stream as LIVE (unbounded, no future data exists yet).
+/// `#EXT-X-START:TIME-OFFSET=-3.5` sets an automatic 3.5s live-edge jitter buffer to absorb Wi-Fi/encode variance!
 pub fn formatPlaylist(out: []u8) []const u8 {
     lockMeta();
     const snap: [HLS_NUM_SEGS]SegMeta = segs;
     const latest = @atomicLoad(u32, &published_seq, .acquire);
     unlockMeta();
 
-    // Collect up to 3 most recent contiguous ready segments (sorted ascending by seq)
-    var ordered: [3]SegMeta = undefined;
+    // Collect up to 10 most recent contiguous ready segments (~11s live sliding window, 2 spare slots for writers!)
+    var ordered: [10]SegMeta = undefined;
     var count: usize = 0;
+    var max_dur_ms: u32 = 1000;
     if (latest > 0) {
-        const first_seq: u32 = if (latest > 3) latest - 2 else 1;
+        const first_seq: u32 = if (latest > 10) latest - 9 else 1;
         var s: u32 = first_seq;
-        while (s <= latest and count < 3) : (s += 1) {
+        while (s <= latest and count < 10) : (s += 1) {
             for (snap) |m| {
                 if (m.ready and m.seq == s and m.len > 0) {
                     ordered[count] = m;
+                    if (m.dur_ms > max_dur_ms) max_dur_ms = m.dur_ms;
                     count += 1;
                     break;
                 }
@@ -361,15 +385,19 @@ pub fn formatPlaylist(out: []u8) []const u8 {
         }
     }
 
+    // Steady TARGETDURATION >= 2 so RFC 8216 round(EXTINF) <= TARGETDURATION never fluctuates!
+    const target_dur: u32 = @max((max_dur_ms + 500) / 1000, 2);
     var pos: usize = 0;
     const media_seq: u32 = if (count > 0) ordered[0].seq else 1;
     const hdr = std.fmt.bufPrint(
         out[pos..],
         "#EXTM3U\n" ++
             "#EXT-X-VERSION:3\n" ++
-            "#EXT-X-TARGETDURATION:3\n" ++
-            "#EXT-X-MEDIA-SEQUENCE:{d}\n",
-        .{media_seq},
+            "#EXT-X-INDEPENDENT-SEGMENTS\n" ++
+            "#EXT-X-TARGETDURATION:{d}\n" ++
+            "#EXT-X-MEDIA-SEQUENCE:{d}\n" ++
+            "#EXT-X-START:TIME-OFFSET=-3.5,PRECISE=NO\n",
+        .{ target_dur, media_seq },
     ) catch return out[0..0];
     pos += hdr.len;
 

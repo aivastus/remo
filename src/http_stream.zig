@@ -217,7 +217,7 @@ const HttpSession = struct {
     wait_start_us: u64 = 0,
     static_slice: []const u8 = &.{},
     static_off: usize = 0,
-    dyn_buf: [1024]u8 = undefined,
+    dyn_buf: [1280]u8 = undefined,
     dyn_len: usize = 0,
     dyn_off: usize = 0,
     // Segment transfer (/seg/<n>.ts)
@@ -243,7 +243,7 @@ const HttpSession = struct {
     }
 
     fn sendHlsPlaylistNow(self: *HttpSession, conn: *tcp.TcpConn) void {
-        var body_buf: [512]u8 = undefined;
+        var body_buf: [768]u8 = undefined;
         const body = hls.formatPlaylist(&body_buf);
         const resp = if (self.is_head)
             std.fmt.bufPrint(
@@ -348,7 +348,7 @@ const HttpSession = struct {
                 // 1. Apple HLS Playlist (`/live.m3u8` OR auto-detected QuickTime/VLC/ffplay hitting `/`!)
                 if (is_m3u8 or (is_root and media_client)) {
                     multikernel.touchH264Stream();
-                    if (@atomicLoad(u32, &hls.published_seq, .acquire) == 0) {
+                    if (@atomicLoad(u32, &hls.published_seq, .acquire) < 3) {
                         multikernel.requestH264Keyframe();
                         self.wait_start_us = hw.nowUs();
                         self.phase = .wait_hls_ready;
@@ -478,9 +478,9 @@ const HttpSession = struct {
                 return .none;
             },
             .wait_hls_ready => {
-                // Non-blocking wait (up to 2.5s) for Core 3 to publish HLS Segment #1 on cold start!
+                // Non-blocking wait (up to 3.5s) on cold start for Core 3 to pre-fill 3 live segments (~3s jitter buffer)!
                 multikernel.touchH264Stream();
-                if (@atomicLoad(u32, &hls.published_seq, .acquire) > 0 or (hw.nowUs() -% self.wait_start_us) > 2_500_000) {
+                if (@atomicLoad(u32, &hls.published_seq, .acquire) >= 3 or (hw.nowUs() -% self.wait_start_us) > 3_500_000) {
                     self.sendHlsPlaylistNow(conn);
                 }
                 return .none;
