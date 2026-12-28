@@ -21,16 +21,45 @@ const PID_PMT: u16 = 0x1000;
 const PID_VID: u16 = 0x0100;
 const PID_AUD: u16 = 0x0101;
 
+// Foundation-Persistent HLS Handoff Block at 0x07F0_0200 (right above VchiqHandoff @ 0x07F0_0000).
+// Survives bare-metal kernel hot-reloads intact alongside the 4.5 MB segment ring at 0x0A00_0000
+// so Apple QuickTime Player & Safari keep playing seamlessly across live kernel upgrades!
+const HLS_HANDOFF_ADDR: usize = 0x07F0_0200;
+const HLS_HANDOFF_MAGIC: u32 = 0x484C_5332; // "HLS2"
+
+const HlsHandoffSeg = extern struct {
+    seq: u32,
+    len: u32,
+    dur_ms: u32,
+    discont_seq: u32,
+    flags: u32, // bit 0 = ready, bit 1 = discont_before
+};
+
+const HlsHandoff = extern struct {
+    magic: u32,
+    published_seq: u32,
+    cur_slot: u32,
+    total_disconts: u32,
+    last_pts_90k: u64,
+    segs: [HLS_NUM_SEGS]HlsHandoffSeg,
+    checksum: u32,
+};
+
 pub const SegMeta = struct {
     seq: u32 = 0, // Monotonic HLS media sequence (1, 2, 3, ...)
     len: u32 = 0, // Exact byte length (always a multiple of 188!)
     dur_ms: u32 = 1000, // Actual segment duration in milliseconds
+    discont_seq: u32 = 0, // Cumulative discontinuities strictly before this segment
+    discont_before: bool = false, // Emit #EXT-X-DISCONTINUITY right before this segment!
     ready: bool = false,
 };
 
 pub var segs: [HLS_NUM_SEGS]SegMeta = @splat(.{});
 pub var published_seq: u32 align(32) = 0;
 pub var seg_lock: u32 align(32) = 0;
+pub var hotreload_restored: bool = false;
+var total_disconts: u32 = 0;
+var pending_discontinuity: bool = false;
 
 // Active builder state (owned exclusively by Core 3!)
 var cur_slot: usize = 0;
@@ -67,6 +96,75 @@ inline fn lockMeta() void {
 inline fn unlockMeta() void {
     hw.dsb();
     @atomicStore(u32, &seg_lock, 0, .release);
+}
+
+fn handoffChecksum(h: *const HlsHandoff) u32 {
+    var sum: u32 = h.magic ^ h.published_seq ^ (h.cur_slot << 8) ^ (h.total_disconts << 16);
+    sum ^= @as(u32, @truncate(h.last_pts_90k)) ^ @as(u32, @truncate(h.last_pts_90k >> 32));
+    for (h.segs) |s| {
+        sum = (sum *% 33) ^ s.seq ^ s.len ^ s.dur_ms ^ s.discont_seq ^ s.flags;
+    }
+    return sum ^ 0xA55A_3C19;
+}
+
+fn saveHandoff() void {
+    if (!hw.IS_ARMV7) return;
+    const dst: *volatile HlsHandoff = @ptrFromInt(HLS_HANDOFF_ADDR);
+    var h: HlsHandoff = .{
+        .magic = HLS_HANDOFF_MAGIC,
+        .published_seq = @atomicLoad(u32, &published_seq, .monotonic),
+        .cur_slot = @intCast(cur_slot % HLS_NUM_SEGS),
+        .total_disconts = total_disconts,
+        .last_pts_90k = last_pts_90k,
+        .segs = undefined,
+        .checksum = 0,
+    };
+    for (segs, 0..) |m, i| {
+        h.segs[i] = .{
+            .seq = m.seq,
+            .len = m.len,
+            .dur_ms = m.dur_ms,
+            .discont_seq = m.discont_seq,
+            .flags = (if (m.ready) @as(u32, 1) else 0) | (if (m.discont_before) @as(u32, 2) else 0),
+        };
+    }
+    h.checksum = handoffChecksum(&h);
+    dst.* = h;
+    hw.dsb();
+}
+
+/// Restore Foundation-Persistent HLS segments + monotonic MEDIA-SEQUENCE across a live kernel hot-reload!
+/// Guarantees QuickTime Player & Safari NEVER see MEDIA-SEQUENCE jump backward (zero AVKit crash!).
+pub fn initFromHandoff() bool {
+    if (!hw.IS_ARMV7) return false;
+    const src: *const volatile HlsHandoff = @ptrFromInt(HLS_HANDOFF_ADDR);
+    const h: HlsHandoff = src.*;
+    if (h.magic != HLS_HANDOFF_MAGIC or h.published_seq == 0 or h.cur_slot >= HLS_NUM_SEGS) {
+        return false;
+    }
+    if (handoffChecksum(&h) != h.checksum) return false;
+
+    lockMeta();
+    for (h.segs, 0..) |hs, i| {
+        const valid = (hs.flags & 1) != 0 and hs.seq > 0 and hs.len > 0 and hs.len <= HLS_SEG_CAP and (hs.len % TS_PKT) == 0;
+        segs[i] = .{
+            .seq = if (valid) hs.seq else 0,
+            .len = if (valid) hs.len else 0,
+            .dur_ms = if (valid and hs.dur_ms >= 200 and hs.dur_ms <= 8000) hs.dur_ms else 1000,
+            .discont_seq = hs.discont_seq,
+            .discont_before = valid and (hs.flags & 2) != 0,
+            .ready = valid,
+        };
+    }
+    @atomicStore(u32, &published_seq, h.published_seq, .release);
+    cur_slot = h.cur_slot % HLS_NUM_SEGS;
+    total_disconts = h.total_disconts;
+    // Advance 90 kHz PTS forward by +3.0s so post-reload timeline is strictly monotonic AND flagged with #EXT-X-DISCONTINUITY!
+    last_pts_90k = @max(h.last_pts_90k, 90_000) + 270_000;
+    pending_discontinuity = true;
+    hotreload_restored = true;
+    unlockMeta();
+    return true;
 }
 
 /// Standard MPEG-2 CRC32 (polynomial 0x04C11DB7, MSB-first, init 0xFFFFFFFF, no final XOR!)
@@ -379,8 +477,14 @@ pub fn pushH264Frame(h264: []const u8, flags: u32, capture_us: u64) void {
 
     // Crystal-locked 90 kHz wall-clock PTS (explicit u64 math — ZERO u19 narrowing wrap & ZERO drift!)
     if (stream_epoch_us == 0) {
-        stream_epoch_us = now;
-        last_pts_90k = 90_000;
+        if (hotreload_restored and last_pts_90k > 90_000) {
+            // Seamlessly continue forward from pre-hotload PTS!
+            const virt_us: u64 = ((last_pts_90k -% 90_000) * 100) / 9;
+            stream_epoch_us = now -% virt_us;
+        } else {
+            stream_epoch_us = now;
+            last_pts_90k = 90_000;
+        }
         audio_epoch_pts = 0;
         audio_samples_emitted = 0;
         aac_enc.reset();
@@ -432,8 +536,8 @@ pub fn pushH264Frame(h264: []const u8, flags: u32, capture_us: u64) void {
     drainAudioUpTo(dst, &cur_len, frame_pts + 2090, false);
     cur_frames += 1;
 
-    // Fast cold-start bootstrap: publish first segment quickly after 5 frames (~0.5s) so QuickTime starts ASAP!
-    if (@atomicLoad(u32, &published_seq, .acquire) == 0 and cur_frames >= 5) {
+    // Fast bootstrap: publish first segment (or first post-hotload discontinuity segment) quickly after 5 frames (~0.5s)!
+    if ((@atomicLoad(u32, &published_seq, .acquire) == 0 or pending_discontinuity) and cur_frames >= 5) {
         drainAudioUpTo(dst, &cur_len, frame_pts + 9_000, true);
         publishActiveSegment(frame_pts + 9_000);
     }
@@ -449,16 +553,25 @@ fn publishActiveSegment(end_pts: u64) void {
 
     lockMeta();
     const next_seq = @atomicLoad(u32, &published_seq, .monotonic) + 1;
+    const discont_now = pending_discontinuity;
+    const discont_before_cnt = total_disconts;
+    if (discont_now) {
+        total_disconts +%= 1;
+        pending_discontinuity = false;
+    }
     segs[cur_slot] = .{
         .seq = next_seq,
         .len = @intCast(cur_len),
         .dur_ms = dur_ms,
+        .discont_seq = discont_before_cnt,
+        .discont_before = discont_now,
         .ready = true,
     };
     @atomicStore(u32, &published_seq, next_seq, .release);
+    cur_slot = (cur_slot + 1) % HLS_NUM_SEGS;
+    saveHandoff();
     unlockMeta();
 
-    cur_slot = (cur_slot + 1) % HLS_NUM_SEGS;
     cur_len = 0;
     cur_frames = 0;
 }
@@ -507,6 +620,7 @@ pub fn formatPlaylist(out: []u8) []const u8 {
     const target_dur: u32 = @max((max_dur_ms + 500) / 1000, 2);
     var pos: usize = 0;
     const media_seq: u32 = if (count > 0) ordered[0].seq else 1;
+    const discont_seq: u32 = if (count > 0) ordered[0].discont_seq else 0;
     const hdr = std.fmt.bufPrint(
         out[pos..],
         "#EXTM3U\n" ++
@@ -514,8 +628,9 @@ pub fn formatPlaylist(out: []u8) []const u8 {
             "#EXT-X-INDEPENDENT-SEGMENTS\n" ++
             "#EXT-X-TARGETDURATION:{d}\n" ++
             "#EXT-X-MEDIA-SEQUENCE:{d}\n" ++
+            "#EXT-X-DISCONTINUITY-SEQUENCE:{d}\n" ++
             "#EXT-X-START:TIME-OFFSET=-3.5,PRECISE=NO\n",
-        .{ target_dur, media_seq },
+        .{ target_dur, media_seq, discont_seq },
     ) catch return out[0..0];
     pos += hdr.len;
 
@@ -523,11 +638,18 @@ pub fn formatPlaylist(out: []u8) []const u8 {
         const m = ordered[i];
         const sec = m.dur_ms / 1000;
         const ms = m.dur_ms % 1000;
-        const line = std.fmt.bufPrint(
-            out[pos..],
-            "#EXTINF:{d}.{d:0>3},\n/seg/{d}.ts\n",
-            .{ sec, ms, m.seq },
-        ) catch break;
+        const line = if (m.discont_before)
+            (std.fmt.bufPrint(
+                out[pos..],
+                "#EXT-X-DISCONTINUITY\n#EXTINF:{d}.{d:0>3},\n/seg/{d}.ts\n",
+                .{ sec, ms, m.seq },
+            ) catch break)
+        else
+            (std.fmt.bufPrint(
+                out[pos..],
+                "#EXTINF:{d}.{d:0>3},\n/seg/{d}.ts\n",
+                .{ sec, ms, m.seq },
+            ) catch break);
         pos += line.len;
     }
     return out[0..pos];

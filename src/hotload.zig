@@ -3,6 +3,7 @@
 const hw = @import("hw.zig");
 const mmu = @import("mmu.zig");
 const smp = @import("smp.zig");
+const hyp_el2 = @import("hyp_el2.zig");
 
 pub const STAGE_ADDR: usize = 0x0200_0000; // 32 MB mark (safe above ~10 MB kernel)
 pub const MAX_IMAGE_SIZE: usize = 12 * 1024 * 1024;
@@ -132,7 +133,15 @@ pub fn execStagedKernel(image_size: usize) noreturn {
     hw.dsb();
     hw.isb();
 
-    // 3. Disable MMU, D-cache, I-cache, Branch prediction
+    const word_count: u32 = @intCast((image_size + 3) / 4);
+
+    // If booted in real ARMv7 EL2 HYP mode (0x1A), elevate back into HYP via HVC #0xB007 so the
+    // trampoline copies & enters the new kernel's `_start` STILL IN REAL EL2 HYP MODE!
+    if (hyp_el2.isActive()) {
+        hyp_el2.execHotloadInHyp(@intCast(STAGE_ADDR), 0x0000_8000, word_count, @intCast(TRAMPOLINE_ADDR));
+    }
+
+    // 3. Fallback (SVC-only / ARMv6): Disable MMU, D-cache, I-cache, Branch prediction
     var sctlr = hw.readSctlr();
     sctlr &= ~@as(u32, (1 << 0) | (1 << 2) | (1 << 11) | (1 << 12));
     asm volatile ("mcr p15, 0, %[v], c1, c0, 0"
@@ -146,6 +155,5 @@ pub fn execStagedKernel(image_size: usize) noreturn {
     // 4. Jump to high-RAM trampoline(src=0x02000000, dst=0x00008000, words)
     const TrampFn = *const fn (u32, u32, u32) callconv(.c) noreturn;
     const tramp: TrampFn = @ptrFromInt(TRAMPOLINE_ADDR);
-    const word_count: u32 = @intCast((image_size + 3) / 4);
     tramp(@intCast(STAGE_ADDR), 0x0000_8000, word_count);
 }

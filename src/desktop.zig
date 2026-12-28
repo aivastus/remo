@@ -18,6 +18,7 @@ const app_loader = @import("app_loader.zig");
 const remoxfs = @import("remoxfs.zig");
 const multikernel = @import("multikernel.zig");
 const foundation = @import("foundation.zig");
+const hyp_el2 = @import("hyp_el2.zig");
 const log_mod = @import("log.zig");
 
 pub const DESK_W: u32 = if (hw.IS_ARMV7) 1920 else 960;
@@ -535,7 +536,19 @@ pub const Desktop = struct {
         drawProp(buf, pitch, val_x, sy, fq_s, qcol, 16.0, 1.55);
         sy += sc(32);
         drawProp(buf, pitch, lx, sy, "ISOLATION", COL_MUTED, 16.0, 1.5);
-        drawProp(buf, pitch, val_x, sy, ":  ARMv7 USR/SVC + 16 MMU DOMAINS + CNTP WCET", COL_INK, 16.0, 1.55);
+        drawProp(
+            buf,
+            pitch,
+            val_x,
+            sy,
+            if (hyp_el2.isActive())
+                ":  EL2 HYP (0x1A) + CNTHP FIQ + 16 MMU DOMAINS"
+            else
+                ":  ARMv7 USR/SVC + 16 MMU DOMAINS + CNTP WCET",
+            if (hyp_el2.isActive()) COL_SAGE else COL_INK,
+            16.0,
+            1.55,
+        );
         sy += sc(32);
         const dbg_hb = @atomicLoad(u32, &multikernel.core_ticks[3], .acquire);
         const heals = @atomicLoad(u32, &multikernel.core0_reincarnate_count, .acquire);

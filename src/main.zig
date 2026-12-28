@@ -24,6 +24,8 @@ const emmc = @import("emmc.zig");
 const fat32 = @import("fat32.zig");
 const remoxfs = @import("remoxfs.zig");
 const multikernel = @import("multikernel.zig");
+const hyp_el2 = @import("hyp_el2.zig");
+const hls = @import("hls.zig");
 
 const OsMode = enum { desktop, nexus7, js_nexus7, rex_demo, v3d_demo, testcard };
 
@@ -183,6 +185,7 @@ fn mixSilence(_: *engine.DemoEngine, out: []i16) void {
 fn doHotload(sz: usize) noreturn {
     setCore2AudioMode(2);
     multikernel.disarmCore0Watchdog();
+    vchiq.quiesceEncoder();
     hw.delayMs(25);
     audio_dev.stop();
     net_stack.eth.shutdown();
@@ -192,6 +195,7 @@ fn doHotload(sz: usize) noreturn {
 fn doReboot() noreturn {
     setCore2AudioMode(2);
     multikernel.disarmCore0Watchdog();
+    vchiq.quiesceEncoder();
     hw.delayMs(25);
     audio_dev.stop();
     net_stack.eth.shutdown();
@@ -1532,7 +1536,13 @@ export fn kernelMain(r0: u32, r1: u32, r2: u32, boot_cpsr: u32) callconv(.c) nor
     _ = mmu.enable(vc_base, vc_size);
 
     // MMU + L1/L2 caches are now active — full Normal memory semantics (unaligned/NEON safe!)
-    log_mod.logFmt("=== REMOX v2.6 - 16-CORE BARE-METAL MULTIKERNEL + V3D + VCHIQ ===", .{});
+    const hyp_ok = hyp_el2.initFromBootCpsr(boot_cpsr);
+    const hls_resumed = hls.initFromHandoff();
+    log_mod.logFmt("=== REMOX v3.1 - THE FOUNDATION (EL2 HYP={s}, HLS_CONT={s} seq={d}) ===", .{
+        if (hyp_ok) "ACTIVE" else "SVC-ONLY",
+        if (hls_resumed) "RESUMED" else "FRESH",
+        @atomicLoad(u32, &hls.published_seq, .acquire),
+    });
 
     const board_name = mailbox.decodeBoardName(board.board_rev);
     const cpu_name = hw.decodeCpuPart(midr);
@@ -1558,8 +1568,19 @@ export fn kernelMain(r0: u32, r1: u32, r2: u32, boot_cpsr: u32) callconv(.c) nor
         @intCast(@divTrunc(cal.top * @as(i32, @intCast(boot_fb.height)), @as(i32, @intCast(nat_h)))),
         @intCast(@divTrunc(cal.bottom * @as(i32, @intCast(boot_fb.height)), @as(i32, @intCast(nat_h)))),
     );
-    con.drawHeaderBar("REMOX v2.6  //  16-CORE BARE-METAL BOOT");
+    con.drawHeaderBar("REMOX v3.1  //  THE FOUNDATION (EL2 HYP) + MATRIX + SIN CITY");
     con.printLine(0xFFFF_FFFF, 1, "Hardware : {s} | {s} @ {d}MHz (CPSR=0x{X:0>8})", .{ board_name, cpu_name, arm_mhz, boot_cpsr });
+    con.printLine(
+        if (hyp_ok) 0xFF6D_A37E else 0xFFFF_9080,
+        1,
+        "EL2 HYP  : {s} | HVBAR=0x{X:0>8} | HCR=0x{X:0>8} (FMO={d})",
+        .{
+            if (hyp_ok) "ACTIVE (REAL ARMv7 HYP 0x1A + HVC + CNTHP FIQ)" else "INACTIVE (booted in SVC 0x13)",
+            hyp_el2.hyp_state.hvbar,
+            hyp_el2.hyp_state.hcr,
+            (hyp_el2.hyp_state.hcr >> 3) & 1,
+        },
+    );
     con.printLine(0xFF80_F4FF, 1, "Calib    : L={d} R={d} T={d} B={d} -> {d}x{d} OLED safe frame", .{
         cal.left, cal.right, cal.top, cal.bottom, cal.activeW(), cal.activeH(),
     });
@@ -1572,6 +1593,7 @@ export fn kernelMain(r0: u32, r1: u32, r2: u32, boot_cpsr: u32) callconv(.c) nor
     smp.installVectors();
     const cores_up = smp.bootSecondaryCores();
     smp.initCoreTimer(0);
+    _ = hyp_el2.armCnthpOnThisCore();
     smp.enableIrq();
     sched.startSystemDaemons();
     con.printLine(0xFF90_FFB0, 1, "SMP/Sched: {d}/{d} cores ONLINE | 100Hz Preemptive RR | POSIX SVC #0", .{

@@ -19,24 +19,39 @@ _start:
     cmp     r0, #0
     bne     park_core
 
-    /* If bootloader entered in HYP mode (0x1A), drop to SVC mode (0x13) */
+    /* If bootloader entered in HYP mode (0x1A = ARMv7 EL2!), install THE FOUNDATION Hypervisor
+     * (HVBAR, private banked SP_hyp, HCR.FMO=1 un-maskable EL2 FIQs) BEFORE dropping to SVC! */
     and     r0, r7, #0x1F
     cmp     r0, #0x1A
     bne     in_svc
 
-    /* Configure CNTHCTL & CNTVOFF so ARM Generic Timers work in SVC */
+    /* Assign Core 0's private banked EL2 stack (unreachable from SVC/USR!) */
+    ldr     sp, =remox_hyp_stacks_top
+
+    /* Install Foundation EL2 Hyp Vector Table into HVBAR */
+    ldr     r0, =remox_hyp_vectors
+    mcr     p15, 4, r0, c12, c0, 0  /* HVBAR */
+
+    /* Configure CNTHCTL & CNTVOFF so ARM Generic Timers work in SVC, and CNTHP stays EL2-exclusive! */
     mrc     p15, 4, r0, c14, c1, 0  /* CNTHCTL */
     orr     r0, r0, #3
     mcr     p15, 4, r0, c14, c1, 0
     mov     r0, #0
     mcrr    p15, 4, r0, r0, c14     /* CNTVOFF = 0 */
 
-    /* Allow non-secure CP10/CP11 access via HCPTR */
+    /* Ensure CNTHP timer is disabled until .bss/.dma_uncached are cleared */
     mov     r0, #0
-    mcr     p15, 4, r0, c1, c1, 2   /* HCPTR */
-    mcr     p15, 4, r0, c1, c1, 0   /* HCR */
+    mcr     p15, 4, r0, c14, c2, 1  /* CNTHP_CTL = 0 */
 
-    /* Return from HYP to SVC with IRQ/FIQ/Abort masked */
+    /* Allow non-secure CP10/CP11 access via HCPTR, and set HCR.FMO=1 (bit 3):
+     * ALL physical FIQs route directly to EL2 HYP FIQ (HVBAR+0x1C), UN-MASKABLE by SVC/USR! */
+    mov     r0, #0
+    mcr     p15, 4, r0, c1, c1, 2   /* HCPTR = 0 */
+    mov     r0, #0x08               /* HCR.FMO = 1 (Physical FIQ -> HYP EL2!) */
+    mcr     p15, 4, r0, c1, c1, 0   /* HCR */
+    isb
+
+    /* Drop HYP (EL2) -> SVC (EL1) with IRQ/FIQ/Abort masked in SVC */
     mov     r0, #0x1D3              /* SVC + A + I + F */
     msr     spsr_cxsf, r0
     adr     r0, in_svc
@@ -116,15 +131,26 @@ secondary_entry:
     cmp     r0, #0x1A
     bne     sec_in_svc
 
-    /* Drop HYP -> SVC on secondary core */
+    /* Secondary core entered in real HYP mode (0x1A = EL2!): install Foundation HVBAR + SP_hyp + HCR.FMO=1! */
+    mrc     p15, 0, r1, c0, c0, 5
+    and     r1, r1, #3              /* core_id = 1..3 */
+    ldr     r2, =remox_hyp_stacks_top
+    sub     sp, r2, r1, lsl #13     /* Private banked 8KB EL2 stack per core! */
+
+    ldr     r0, =remox_hyp_vectors
+    mcr     p15, 4, r0, c12, c0, 0  /* HVBAR */
+
     mrc     p15, 4, r0, c14, c1, 0
     orr     r0, r0, #3
     mcr     p15, 4, r0, c14, c1, 0
     mov     r0, #0
     mcrr    p15, 4, r0, r0, c14
-    mov     r0, #0
-    mcr     p15, 4, r0, c1, c1, 2
+    mcr     p15, 4, r0, c14, c2, 1  /* CNTHP_CTL = 0 until armed */
+    mcr     p15, 4, r0, c1, c1, 2   /* HCPTR = 0 */
+    mov     r0, #0x08               /* HCR.FMO = 1 (Un-maskable EL2 FIQ!) */
     mcr     p15, 4, r0, c1, c1, 0
+    isb
+
     mov     r0, #0x1D3
     msr     spsr_cxsf, r0
     adr     r0, sec_in_svc
@@ -160,6 +186,100 @@ sec_in_svc:
     mov     r0, r4
     bl      secondaryCoreMain
     b       park_core
+
+/* ============================================================================
+ * THE FOUNDATION — ARMv7 HYP (EL2) Exception Vector Table (HVBAR, 32-byte aligned!)
+ * Completely unreachable from SVC (EL1) / USR (EL0). Handles:
+ *   - 0x14: HVC #imm16 hypercalls (#0xF00D Vote, #0xF001 Attest, #0xF002 ATS1CPR, #0xF003 Arm CNTHP,
+ *           #0xB007 HYP-mode Hotload, #0xB008 Secondary HYP Park)
+ *   - 0x1C: Un-maskable CNTHP Hardware Hypervisor Timer FIQ (HCR.FMO=1 -> immune to SVC cpsid aif!)
+ * ============================================================================ */
+.section .text
+.global remox_hyp_vectors
+.balign 32
+remox_hyp_vectors:
+    b       remox_hyp_panic         /* 0x00 Unused */
+    b       remox_hyp_panic         /* 0x04 Hyp Undef */
+    b       remox_hyp_panic         /* 0x08 Unused */
+    b       remox_hyp_panic         /* 0x0C Hyp Prefetch Abort */
+    b       remox_hyp_panic         /* 0x10 Hyp Data Abort */
+    b       remox_hyp_trap_entry    /* 0x14 Hyp Trap (HVC from SVC/USR!) */
+    b       remox_hyp_fiq_entry     /* 0x18 Hyp IRQ */
+    b       remox_hyp_fiq_entry     /* 0x1C Hyp FIQ (Un-maskable CNTHP EL2 Timer!) */
+
+remox_hyp_panic:
+    /* Should never happen: safely return to guest if spurious */
+    eret
+
+remox_hyp_trap_entry:
+    /* Fast-path check for HVC #0xB007 (Core 0 HYP hotload) & HVC #0xB008 (Secondary HYP park)
+     * BEFORE touching SP_hyp, so hot-reloads preserve real HYP mode (0x1A) across kernels! */
+    push    {r4-r6}
+    mrc     p15, 4, r4, c5, c2, 0   /* r4 = HSR */
+    lsr     r5, r4, #26
+    cmp     r5, #0x12               /* EC == 0x12 (HVC from AArch32)? */
+    bne     hyp_trap_zig
+    ldr     r6, =0xFFFF
+    and     r5, r4, r6              /* r5 = HVC #imm16 */
+
+    /* HVC #0xB007: Core 0 HYP-Mode Hot-Reload (r0=stage, r1=0x8000, r2=words, r3=trampoline) */
+    ldr     r6, =0xB007
+    cmp     r5, r6
+    bne     hyp_check_park
+    pop     {r4-r6}
+    mov     r4, #0
+    mcr     p15, 4, r4, c14, c2, 1  /* Disable CNTHP EL2 timer */
+    mcr     p15, 4, r4, c1, c1, 0   /* Clear HCR (FMO=0) */
+    /* Disable SVC MMU & caches (already cleaned by Core 0!) */
+    mrc     p15, 0, r4, c1, c0, 0
+    bic     r4, r4, #0x1000
+    bic     r4, r4, #0x0800
+    bic     r4, r4, #0x0005
+    mcr     p15, 0, r4, c1, c0, 0
+    dsb     sy
+    isb     sy
+    bx      r3                      /* Jump to 0x01F00000 trampoline STILL IN HYP MODE (0x1A)! */
+
+hyp_check_park:
+    /* HVC #0xB008: Secondary Core HYP-Mode Hot-Reload Park (r0 = SMP_PARK_STUB_ADDR) */
+    ldr     r6, =0xB008
+    cmp     r5, r6
+    bne     hyp_trap_zig
+    pop     {r4-r6}
+    mov     r4, #0
+    mcr     p15, 4, r4, c14, c2, 1  /* Disable CNTHP EL2 timer */
+    mcr     p15, 4, r4, c1, c1, 0   /* Clear HCR */
+    dsb     sy
+    isb     sy
+    bx      r0                      /* Jump to 0x01F01000 park stub STILL IN HYP MODE (0x1A)! */
+
+hyp_trap_zig:
+    pop     {r4-r6}
+    push    {r1-r12, lr}
+    mrc     p15, 4, r3, c5, c2, 0   /* r3 = HSR (passed as 4th arg!) */
+    mov     r4, sp
+    bic     sp, sp, #7              /* 8-byte AAPCS stack alignment */
+    /* Call remoxHypTrapDispatch(r0, r1, r2, hsr) -> returns result in r0 */
+    bl      remoxHypTrapDispatch
+    mov     sp, r4
+    pop     {r1-r12, lr}
+    eret
+
+remox_hyp_fiq_entry:
+    /* Un-maskable EL2 Hardware CNTHP Timer FIQ! Preserves 100% of guest registers! */
+    push    {r0-r3, r12, lr}
+    mrc     p15, 0, r0, c0, c0, 5   /* r0 = core_id (0..3) */
+    and     r0, r0, #3
+    mrs     r1, ELR_hyp             /* r1 = exact interrupted guest PC! */
+    mrs     r2, spsr                /* r2 = exact interrupted guest CPSR (USR/SVC/IRQ)! */
+    mov     r3, sp
+    bic     sp, sp, #7
+    push    {r3, lr}
+    bl      remoxHypFiqHandler
+    pop     {r3, lr}
+    mov     sp, r3
+    pop     {r0-r3, r12, lr}
+    eret
 
 /* ============================================================================
  * REMOX ARMv7 Exception Vector Table (loaded into VBAR, 32-byte aligned)
@@ -401,6 +521,13 @@ smp_park_stub_start:
     isb     sy
     bx      r0                      /* Jump into new kernel's secondary_entry! */
 smp_park_stub_end:
+
+/* Dedicated per-core private EL2 HYP stacks (4 x 8KB in uncached coherent RAM — zero cache conflict!) */
+.section .dma_uncached, "aw", %nobits
+.balign 64
+remox_hyp_stacks:
+    .space  4 * 8192
+remox_hyp_stacks_top:
 
 /* Dedicated per-core IRQ stacks (4 x 4KB) and secondary bootstrap SVC stacks (3 x 16KB) */
 .section .bss

@@ -5,6 +5,7 @@ const std = @import("std");
 const hw = @import("hw.zig");
 const mmu = @import("mmu.zig");
 const sched = @import("sched.zig");
+const hyp_el2 = @import("hyp_el2.zig");
 
 pub const MAX_CORES: usize = if (hw.IS_ARMV7) 4 else 1;
 pub const SMP_PARK_STUB_ADDR: usize = 0x01F0_1000;
@@ -126,7 +127,9 @@ pub fn installVectors() void {
 pub fn initCoreTimer(cid: u32) void {
     if (!hw.IS_ARMV7) return;
     // Route Non-Secure Physical Timer IRQ (bit 1 = nCNTPNSIRQ) to this core's IRQ line
-    hw.write32(CORE_TIMER_IRQCNTL_BASE + cid * 4, 0x02);
+    // while preserving EL2's un-maskable CNTHP FIQ bit (bit 6 = 0x40)!
+    const cur = hw.read32(CORE_TIMER_IRQCNTL_BASE + cid * 4);
+    hw.write32(CORE_TIMER_IRQCNTL_BASE + cid * 4, (cur & 0x40) | 0x02);
     // Program initial 10 ms countdown & enable CNTP_CTL (ENABLE=1, IMASK=0)
     const ticks = quantum_ticks;
     asm volatile (
@@ -292,6 +295,10 @@ pub fn enterParkStub(cid: u32) noreturn {
     mmu.cleanInvalidateL1DcacheV7();
     if (cid < 4) @atomicStore(u32, &core_parked_flags[cid], 1, .release);
     hw.dsb();
+    if (hyp_el2.isActive()) {
+        // Re-enter EL2 HYP mode (0x1A) via HVC #0xB008 so hot-reloaded kernel wakes secondary core IN HYP!
+        hyp_el2.parkSecondaryInHyp(@intCast(SMP_PARK_STUB_ADDR));
+    }
     const StubFn = *const fn () callconv(.c) noreturn;
     const stub: StubFn = @ptrFromInt(SMP_PARK_STUB_ADDR);
     stub();
@@ -310,7 +317,8 @@ export fn secondaryCoreMain(cid: u32) callconv(.c) noreturn {
     hw.dsb();
     asm volatile ("sev" ::: .{ .memory = true });
 
-    // 3. Start per-core 100 Hz ARM Generic Physical Timer IRQ & enter REMOX scheduler!
+    // 3. Start per-core 100 Hz SVC Timer IRQ + 50 Hz un-maskable EL2 CNTHP FIQ, then enter scheduler!
     initCoreTimer(cid);
+    _ = hyp_el2.armCnthpOnThisCore();
     sched.enterSecondaryScheduler(cid);
 }

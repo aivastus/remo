@@ -194,8 +194,14 @@ pub fn enable(vc_mem_base: usize, vc_mem_size: usize) MmuReport {
         } else if (mb < periph_mb) {
             // Kernel Normal RAM: Write-Back Write-Allocate Cacheable, Kernel-ONLY!
             attrs = ATTR_NORMAL_WBWA | share_bit;
-        } else {
+        } else if (mb < 0x500) {
+            // Extended BCM2836/2837 local aperture (0x4000_0000..0x4FFF_FFFF)
             attrs = ATTR_STRONGLY_ORDERED;
+        } else {
+            // Unmapped upper virtual address space (>= 0x5000_0000): hardware Section Translation Fault!
+            // Catches wild pointers AND makes EL2 ATS1CPR reject rogue addresses (e.g. 0xDEAD_BAD0) in silicon!
+            l1_table[mb_usize] = 0;
+            continue;
         }
 
         l1_table[mb_usize] = base_addr | DESC_SECTION | ap_dom | attrs;

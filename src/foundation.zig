@@ -16,6 +16,7 @@
 const std = @import("std");
 const hw = @import("hw.zig");
 const smp = @import("smp.zig");
+const hyp_el2 = @import("hyp_el2.zig");
 
 pub const MAX_CORES: usize = 4;
 pub const MAX_FAULT_STRIKES: u32 = 3;
@@ -98,8 +99,9 @@ pub const SinCityRecord = struct {
     }
 };
 
-// 256-byte aligned 4x64B SWMR Quorum Mailbox Bank (one dedicated L1 cache line per physical CPU core!)
-pub var g_mailboxes: [MAX_CORES]FoundationMailbox align(256) = @splat(.{});
+// 256-byte aligned 4x64B SWMR Quorum Mailbox Bank in `.dma_uncached` so EL2 HYP (HSCTLR.M=0)
+// and EL1 SVC (SCTLR.M=1, Non-Cacheable) share 100% cache-coherent votes across all 4 cores!
+pub var g_mailboxes: [MAX_CORES]FoundationMailbox align(256) linksection(".dma_uncached") = @splat(.{});
 
 // Quorum Voter Telemetry (owned by Foundation Arbiter on Core 3, read atomically by all cores!)
 pub var quorum_verdict: u32 align(32) = @intFromEnum(QuorumVerdict.booting);
@@ -112,9 +114,9 @@ pub var resurrections: [MAX_CORES]u32 align(32) = .{ 0, 0, 0, 0 };
 var last_seen_seq: [MAX_CORES]u64 = .{ 0, 0, 0, 0 };
 var last_progress_tick: [MAX_CORES]u64 = .{ 0, 0, 0, 0 };
 
-// Sin City Tribunal Ring Buffer (protected by spinlock)
+// Sin City Tribunal Ring Buffer (protected by spinlock; counter in .dma_uncached for EL2 HYP reads!)
 var sin_lock: smp.SpinLock = .{};
-pub var sin_city_total: u32 align(32) = 0;
+pub var sin_city_total: u32 align(32) linksection(".dma_uncached") = 0;
 var sin_city_ring: [SIN_CITY_CAP]SinCityRecord = @splat(.{});
 
 /// Read real 64-bit ARMv7 Generic Physical Counter (`CNTPCT` @ 19.2 MHz on Pi 2B, fallback to 1 MHz SysTimer on Pi 1).
@@ -152,15 +154,40 @@ pub fn crc32c(data: []const u8) u32 {
     return ~crc;
 }
 
-fn computeMailboxCrc(mb: *const FoundationMailbox, seq: u64) u32 {
-    var buf: [40]u8 = undefined;
-    std.mem.writeInt(u64, buf[0..8], seq, .little);
-    std.mem.writeInt(u32, buf[8..12], mb.core_status, .little);
-    std.mem.writeInt(u32, buf[12..16], mb.wcet_us, .little);
-    for (0..6) |i| {
-        std.mem.writeInt(i32, buf[16 + i * 4 ..][0..4], mb.telemetry_vec[i], .little);
+inline fn crc32cFeedU32(crc_in: u32, word: u32) u32 {
+    var crc = crc_in;
+    var w = word;
+    var i: u32 = 0;
+    while (i < 4) : (i += 1) {
+        crc ^= w & 0xFF;
+        w >>= 8;
+        var bit: u32 = 0;
+        while (bit < 8) : (bit += 1) {
+            if ((crc & 1) != 0) {
+                crc = (crc >> 1) ^ 0x82F6_3B78;
+            } else {
+                crc >>= 1;
+            }
+        }
     }
-    return crc32c(&buf);
+    return crc;
+}
+
+/// Strictly aligned pure-register Castagnoli CRC32C (Strongly-Ordered EL2 HYP safe, zero stack array!).
+fn computeMailboxCrcFields(seq: u64, status: u32, wcet_us: u32, vec: [6]i32) u32 {
+    var crc: u32 = 0xFFFF_FFFF;
+    crc = crc32cFeedU32(crc, @truncate(seq));
+    crc = crc32cFeedU32(crc, @truncate(seq >> 32));
+    crc = crc32cFeedU32(crc, status);
+    crc = crc32cFeedU32(crc, wcet_us);
+    for (0..6) |i| {
+        crc = crc32cFeedU32(crc, @bitCast(vec[i]));
+    }
+    return ~crc;
+}
+
+fn computeMailboxCrc(mb: *const FoundationMailbox, seq: u64) u32 {
+    return computeMailboxCrcFields(seq, mb.core_status, mb.wcet_us, mb.telemetry_vec);
 }
 
 pub fn init() void {
@@ -181,20 +208,50 @@ pub fn init() void {
     hw.dsb();
 }
 
-/// Called exclusively by Core `core_id` to publish its signed minor-frame vote into its private 64B SWMR mailbox!
-/// Zero locks: writes payload + CRC32C, executes `dmb ish`, then commits `frame_seq` LAST.
-pub fn publishVote(core_id: usize, status: u32, wcet_us: u32, vec: [6]i32) void {
+/// Directly commit Core `core_id`'s signed minor-frame vote into its `.dma_uncached` 64B SWMR mailbox.
+/// Called inside EL2 HYP mode by `HVC #0xF00D` (or directly in SVC fallback when HYP is inactive).
+/// Strictly 32-bit aligned, zero NEON, zero locks!
+pub fn publishVoteFromHyp(core_id: usize, status: u32, wcet_us: u32, vec: [6]i32) void {
     if (core_id >= MAX_CORES) return;
     const mb = &g_mailboxes[core_id];
-    const next_seq = mb.frame_seq +% 1;
-    mb.commit_tick = readCntpct();
-    mb.core_status = status;
-    mb.wcet_us = wcet_us;
-    mb.telemetry_vec = vec;
-    mb.sin_city_strikes = @atomicLoad(u32, &sin_city_total, .monotonic);
-    mb.crc32c = computeMailboxCrc(mb, next_seq);
+    const words: [*]volatile u32 = @ptrCast(mb);
+    const cur_seq: u64 = (@as(u64, words[1]) << 32) | @as(u64, words[0]);
+    const next_seq: u64 = cur_seq +% 1;
+    const tick: u64 = readCntpct();
+    const sins: u32 = @as(*const volatile u32, &sin_city_total).*;
+    const digest: u32 = computeMailboxCrcFields(next_seq, status, wcet_us, vec);
+
+    words[2] = @truncate(tick); // commit_tick lo
+    words[3] = @truncate(tick >> 32); // commit_tick hi
+    words[4] = status; // core_status
+    words[5] = wcet_us; // wcet_us
+    words[6] = @bitCast(vec[0]);
+    words[7] = @bitCast(vec[1]);
+    words[8] = @bitCast(vec[2]);
+    words[9] = @bitCast(vec[3]);
+    words[10] = @bitCast(vec[4]);
+    words[11] = @bitCast(vec[5]);
+    words[12] = sins; // sin_city_strikes
+    words[13] = digest; // crc32c
     hw.dmb(); // Ensure payload + CRC32C are globally visible BEFORE committing frame_seq!
-    mb.frame_seq = next_seq;
+    words[1] = @truncate(next_seq >> 32);
+    words[0] = @truncate(next_seq);
+    hw.dmb();
+}
+
+/// Called exclusively by Core `core_id` to publish its signed minor-frame vote into its private 64B SWMR mailbox!
+/// When real ARMv7 EL2 HYP mode is active, routes through `HVC #0xF00D` + hardware `ATS1CPR` zero-trust validation!
+pub fn publishVote(core_id: usize, status: u32, wcet_us: u32, vec: [6]i32) void {
+    if (core_id >= MAX_CORES) return;
+    if (hyp_el2.isActive()) {
+        var req: hyp_el2.HypVoteReq align(64) = .{
+            .status = status,
+            .wcet_us = wcet_us,
+            .vec = vec,
+        };
+        if (hyp_el2.callHvcVote(@intCast(core_id), &req) == 0) return;
+    }
+    publishVoteFromHyp(core_id, status, wcet_us, vec);
 }
 
 /// Evaluate 4-Core Byzantine Avionics Quorum (run by Core 3 Foundation Arbiter every minor frame!).
@@ -334,17 +391,27 @@ pub fn formatQuorum(out: []u8) []const u8 {
     const sins = @atomicLoad(u32, &sin_city_total, .acquire);
 
     var pos: usize = 0;
+    const hyp_on = hyp_el2.isActive();
     const hdr = std.fmt.bufPrint(
         out[pos..],
-        "REMOX v3.0 THE FOUNDATION // 4-CORE AVIONICS QUORUM MATRIX\n" ++
+        "REMOX v3.1 THE FOUNDATION // 4-CORE AVIONICS QUORUM MATRIX\n" ++
             "  VERDICT   : {s} ({d}/4 cores agreeing, rounds={d})\n" ++
-            "  HARDWARE  : ARMv7 MMU DACR | USR/SVC | CNTPCT={d}MHz | PM_WDOG=QUORUM-COUPLED\n" ++
+            "  EL2 HYP   : {s} (HVBAR=0x{X:0>8}, HCR=0x{X:0>8}, HVC_VOTES={d}, EL2_FIQ={d}/{d}/{d}/{d})\n" ++
+            "  HARDWARE  : ARMv7 EL2/SVC/USR | MMU DACR | CNTPCT={d}MHz | PM_WDOG=QUORUM-COUPLED\n" ++
             "  MAILBOXES : 4 x {d}B SWMR L1-isolated @ 0x{X:0>8} | SIN_CITY={d}\n" ++
             "  CORE  ROLE        FRAME_SEQ   AGE_MS  CRC32C      STRIKES  STATE\n",
         .{
             v.label(),
             agree,
             rounds,
+            if (hyp_on) "ACTIVE (REAL HYP 0x1A)" else "INACTIVE (SVC)",
+            hyp_el2.hyp_state.hvbar,
+            hyp_el2.hyp_state.hcr,
+            hyp_el2.hyp_state.vote_hvcs,
+            hyp_el2.hyp_state.fiq_ticks[0],
+            hyp_el2.hyp_state.fiq_ticks[1],
+            hyp_el2.hyp_state.fiq_ticks[2],
+            hyp_el2.hyp_state.fiq_ticks[3],
             freq / 1_000_000,
             @sizeOf(FoundationMailbox),
             @intFromPtr(&g_mailboxes[0]),
