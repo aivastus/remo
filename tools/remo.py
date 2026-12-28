@@ -701,7 +701,7 @@ def main() -> None:
         data = open(args.local_path, "rb").read()
         rname = args.remote_name or os.path.basename(args.local_path)
         seq = upload_file_stage(ip, data, f"FAT32:{rname}")
-        r = send_cmd(ip, 0x35, rname.encode("utf-8"), seq=seq, retries=4, timeout=4.0)
+        r = send_cmd(ip, 0x35, rname.encode("utf-8"), seq=seq, retries=1, timeout=45.0)
         if r[4] != 0xB5 or len(r) < 13 or r[8] != 1:
             sys.exit(f"FAT32 write failed (reply=0x{r[4]:02X})")
         crc = struct.unpack_from("<I", r, 9)[0]

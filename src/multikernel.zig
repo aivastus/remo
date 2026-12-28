@@ -102,18 +102,31 @@ pub var rescue_fb_w: u32 align(32) = 960;
 pub var rescue_fb_h: u32 align(32) = 540;
 pub var rescue_fb_pitch: u32 align(32) = 960 * 4;
 
-// Core 3 Live Video Streamer (OS-3 downscales active HDMI FB -> 640x360 HD RGB565 + RLE16, triple-buffered!)
-pub const STREAM_W: u32 = 640;
-pub const STREAM_H: u32 = 360;
-pub const STREAM_MAX_WORDS: usize = STREAM_W * STREAM_H + 4096;
-pub var stream_rle: [3][STREAM_MAX_WORDS]u16 align(64) = undefined;
+// Core 3 Live Video Streamer (OS-3 -> 640x360 / 960x540 / 1920x1080 Native Full HD RGB565 + RLE16!)
+// Triple-buffered in cached WBWA RAM at 0x0500_0000 (3 x 2 MB = 6 MB, zero .bss bloat!)
+pub const STREAM_MAX_W: u32 = 1920;
+pub const STREAM_MAX_H: u32 = 1080;
+pub const STREAM_SLOT_WORDS: usize = 1024 * 1024; // 2 MB per slot (1,048,576 u16 words)
+const STREAM_RAM_BASE: usize = 0x0500_0000;
+
+pub var stream_mode: u32 align(32) = 1; // 0=640x360, 1=960x540 (default HD!), 2=1920x1080 (Full HD!)
 pub var stream_rle_bytes: [3]u32 align(32) = .{ 0, 0, 0 };
+pub var stream_slot_w: [3]u32 align(32) = .{ 960, 960, 960 };
+pub var stream_slot_h: [3]u32 align(32) = .{ 540, 540, 540 };
 pub var stream_ready_idx: u32 align(32) = 0;
 pub var stream_tx_idx: u32 align(32) = 0;
 pub var stream_frame_seq: u32 align(32) = 0;
 pub var stream_last_req_ms: u32 align(32) = 0;
 pub var stream_capture_us: u32 align(32) = 0;
-var stream_row_tmp: [STREAM_W]u16 align(32) = undefined;
+var stream_row_tmp: [STREAM_MAX_W]u16 align(32) = undefined;
+
+pub inline fn streamSlotPtr(slot: usize) [*]u16 {
+    return @ptrFromInt(STREAM_RAM_BASE + (slot % 3) * (STREAM_SLOT_WORDS * 2));
+}
+
+pub fn setStreamMode(m: u32) void {
+    @atomicStore(u32, &stream_mode, @min(m, 2), .release);
+}
 
 pub fn touchVideoStream() void {
     @atomicStore(u32, &stream_last_req_ms, nowMs32(), .release);
@@ -125,14 +138,61 @@ pub fn latchStreamTxSlot() u32 {
     return r;
 }
 
-/// Downscale active HDMI framebuffer on Physical Core 3 -> 640x360 RGB565 + RLE16 (~15-35 KB on OLED/3D!).
-/// Triple-buffered (wr != ready && wr != tx) so Mac browser sees ZERO mid-frame tearing!
+inline fn flushRleRun(dst: [*]u16, out_w: *usize, run_px: u16, run_len: u32, lit_start_out: *usize, lit_len: *u32) void {
+    if (run_len == 0) return;
+    if (run_len >= 3) {
+        if (lit_len.* > 0) {
+            dst[lit_start_out.*] = @intCast(lit_len.* - 1);
+            lit_len.* = 0;
+        }
+        var rem = run_len;
+        while (rem > 0) {
+            const take: u32 = @min(rem, 32768);
+            if (out_w.* + 2 <= STREAM_SLOT_WORDS) {
+                dst[out_w.*] = @as(u16, 0x8000) | @as(u16, @intCast(take - 1));
+                dst[out_w.* + 1] = run_px;
+                out_w.* += 2;
+            }
+            rem -= take;
+        }
+    } else {
+        var k: u32 = 0;
+        while (k < run_len) : (k += 1) {
+            if (lit_len.* == 0 or lit_len.* >= 32768) {
+                if (lit_len.* > 0) dst[lit_start_out.*] = @intCast(lit_len.* - 1);
+                lit_start_out.* = out_w.*;
+                out_w.* += 1;
+                lit_len.* = 0;
+            }
+            if (out_w.* < STREAM_SLOT_WORDS) {
+                dst[out_w.*] = run_px;
+                out_w.* += 1;
+                lit_len.* += 1;
+            }
+        }
+    }
+}
+
+/// Downscale or 1:1 capture active HDMI framebuffer on Physical Core 3 -> 640x360 / 960x540 / 1920x1080 RLE16!
+/// Uses 8-word burst loads (@Vector(8, u32)) + instant 8-pixel pure-OLED black skip for maximum AXI speed!
 pub fn captureStreamFrameOnCore3() void {
     const fb_addr = @atomicLoad(usize, &rescue_fb_addr, .acquire);
     const fw = @atomicLoad(u32, &rescue_fb_w, .acquire);
     const fh = @atomicLoad(u32, &rescue_fb_h, .acquire);
     const pitch = @atomicLoad(u32, &rescue_fb_pitch, .acquire);
     if (fb_addr == 0 or fw < 160 or fh < 90 or pitch < fw * 4) return;
+
+    const mode = @atomicLoad(u32, &stream_mode, .acquire);
+    const target_w: u32 = switch (mode) {
+        0 => 640,
+        2 => if (fw >= 1920) 1920 else fw,
+        else => if (fw >= 960) 960 else fw,
+    };
+    const target_h: u32 = switch (mode) {
+        0 => 360,
+        2 => if (fh >= 1080) 1080 else fh,
+        else => if (fh >= 540) 540 else fh,
+    };
 
     const t0 = hw.nowUs();
     const rdy = @atomicLoad(u32, &stream_ready_idx, .acquire) % 3;
@@ -143,131 +203,132 @@ pub fn captureStreamFrameOnCore3() void {
     }
     if (wr_idx >= 3) wr_idx = (rdy + 1) % 3;
 
-    const dst = &stream_rle[wr_idx];
+    const dst = streamSlotPtr(wr_idx);
     var out_w: usize = 0;
     const p32: usize = @as(usize, pitch) / 4;
     const src_base: [*]const u32 = @ptrFromInt(fb_addr);
 
-    // Precompute integer-step fast path for 1920x1080 -> 640x360 (exact 3x3 stride = ZERO divides in inner loop!)
-    const exact_3x = (fw == 1920 and fh == 1080);
+    const exact_1x = (fw == target_w and fh == target_h);
+    const exact_2x = (fw == target_w * 2 and fh == target_h * 2);
+    const exact_3x = (fw == target_w * 3 and fh == target_h * 3);
+    const rgb_mask: @Vector(8, u32) = @splat(0x00FF_FFFF);
 
-    // Stream RLE16 across all 640x360 pixels (merges runs across scanline boundaries too — huge OLED compression!)
     var run_px: u16 = 0;
     var run_len: u32 = 0;
     var lit_start_out: usize = 0;
     var lit_len: u32 = 0;
 
     var dy: u32 = 0;
-    while (dy < STREAM_H) : (dy += 1) {
-        const sy: usize = if (exact_3x) @as(usize, dy) * 3 else (@as(usize, dy) * @as(usize, fh)) / STREAM_H;
+    while (dy < target_h) : (dy += 1) {
+        const sy: usize = if (exact_1x) @as(usize, dy) else if (exact_2x) @as(usize, dy) * 2 else if (exact_3x) @as(usize, dy) * 3 else (@as(usize, dy) * @as(usize, fh)) / target_h;
         const srow = src_base + sy * p32;
+
+        if (exact_1x) {
+            // Ultra-fast 1920x1080 Full HD path: 8-pixel burst load + instant all-black skip!
+            var sx: usize = 0;
+            while (sx + 8 <= target_w) : (sx += 8) {
+                const v8: @Vector(8, u32) = srow[sx..][0..8].*;
+                if (@reduce(.Or, v8 & rgb_mask) == 0) {
+                    if (run_len > 0 and run_px == 0) {
+                        run_len += 8;
+                    } else {
+                        flushRleRun(dst, &out_w, run_px, run_len, &lit_start_out, &lit_len);
+                        run_px = 0;
+                        run_len = 8;
+                    }
+                    continue;
+                }
+                const arr: [8]u32 = v8;
+                inline for (arr) |px| {
+                    const p16: u16 = @as(u16, @truncate((px >> 19) & 0x1F)) << 11 |
+                        @as(u16, @truncate((px >> 10) & 0x3F)) << 5 |
+                        @as(u16, @truncate((px >> 3) & 0x1F));
+                    if (run_len > 0 and p16 == run_px) {
+                        run_len += 1;
+                    } else {
+                        flushRleRun(dst, &out_w, run_px, run_len, &lit_start_out, &lit_len);
+                        run_px = p16;
+                        run_len = 1;
+                    }
+                }
+            }
+            continue;
+        } else if (exact_2x) {
+            // Ultra-fast 960x540 HD path (exact 2x2 off 1080p): 8-word burst -> 4 output pixels + instant all-black skip!
+            var sx: usize = 0;
+            while (sx + 8 <= fw) : (sx += 8) {
+                const v8: @Vector(8, u32) = srow[sx..][0..8].*;
+                if (@reduce(.Or, v8 & rgb_mask) == 0) {
+                    if (run_len > 0 and run_px == 0) {
+                        run_len += 4;
+                    } else {
+                        flushRleRun(dst, &out_w, run_px, run_len, &lit_start_out, &lit_len);
+                        run_px = 0;
+                        run_len = 4;
+                    }
+                    continue;
+                }
+                const arr: [8]u32 = v8;
+                inline for ([_]usize{ 0, 2, 4, 6 }) |idx| {
+                    const px = arr[idx];
+                    const p16: u16 = @as(u16, @truncate((px >> 19) & 0x1F)) << 11 |
+                        @as(u16, @truncate((px >> 10) & 0x3F)) << 5 |
+                        @as(u16, @truncate((px >> 3) & 0x1F));
+                    if (run_len > 0 and p16 == run_px) {
+                        run_len += 1;
+                    } else {
+                        flushRleRun(dst, &out_w, run_px, run_len, &lit_start_out, &lit_len);
+                        run_px = p16;
+                        run_len = 1;
+                    }
+                }
+            }
+            continue;
+        }
+
+        // Generic / 3x3 (640x360) path
         var dx: u32 = 0;
         if (exact_3x) {
             var sx: usize = 0;
-            while (dx < STREAM_W) : ({
+            while (dx < target_w) : ({
                 dx += 1;
                 sx += 3;
             }) {
                 const px = srow[sx];
-                const r5: u16 = @truncate((px >> 19) & 0x1F);
-                const g6: u16 = @truncate((px >> 10) & 0x3F);
-                const b5: u16 = @truncate((px >> 3) & 0x1F);
-                stream_row_tmp[dx] = (r5 << 11) | (g6 << 5) | b5;
+                stream_row_tmp[dx] = @as(u16, @truncate((px >> 19) & 0x1F)) << 11 |
+                    @as(u16, @truncate((px >> 10) & 0x3F)) << 5 |
+                    @as(u16, @truncate((px >> 3) & 0x1F));
             }
         } else {
-            while (dx < STREAM_W) : (dx += 1) {
-                const sx: usize = (@as(usize, dx) * @as(usize, fw)) / STREAM_W;
+            while (dx < target_w) : (dx += 1) {
+                const sx: usize = (@as(usize, dx) * @as(usize, fw)) / target_w;
                 const px = srow[sx];
-                const r5: u16 = @truncate((px >> 19) & 0x1F);
-                const g6: u16 = @truncate((px >> 10) & 0x3F);
-                const b5: u16 = @truncate((px >> 3) & 0x1F);
-                stream_row_tmp[dx] = (r5 << 11) | (g6 << 5) | b5;
+                stream_row_tmp[dx] = @as(u16, @truncate((px >> 19) & 0x1F)) << 11 |
+                    @as(u16, @truncate((px >> 10) & 0x3F)) << 5 |
+                    @as(u16, @truncate((px >> 3) & 0x1F));
             }
         }
-
-        // Fast RLE16 encode this 640-pixel scanline (runs >= 3 emit [0x8000 | (len-1), pixel], else literal)
         var i: usize = 0;
-        while (i < STREAM_W) {
-            const p = stream_row_tmp[i];
-            if (run_len > 0) {
-                if (p == run_px and run_len < 32768) {
-                    run_len += 1;
-                    i += 1;
-                    continue;
-                }
-                // Flush pending run
-                if (run_len >= 3) {
-                    if (lit_len > 0) {
-                        dst[lit_start_out] = @intCast(lit_len - 1);
-                        lit_len = 0;
-                    }
-                    if (out_w + 2 <= STREAM_MAX_WORDS) {
-                        dst[out_w] = @as(u16, 0x8000) | @as(u16, @intCast(run_len - 1));
-                        dst[out_w + 1] = run_px;
-                        out_w += 2;
-                    }
-                } else {
-                    // Emit 1..2 pixels into current literal run
-                    var k: u32 = 0;
-                    while (k < run_len) : (k += 1) {
-                        if (lit_len == 0 or lit_len >= 32768) {
-                            if (lit_len > 0) dst[lit_start_out] = @intCast(lit_len - 1);
-                            lit_start_out = out_w;
-                            out_w += 1;
-                            lit_len = 0;
-                        }
-                        if (out_w < STREAM_MAX_WORDS) {
-                            dst[out_w] = run_px;
-                            out_w += 1;
-                            lit_len += 1;
-                        }
-                    }
-                }
-                run_px = p;
-                run_len = 1;
-                i += 1;
+        while (i < target_w) : (i += 1) {
+            const p16 = stream_row_tmp[i];
+            if (run_len > 0 and p16 == run_px) {
+                run_len += 1;
             } else {
-                run_px = p;
+                flushRleRun(dst, &out_w, run_px, run_len, &lit_start_out, &lit_len);
+                run_px = p16;
                 run_len = 1;
-                i += 1;
             }
         }
     }
 
-    // Flush final run / literal
-    if (run_len > 0) {
-        if (run_len >= 3) {
-            if (lit_len > 0) {
-                dst[lit_start_out] = @intCast(lit_len - 1);
-                lit_len = 0;
-            }
-            if (out_w + 2 <= STREAM_MAX_WORDS) {
-                dst[out_w] = @as(u16, 0x8000) | @as(u16, @intCast(run_len - 1));
-                dst[out_w + 1] = run_px;
-                out_w += 2;
-            }
-        } else {
-            var k: u32 = 0;
-            while (k < run_len) : (k += 1) {
-                if (lit_len == 0 or lit_len >= 32768) {
-                    if (lit_len > 0) dst[lit_start_out] = @intCast(lit_len - 1);
-                    lit_start_out = out_w;
-                    out_w += 1;
-                    lit_len = 0;
-                }
-                if (out_w < STREAM_MAX_WORDS) {
-                    dst[out_w] = run_px;
-                    out_w += 1;
-                    lit_len += 1;
-                }
-            }
-        }
-    }
+    flushRleRun(dst, &out_w, run_px, run_len, &lit_start_out, &lit_len);
     if (lit_len > 0) {
         dst[lit_start_out] = @intCast(lit_len - 1);
     }
 
     hw.dsb();
+    @atomicStore(u32, &stream_slot_w[wr_idx], target_w, .release);
+    @atomicStore(u32, &stream_slot_h[wr_idx], target_h, .release);
     @atomicStore(u32, &stream_rle_bytes[wr_idx], @intCast(out_w * 2), .release);
     @atomicStore(u32, &stream_ready_idx, @intCast(wr_idx), .release);
     const prev_seq = @atomicLoad(u32, &stream_frame_seq, .monotonic);

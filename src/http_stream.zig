@@ -20,14 +20,18 @@ const INDEX_HTML =
     "<title>REMOX Live // Direct Pi Stream</title>" ++
     "<style>*{box-sizing:border-box}body{margin:0;background:#000;color:#ebebeb;font:12px ui-monospace,Menlo,monospace;" ++
     "display:flex;flex-direction:column;align-items:center;justify-content:center;min-height:100vh;padding:12px}" ++
-    "canvas{width:min(96vw,1280px);aspect-ratio:16/9;border:1px solid #777;background:#000;display:block}" ++
-    "#bar{margin:10px 0 8px;color:#9a9a9a;text-align:center}" ++
-    ".row{display:flex;gap:8px;flex-wrap:wrap;justify-content:center}" ++
+    "canvas{width:min(98vw,1920px);aspect-ratio:16/9;border:1px solid #777;background:#000;display:block}" ++
+    "#bar{margin:10px 0 8px;color:#9a9a9a;text-align:center;font-variant-numeric:tabular-nums}" ++
+    ".row{display:flex;gap:8px;flex-wrap:wrap;justify-content:center;margin-bottom:6px}" ++
     "button{background:#000;color:#ebebeb;border:1px solid #777;padding:5px 12px;font:inherit;cursor:pointer}" ++
     "button:hover{border-color:#e04828;color:#e04828}</style></head><body>" ++
-    "<canvas id=c width=640 height=360></canvas>" ++
+    "<canvas id=c width=960 height=540></canvas>" ++
     "<div id=bar>Connecting directly to REMOX Port 80...</div>" ++
     "<div class=row>" ++
+    "<button onclick=res(0)>640x360 FAST</button>" ++
+    "<button onclick=res(1)>960x540 HD</button>" ++
+    "<button onclick=res(2)>1920x1080 FULL HD</button>" ++
+    "<span style=color:#555>|</span>" ++
     "<button onclick=go(0)>DESKTOP</button>" ++
     "<button onclick=go(5)>V3D 12-QPU 3D</button>" ++
     "<button onclick=go(1)>NEXUS 7</button>" ++
@@ -36,12 +40,14 @@ const INDEX_HTML =
     "<button onclick=go(2)>TESTCARD</button>" ++
     "</div><script>" ++
     "const c=document.getElementById('c'),x=c.getContext('2d',{alpha:false}),bar=document.getElementById('bar');" ++
-    "const img=x.createImageData(640,360),p32=new Uint32Array(img.data.buffer);" ++
+    "let img=x.createImageData(960,540),p32=new Uint32Array(img.data.buffer);" ++
     "const R5=new Uint32Array(32),G6=new Uint32Array(64),B5=new Uint32Array(32);" ++
     "for(let i=0;i<32;i++){R5[i]=(i*255/31)|0;B5[i]=((i*255/31)|0)<<16;}" ++
     "for(let i=0;i<64;i++)G6[i]=((i*255/63)|0)<<8;" ++
     "function go(n){fetch('/app/'+n);}" ++
-    "function dec(ab){const w=new Uint16Array(ab);let i=0,o=0,n=w.length,m=p32.length;" ++
+    "function res(n){fetch('/res/'+n);}" ++
+    "function dec(fw,fh,ab){if(c.width!==fw||c.height!==fh){c.width=fw;c.height=fh;img=x.createImageData(fw,fh);p32=new Uint32Array(img.data.buffer);}" ++
+    "const w=new Uint16Array(ab);let i=0,o=0,n=w.length,m=p32.length;" ++
     "while(i<n&&o<m){const h=w[i++],cnt=(h&32767)+1;if(h&32768){const v=w[i++],col=0xFF000000|R5[v>>>11]|G6[(v>>>5)&63]|B5[v&31],e=Math.min(o+cnt,m);p32.fill(col,o,e);o=e;}" ++
     "else{const e=Math.min(o+cnt,m);while(o<e){const v=w[i++];p32[o++]=0xFF000000|R5[v>>>11]|G6[(v>>>5)&63]|B5[v&31];}}}x.putImageData(img,0,0);}" ++
     "async function run(){let f=0,t0=performance.now(),fps=0;while(true){try{" ++
@@ -52,11 +58,11 @@ const INDEX_HTML =
     "while(buf.length>=16){" ++
     "if(buf[0]!==82||buf[1]!==77||buf[2]!==79||buf[3]!==51){buf=buf.subarray(1);continue;}" ++
     "const dv=new DataView(buf.buffer,buf.byteOffset,16);" ++
-    "const seq=dv.getUint32(8,true),blen=dv.getUint32(12,true);" ++
+    "const fw=dv.getUint16(4,true),fh=dv.getUint16(6,true),seq=dv.getUint32(8,true),blen=dv.getUint32(12,true);" ++
     "if(buf.length<16+blen)break;" ++
     "const fr=buf.slice(16,16+blen);buf=buf.subarray(16+blen);" ++
-    "dec(fr.buffer);f++;const now=performance.now();if(now-t0>=750){fps=f*1000/(now-t0);f=0;t0=now;}" ++
-    "bar.textContent=`REMOX DIRECT TCP STREAM (${location.host})  |  640x360 RLE16  |  ${fps.toFixed(1)} FPS  |  ${(blen/1024).toFixed(1)} KB  |  Core3 #${seq}`;}" ++
+    "dec(fw,fh,fr.buffer);f++;const now=performance.now();if(now-t0>=750){fps=f*1000/(now-t0);f=0;t0=now;}" ++
+    "bar.textContent=`REMOX DIRECT TCP (${location.host})  |  ${fw}x${fh} RLE16  |  ${fps.toFixed(1)} FPS  |  ${(blen/1024).toFixed(1)} KB  |  Core3 #${seq}`;}" ++
     "}}catch(e){bar.textContent='Reconnecting to REMOX...';await new Promise(r=>setTimeout(r,300));}}}" ++
     "run();</script></body></html>";
 
@@ -132,6 +138,16 @@ const HttpSession = struct {
                     self.last_sent_seq = 0;
                     return .none;
                 }
+                if (std.mem.startsWith(u8, line, "GET /res/") and line.len >= 10) {
+                    const ch = line[9];
+                    if (ch >= '0' and ch <= '2') {
+                        multikernel.setStreamMode(ch - '0');
+                    }
+                    _ = conn.writeTx(OK_HDR);
+                    conn.close();
+                    self.phase = .idle;
+                    return .none;
+                }
                 if (std.mem.startsWith(u8, line, "GET /app/") and line.len >= 10) {
                     const ch = line[9];
                     _ = conn.writeTx(OK_HDR);
@@ -181,12 +197,14 @@ const HttpSession = struct {
 
                     const slot = multikernel.latchStreamTxSlot();
                     const blen = @atomicLoad(u32, &multikernel.stream_rle_bytes[slot], .acquire);
+                    const sw = @atomicLoad(u32, &multikernel.stream_slot_w[slot], .acquire);
+                    const sh = @atomicLoad(u32, &multikernel.stream_slot_h[slot], .acquire);
                     if (blen == 0) return .none;
 
                     var hdr: [16]u8 = undefined;
                     @memcpy(hdr[0..4], "RMO3");
-                    std.mem.writeInt(u16, hdr[4..6], @truncate(multikernel.STREAM_W), .little);
-                    std.mem.writeInt(u16, hdr[6..8], @truncate(multikernel.STREAM_H), .little);
+                    std.mem.writeInt(u16, hdr[4..6], @truncate(sw), .little);
+                    std.mem.writeInt(u16, hdr[6..8], @truncate(sh), .little);
                     std.mem.writeInt(u32, hdr[8..12], latest_seq, .little);
                     std.mem.writeInt(u32, hdr[12..16], blen, .little);
                     _ = conn.writeTx(&hdr);
@@ -199,7 +217,7 @@ const HttpSession = struct {
                 }
 
                 if (self.frame_active and conn.txFree() > 0) {
-                    const src_bytes: [*]const u8 = @ptrCast(&multikernel.stream_rle[self.frame_slot]);
+                    const src_bytes: [*]const u8 = @ptrCast(multikernel.streamSlotPtr(self.frame_slot));
                     const rem = self.frame_len - self.frame_off;
                     const take = @min(rem, conn.txFree());
                     if (take > 0) {

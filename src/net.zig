@@ -494,8 +494,10 @@ pub const NetStack = struct {
                     }
                     const tx_slot = multikernel.latchStreamTxSlot();
                     const blen = @atomicLoad(u32, &multikernel.stream_rle_bytes[tx_slot], .acquire);
-                    std.mem.writeInt(u16, reply[8..10], @truncate(multikernel.STREAM_W), .little);
-                    std.mem.writeInt(u16, reply[10..12], @truncate(multikernel.STREAM_H), .little);
+                    const sw = @atomicLoad(u32, &multikernel.stream_slot_w[tx_slot], .acquire);
+                    const sh = @atomicLoad(u32, &multikernel.stream_slot_h[tx_slot], .acquire);
+                    std.mem.writeInt(u16, reply[8..10], @truncate(sw), .little);
+                    std.mem.writeInt(u16, reply[10..12], @truncate(sh), .little);
                     std.mem.writeInt(u32, reply[12..16], @atomicLoad(u32, &multikernel.stream_frame_seq, .acquire), .little);
                     std.mem.writeInt(u32, reply[16..20], @atomicLoad(u32, &multikernel.stream_capture_us, .monotonic), .little);
                     std.mem.writeInt(u32, reply[20..24], blen, .little);
@@ -509,7 +511,7 @@ pub const NetStack = struct {
                 const total_chunks: u16 = @intCast((total_bytes + chunk_sz - 1) / chunk_sz);
                 const burst_cnt: u16 = if (body.len >= 4) @min(@as(u16, 16), @max(@as(u16, 1), std.mem.readInt(u16, body[2..4], .little))) else 1;
                 const fseq: u16 = @truncate(@atomicLoad(u32, &multikernel.stream_frame_seq, .acquire));
-                const src_bytes: [*]const u8 = @ptrCast(&multikernel.stream_rle[tx_slot]);
+                const src_bytes: [*]const u8 = @ptrCast(multikernel.streamSlotPtr(tx_slot));
                 var ci: u16 = 0;
                 while (ci < burst_cnt) : (ci += 1) {
                     const ch = req_chunk + ci;
@@ -833,7 +835,10 @@ pub const NetStack = struct {
                     self.sendUdp(src_mac, self.ip, src_ip, REMO_UDP_PORT, src_port, reply[0..12]);
                     return .none;
                 }
+                multikernel.disarmCore0Watchdog();
                 const ok = fat32.writeFile(body, staged);
+                multikernel.beat(0);
+                multikernel.armCore0Watchdog();
                 reply[4] = 0xB5;
                 reply[8] = if (ok) 1 else 0;
                 std.mem.writeInt(u32, reply[9..13], actual_crc, .little);
