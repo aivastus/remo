@@ -8,6 +8,7 @@ const smp = @import("smp.zig");
 const sched = @import("sched.zig");
 const app_loader = @import("app_loader.zig");
 const js_runtime = @import("js_runtime.zig");
+const rex_lang = @import("rex_lang.zig");
 const mailbox = @import("mailbox.zig");
 const fat32 = @import("fat32.zig");
 const remoxfs = @import("remoxfs.zig");
@@ -220,6 +221,27 @@ pub fn execute(cmdline: []const u8, ctx: *const ShellCtx, out: []u8) ShellResult
 
     if (std.mem.eql(u8, cmd, "js-nexus7")) {
         return .{ .text = copyOut(out, "Launching Nexus 7 (ES2023 QuickJS 16:9 Widescreen!)\n"), .effect = .{ .set_app = 3 } };
+    }
+
+    if (std.mem.eql(u8, cmd, "rex-demo")) {
+        return .{ .text = copyOut(out, "Compiling & launching REMOX-EBT (.rex -> ARMv7 Native 60 FPS 16:9)!\n"), .effect = .{ .set_app = 4 } };
+    }
+
+    if (std.mem.eql(u8, cmd, "rex")) {
+        if (rest.len == 0) return .{ .text = copyOut(out, "Usage: rex <expr_or_fn>  (e.g. rex fn f(n){ let s=0; while(n>0){ s=s+n; n=n-1; } return s; })\n") };
+        const cr = rex_lang.compile(rest);
+        if (!cr.ok) {
+            const s = std.fmt.bufPrint(out, "REX compile error: {s}\n", .{cr.errSlice()}) catch out[0..0];
+            return .{ .text = s };
+        }
+        const entry = cr.entry.?;
+        const t0 = hw.nowUs();
+        const res = entry(20, 0, 0, 0, 0);
+        const dt = hw.nowUs() -% t0;
+        const s = std.fmt.bufPrint(out, "REX-EBT ARMv7: compiled {d} insns ({d} B) in {d} us -> res={d} (ran in {d} us!)\n", .{
+            cr.insn_count, cr.insn_count * 4, cr.compile_us, res, dt,
+        }) catch out[0..0];
+        return .{ .text = s };
     }
 
     const s = std.fmt.bufPrint(out, "Unknown command '{s}' (try `help`)\n", .{cmd}) catch out[0..0];

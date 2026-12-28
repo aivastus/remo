@@ -16,12 +16,14 @@ const smp = @import("smp.zig");
 const sched = @import("sched.zig");
 const app_loader = @import("app_loader.zig");
 const js_runtime = @import("js_runtime.zig");
+const rex_lang = @import("rex_lang.zig");
+const n7_assets = @import("n7_assets");
 const emmc = @import("emmc.zig");
 const fat32 = @import("fat32.zig");
 const remoxfs = @import("remoxfs.zig");
 const multikernel = @import("multikernel.zig");
 
-const OsMode = enum { desktop, nexus7, js_nexus7, testcard };
+const OsMode = enum { desktop, nexus7, js_nexus7, rex_demo, testcard };
 
 // Static in-place Nexus 7 engine & 4:3 480x360 render buffer (zero heap!)
 var demo_engine: engine.DemoEngine = undefined;
@@ -99,6 +101,34 @@ export fn remoxCore0RecoverMain() callconv(.c) noreturn {
     runOsModeLoop(.desktop);
 }
 
+var g_core2_audio_mode: u32 align(32) = 0; // 0 = silence, 1 = Nexus 7 MOD music, 2 = paused (Core 0 mutating engine!)
+var g_core2_in_pump: u32 align(32) = 0;
+
+/// Runs on Physical Core 2 (OS-2: REAL-TIME AUDIO DSP) every 4ms -> ZERO audio jamming even at 10 FPS JS!
+fn core2AudioPump() callconv(.c) void {
+    const mode = @atomicLoad(u32, &g_core2_audio_mode, .acquire);
+    if (mode == 2 or !audio_dev.active) return;
+    @atomicStore(u32, &g_core2_in_pump, 1, .release);
+    hw.dsb();
+    if (@atomicLoad(u32, &g_core2_audio_mode, .acquire) == 1) {
+        audio_dev.pumpEngine(&demo_engine, mixEngineAudio);
+    } else if (@atomicLoad(u32, &g_core2_audio_mode, .acquire) == 0) {
+        audio_dev.pumpEngine(&demo_engine, mixSilence);
+    }
+    @atomicStore(u32, &g_core2_in_pump, 0, .release);
+}
+
+fn setCore2AudioMode(mode: u32) void {
+    @atomicStore(u32, &g_core2_audio_mode, mode, .release);
+    hw.dsb();
+    if (mode == 2 and hw.IS_ARMV7) {
+        var wait: u32 = 0;
+        while (@atomicLoad(u32, &g_core2_in_pump, .acquire) != 0 and wait < 5000) : (wait += 1) {
+            hw.delayUs(10);
+        }
+    }
+}
+
 noinline fn runOsModeLoop(initial: OsMode) noreturn {
     var mode: OsMode = initial;
     while (true) {
@@ -107,6 +137,7 @@ noinline fn runOsModeLoop(initial: OsMode) noreturn {
             .testcard => runTestCardLoop(&g_cal, &g_stats),
             .nexus7 => runNexus7Loop(&g_cal, &g_stats),
             .js_nexus7 => runJsNexus7Loop(&g_cal, &g_stats),
+            .rex_demo => runRexDemoLoop(&g_cal, &g_stats),
         };
     }
 }
@@ -146,6 +177,7 @@ fn mixSilence(_: *engine.DemoEngine, out: []i16) void {
 }
 
 fn doHotload(sz: usize) noreturn {
+    setCore2AudioMode(2);
     multikernel.disarmCore0Watchdog();
     hw.delayMs(25);
     audio_dev.stop();
@@ -154,6 +186,7 @@ fn doHotload(sz: usize) noreturn {
 }
 
 fn doReboot() noreturn {
+    setCore2AudioMode(2);
     multikernel.disarmCore0Watchdog();
     hw.delayMs(25);
     audio_dev.stop();
@@ -453,6 +486,7 @@ noinline fn runDesktopLoop(
     ram_mb: u32,
 ) OsMode {
     if (!desk.enter(cal)) return .nexus7;
+    setCore2AudioMode(0);
     stats.testcard_on = false;
     stats.stage_label = "REMOX 2.0 Vector Desktop (1920x1080 SVG)";
     log_mod.logFmt("Entered REMO Desktop GUI (1920x1080 SVG Vector)", .{});
@@ -462,7 +496,7 @@ noinline fn runDesktopLoop(
 
     while (true) {
         multikernel.beat(0);
-        audio_dev.pumpEngine(&demo_engine, mixSilence);
+        if (!hw.IS_ARMV7) audio_dev.pumpEngine(&demo_engine, mixSilence);
 
         if (net_stack.upload.active) {
             const act = net_stack.poll(stats);
@@ -484,6 +518,7 @@ noinline fn runDesktopLoop(
                 .none => {},
                 .launch_nexus7 => return .nexus7,
                 .launch_js_nexus7 => return .js_nexus7,
+                .launch_rex_demo => return .rex_demo,
                 .launch_testcard => return .testcard,
                 .reboot_rover => doReboot(),
             }
@@ -499,6 +534,7 @@ noinline fn runDesktopLoop(
                 1 => return .nexus7,
                 2 => return .testcard,
                 3 => return .js_nexus7,
+                4 => return .rex_demo,
                 else => {},
             },
             .set_testcard => |on| if (on) return .testcard,
@@ -629,6 +665,7 @@ noinline fn runTestCardLoop(cal: *testcard.CalibRect, stats: *net_mod.LiveStats)
 /// Mode 3: Full-screen 50 Hz PAL Andromeda Nexus 7 Demo.
 /// Safe accidental-exit guard: hit ESC 5 times OR click both mouse buttons (L+R) 5 times to return to REMO Desktop!
 noinline fn runNexus7Loop(cal: *testcard.CalibRect, stats: *net_mod.LiveStats) OsMode {
+    setCore2AudioMode(2); // Native Nexus 7 pumps audio at 50Hz directly on Core 0
     const fb = mailbox.initFramebuffer(FB_W, FB_H, true);
     const pitch_u32: usize = @as(usize, fb.pitch) / 4;
     const double_buf = (fb.virt_height >= fb.height * 2);
@@ -868,13 +905,15 @@ noinline fn runJsNexus7Loop(cal: *testcard.CalibRect, stats: *net_mod.LiveStats)
     }
 
     js_runtime.bindJsNexus7Fb(fb.arm_addr, fb.width, fb.height, fb.virt_height, fb.pitch, pad_x, pad_y);
+    setCore2AudioMode(2);
     demo_engine.initInPlace();
+    setCore2AudioMode(1);
     stats.paused = false;
     stats.testcard_on = false;
     stats.wide_on = true;
     stats.hud_on = true;
     stats.stage_label = "JS-NEXUS7 (QuickJS ES2023 16:9)";
-    log_mod.logFmt("Launched ES2023 JS Nexus 7 (QuickJS 424x256 16:9 wide + 44.1kHz HDMI audio!)", .{});
+    log_mod.logFmt("Launched ES2023 JS Nexus 7 (Core 2 Real-Time Audio + 424x256 16:9 wide!)", .{});
 
     var fps_window_us: u64 = hw.nowUs();
     var fps_frames: u32 = 0;
@@ -888,11 +927,7 @@ noinline fn runJsNexus7Loop(cal: *testcard.CalibRect, stats: *net_mod.LiveStats)
     while (true) {
         multikernel.beat(0);
 
-        if (audio_dev.active) {
-            audio_dev.pumpEngine(&demo_engine, mixEngineAudio);
-        }
-
-        // Advance native audio-locked syncWord at 50 Hz PAL rate so JS stays locked to HDMI music!
+        // Advance audio-locked syncWord on Core 2 (or fallback on Core 0 if HDMI audio inactive)
         const now_t = hw.nowUs();
         if (!audio_dev.active and (now_t -% last_tick_us) >= 20_000) {
             last_tick_us = now_t;
@@ -924,10 +959,6 @@ noinline fn runJsNexus7Loop(cal: *testcard.CalibRect, stats: *net_mod.LiveStats)
         stats.fb_pitch = fb.pitch;
         multikernel.publishFb(stats.fb_arm_addr, fb.width, fb.height, fb.pitch);
 
-        if (audio_dev.active) {
-            audio_dev.pumpEngine(&demo_engine, mixEngineAudio);
-        }
-
         // Poll USB HID (5x ESC or 5x L+R exits cleanly, H toggles HUD, 1..9/0/Q..I jump scenes!)
         const now_p = hw.nowUs();
         if (exit_taps > 0 and (now_p -% last_tap_us) > 2_500_000) exit_taps = 0;
@@ -937,53 +968,243 @@ noinline fn runJsNexus7Loop(cal: *testcard.CalibRect, stats: *net_mod.LiveStats)
             if (both_now and !both_btns_down) {
                 exit_taps += 1;
                 last_tap_us = now_p;
-                if (exit_taps >= 5) return .desktop;
+                if (exit_taps >= 5) {
+                    setCore2AudioMode(0);
+                    return .desktop;
+                }
             }
             both_btns_down = both_now;
 
             if (hid.key_pressed == 0x29) {
                 exit_taps += 1;
                 last_tap_us = now_p;
-                if (exit_taps >= 5) return .desktop;
-            } else if (hid.key_pressed != 0) {
-                switch (hid.key_pressed) {
-                    0x0B => stats.hud_on = !stats.hud_on,
-                    0x1E => jumpStageByNumber(&demo_engine, 1),
-                    0x1F => jumpStageByNumber(&demo_engine, 2),
-                    0x20 => jumpStageByNumber(&demo_engine, 3),
-                    0x21 => jumpStageByNumber(&demo_engine, 4),
-                    0x22 => jumpStageByNumber(&demo_engine, 5),
-                    0x23 => jumpStageByNumber(&demo_engine, 6),
-                    0x24 => jumpStageByNumber(&demo_engine, 7),
-                    0x25 => jumpStageByNumber(&demo_engine, 8),
-                    0x26 => jumpStageByNumber(&demo_engine, 9),
-                    0x27 => jumpStageByNumber(&demo_engine, 10),
-                    0x14 => jumpStageByNumber(&demo_engine, 11),
-                    0x1A => jumpStageByNumber(&demo_engine, 12),
-                    0x08 => jumpStageByNumber(&demo_engine, 13),
-                    0x15 => jumpStageByNumber(&demo_engine, 14),
-                    0x17 => jumpStageByNumber(&demo_engine, 15),
-                    0x1C => jumpStageByNumber(&demo_engine, 16),
-                    0x18 => jumpStageByNumber(&demo_engine, 17),
-                    0x0C => jumpStageByNumber(&demo_engine, 18),
-                    else => {},
+                if (exit_taps >= 5) {
+                    setCore2AudioMode(0);
+                    return .desktop;
                 }
+            } else if (hid.key_pressed != 0) {
+                const jmp: u8 = switch (hid.key_pressed) {
+                    0x0B => blk: {
+                        stats.hud_on = !stats.hud_on;
+                        break :blk 0;
+                    },
+                    0x1E => 1,
+                    0x1F => 2,
+                    0x20 => 3,
+                    0x21 => 4,
+                    0x22 => 5,
+                    0x23 => 6,
+                    0x24 => 7,
+                    0x25 => 8,
+                    0x26 => 9,
+                    0x27 => 10,
+                    0x14 => 11,
+                    0x1A => 12,
+                    0x08 => 13,
+                    0x15 => 14,
+                    0x17 => 15,
+                    0x1C => 16,
+                    0x18 => 17,
+                    0x0C => 18,
+                    else => 0,
+                };
+                if (jmp != 0) {
+                    setCore2AudioMode(2);
+                    jumpStageByNumber(&demo_engine, jmp);
+                    setCore2AudioMode(1);
+                }
+            }
+        }
+
+        // Drain up to 8 network packets per JS frame so SSH & screenshots stay super responsive!
+        var np: u32 = 0;
+        while (np < 8) : (np += 1) {
+            const act = net_stack.poll(stats);
+            switch (act) {
+                .none => break,
+                .jump_stage => |st| {
+                    setCore2AudioMode(2);
+                    jumpStageByNumber(&demo_engine, st);
+                    setCore2AudioMode(1);
+                },
+                .set_app => |m| switch (m) {
+                    0 => {
+                        setCore2AudioMode(0);
+                        return .desktop;
+                    },
+                    1 => return .nexus7,
+                    2 => {
+                        setCore2AudioMode(0);
+                        return .testcard;
+                    },
+                    4 => return .rex_demo,
+                    else => {},
+                },
+                .set_testcard => |on| if (on) {
+                    setCore2AudioMode(0);
+                    return .testcard;
+                },
+                .reboot => doReboot(),
+                .crash_core0 => panic("Core 0 Panic inside JS Nexus 7 (OS-3 Self-Heal!)", null, null),
+                .exec_hotload => |sz| doHotload(sz),
+                else => {},
+            }
+        }
+
+        fps_frames += 1;
+        const now_fps = hw.nowUs();
+        const win_dt = now_fps -% fps_window_us;
+        if (win_dt >= 1_000_000) {
+            stats.fps_x10 = @intCast((@as(u64, fps_frames) * 10_000_000) / win_dt);
+            fps_frames = 0;
+            fps_window_us = now_fps;
+        }
+    }
+}
+
+/// Mode 5: REMOX-EBT Native Programming Language Demo (.rex compiled ON-DEVICE to ARMv7-A machine code!)
+/// Compiles `nexus_wide.rex` in <0.5 ms and renders 60 FPS full 16:9 widescreen + Core 2 real-time MOD music!
+var rex_fb_buf: [424 * 256]u32 align(64) = undefined;
+
+noinline fn runRexDemoLoop(cal: *testcard.CalibRect, stats: *net_mod.LiveStats) OsMode {
+    if (!hw.IS_ARMV7) return .desktop;
+
+    // Load `nexus_wide.rex` from REMOXFS if user customized it, else use built-in & persist to REMOXFS!
+    var src_buf: [8192]u8 = undefined;
+    var src: []const u8 = rex_lang.DEMO_SHADER_REX;
+    if (remoxfs.readFile("nexus_wide.rex", &src_buf)) |n| {
+        if (n > 16) src = src_buf[0..n];
+    } else {
+        _ = remoxfs.writeFile("nexus_wide.rex", rex_lang.DEMO_SHADER_REX, .rex, "remox-ebt");
+    }
+
+    const cr = rex_lang.compile(src);
+    if (!cr.ok) {
+        log_mod.logFmt("REX-EBT compile error: {s}", .{cr.errSlice()});
+        return .desktop;
+    }
+    const render_fn = cr.entry.?;
+    log_mod.logFmt("REX-EBT compiled nexus_wide.rex -> {d} ARMv7 insns ({d} B) in {d} us!", .{
+        cr.insn_count, cr.insn_count * 4, cr.compile_us,
+    });
+
+    const REX_W: u32 = 424;
+    const REX_H: u32 = 256;
+    const JS_FB_W: u32 = 442;
+    const JS_FB_H: u32 = 268;
+    const fb = mailbox.initFramebuffer(JS_FB_W, JS_FB_H, true);
+    if (!fb.ok) return .desktop;
+    const pitch_u32: usize = @as(usize, fb.pitch) / 4;
+    const double_buf = (fb.virt_height >= fb.height * 2);
+    var cur_page: u32 = 0;
+
+    console_mod.fillRect(fb.backBuffer(0), pitch_u32, fb.width, fb.height, 0, 0, fb.width, fb.height, 0xFF00_0000);
+    if (double_buf) {
+        console_mod.fillRect(fb.backBuffer(1), pitch_u32, fb.width, fb.height, 0, 0, fb.width, fb.height, 0xFF00_0000);
+    }
+    const pad_x: u32 = @intCast(@min(@divTrunc(cal.left * @as(i32, JS_FB_W), @max(@as(i32, @intCast(cal.fb_w)), 1)), 18));
+    const pad_y: u32 = @intCast(@min(@divTrunc(cal.top * @as(i32, JS_FB_H), @max(@as(i32, @intCast(cal.fb_h)), 1)), 12));
+
+    const sin_lut = n7_assets.findAsset("sin_lut.bin") orelse return .desktop;
+    const sin_ptr: u32 = @truncate(@intFromPtr(sin_lut.ptr));
+    const fb_ptr: u32 = @truncate(@intFromPtr(&rex_fb_buf[0]));
+
+    setCore2AudioMode(2);
+    demo_engine.initInPlace();
+    setCore2AudioMode(1);
+
+    stats.testcard_on = false;
+    stats.wide_on = true;
+    stats.hud_on = true;
+    stats.stage_label = "REX-EBT (.rex -> ARMv7 Native 16:9)";
+
+    var tick: u32 = 0;
+    var fps_window_us: u64 = hw.nowUs();
+    var fps_frames: u32 = 0;
+    var exit_taps: u8 = 0;
+    var last_tap_us: u64 = 0;
+    var both_btns_down = false;
+    var hud_buf: [96]u8 = undefined;
+
+    while (true) {
+        multikernel.beat(0);
+
+        const r0 = hw.nowUs();
+        // Execute our ON-DEVICE compiled native ARMv7-A machine code!
+        _ = render_fn(fb_ptr, REX_W, REX_H, tick, sin_ptr);
+        const r1 = hw.nowUs();
+        stats.ren_us = @intCast(r1 -% r0);
+
+        const draw_page: u32 = if (double_buf) (1 - cur_page) else 0;
+        const page_addr = fb.arm_addr + @as(usize, draw_page) * @as(usize, fb.height) * @as(usize, fb.pitch);
+        const dst: [*]u32 = @ptrFromInt(page_addr);
+        var ry: usize = 0;
+        while (ry < REX_H) : (ry += 1) {
+            @memcpy(dst[(ry + pad_y) * pitch_u32 + pad_x ..][0..REX_W], rex_fb_buf[ry * REX_W ..][0..REX_W]);
+        }
+
+        if (stats.hud_on) {
+            const htxt = std.fmt.bufPrint(&hud_buf, "REX-EBT ARMv7 | {d}.{d} FPS ({d}.{d}ms) | {d} insns ({d}us) | 5xESC", .{
+                stats.fps_x10 / 10, stats.fps_x10 % 10,
+                stats.ren_us / 1000, (stats.ren_us % 1000) / 100,
+                cr.insn_count, cr.compile_us,
+            }) catch hud_buf[0..0];
+            const dst_vol: [*]volatile u32 = @ptrFromInt(page_addr);
+            console_mod.fillRect(dst_vol, pitch_u32, fb.width, fb.height, pad_x + 4, pad_y + 4, @min(htxt.len * 6 + 10, REX_W - 8), 11, 0xFF00_0000);
+            console_mod.drawStringProp(dst, pitch_u32, fb.width, fb.height, @intCast(pad_x + 8), @intCast(pad_y + 6), htxt, 0xFF6D_A37E, 1);
+        }
+        hw.dsb();
+        _ = mailbox.waitVSync();
+        if (double_buf) {
+            cur_page = draw_page;
+            _ = mailbox.setVirtualOffset(0, cur_page * fb.height);
+        }
+        syncFbStats(stats, fb, cur_page);
+        tick +%= 1;
+
+        const now_p = hw.nowUs();
+        if (exit_taps > 0 and (now_p -% last_tap_us) > 2_500_000) exit_taps = 0;
+        const hid = net_stack.eth.pollHid();
+        if (hid.has_event) {
+            const both_now = (hid.mouse_buttons & 3) == 3;
+            if (both_now and !both_btns_down) {
+                exit_taps += 1;
+                last_tap_us = now_p;
+                if (exit_taps >= 5) {
+                    setCore2AudioMode(0);
+                    return .desktop;
+                }
+            }
+            both_btns_down = both_now;
+            if (hid.key_pressed == 0x29) {
+                exit_taps += 1;
+                last_tap_us = now_p;
+                if (exit_taps >= 5) {
+                    setCore2AudioMode(0);
+                    return .desktop;
+                }
+            } else if (hid.key_pressed == 0x0B) {
+                stats.hud_on = !stats.hud_on;
             }
         }
 
         const act = net_stack.poll(stats);
         switch (act) {
             .none => {},
-            .jump_stage => |st| jumpStageByNumber(&demo_engine, st),
             .set_app => |m| switch (m) {
-                0 => return .desktop,
+                0 => {
+                    setCore2AudioMode(0);
+                    return .desktop;
+                },
                 1 => return .nexus7,
-                2 => return .testcard,
+                2 => {
+                    setCore2AudioMode(0);
+                    return .testcard;
+                },
+                3 => return .js_nexus7,
                 else => {},
             },
-            .set_testcard => |on| if (on) return .testcard,
             .reboot => doReboot(),
-            .crash_core0 => panic("Core 0 Panic inside JS Nexus 7 (OS-3 Self-Heal!)", null, null),
             .exec_hotload => |sz| doHotload(sz),
             else => {},
         }
@@ -1111,6 +1332,19 @@ export fn kernelMain(r0: u32, r1: u32, r2: u32, boot_cpsr: u32) callconv(.c) nor
         const js_res = js_runtime.eval("`ES2023 OK: 2**10=${2**10} sin(pi/2)=${Math.sin(Math.PI/2).toFixed(3)} year=${new Uint16Array([1994])[0]}`", &js_out);
         const trimmed = std.mem.trimEnd(u8, js_res, "\r\n ");
         con.printLine(0xFFFF_D060, 1, "QuickJS  : {s}", .{trimmed});
+    }
+
+    // Boot self-test of REMOX-EBT Native Programming Language (.rex -> ARMv7 machine code!)
+    if (hw.IS_ARMV7) {
+        const cr = rex_lang.compile("fn fib(n){ let a=0; let b=1; let i=0; while(i<n){ let t=a+b; a=b; b=t; i=i+1; } return a; }");
+        if (cr.ok) {
+            const f20 = cr.entry.?(20, 0, 0, 0, 0);
+            con.printLine(0xFF6D_A37E, 1, "REX-EBT  : ARMv7 JIT OK! fib(20)={d} ({d} insns compiled in {d}us)", .{
+                f20, cr.insn_count, cr.compile_us,
+            });
+        }
+        // Enable Core 2 Real-Time 44.1kHz Audio DSP!
+        sched.core2_audio_pump = core2AudioPump;
     }
 
     var stats: net_mod.LiveStats = .{
