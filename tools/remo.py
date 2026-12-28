@@ -257,6 +257,47 @@ def install_rapp(ip: str, rapp_path: str) -> None:
     print(f"Installed '{name}' v{ver} into slot {slot} in {(time.time() - t0) * 1000:.0f} ms (no reboot)! ⚡")
 
 
+def fetch_file_udp(ip: str, opcode: int, name: str) -> bytes:
+    out = bytearray()
+    off = 0
+    seq = 1
+    while True:
+        payload = struct.pack("<I", off) + name.encode("utf-8")
+        r = send_cmd(ip, opcode, payload, seq=seq, retries=5, timeout=1.0)
+        seq = (seq + 1) & 0xFFFF
+        if r[4] == 0xBF:
+            raise RuntimeError(f"File not found or CRC error: {name}")
+        total = struct.unpack_from("<I", r, 8)[0]
+        chunk = r[12:]
+        out.extend(chunk)
+        off += len(chunk)
+        if off >= total or len(chunk) == 0:
+            return bytes(out[:total])
+
+
+def upload_file_stage(ip: str, data: bytes, label: str) -> int:
+    crc = zlib.crc32(data) & 0xFFFFFFFF
+    total = len(data)
+    t0 = time.time()
+    print(f"Uploading {label} ({total} bytes, CRC32=0x{crc:08X}) to {ip}...")
+    resp = send_cmd(ip, 0x33, struct.pack("<II", total, crc), seq=1, retries=5, timeout=1.0)
+    if resp[4] != 0xB3:
+        raise RuntimeError(f"FILE_PUT_BEGIN rejected: 0x{resp[4]:02X}")
+
+    chunk_sz = 1280
+    off = 0
+    seq = 2
+    while off < total:
+        chunk = data[off : off + chunk_sz]
+        r = send_cmd(ip, 0x34, struct.pack("<I", off) + chunk, seq=seq, retries=6, timeout=0.5)
+        if r[4] != 0xB4:
+            raise RuntimeError(f"FILE_PUT_CHUNK rejected at {off}")
+        off += len(chunk)
+        seq = (seq + 1) & 0xFFFF
+    print(f"  staged in {(time.time() - t0) * 1000:.0f} ms")
+    return seq
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description="REMO-NET Mars Rover CLI")
     ap.add_argument("--ip", help="Target Pi IP (auto-discovers if omitted)")
@@ -284,6 +325,28 @@ def main() -> None:
     p_js.add_argument("-f", "--file", help="Read JS code from a file")
 
     sub.add_parser("trace", help="OSDI '26 kSTEP: Dump deterministic 4-core scheduler trace ring")
+    sub.add_parser("sd-info", help="Show EMMC SD card, MBR partitions, FAT32 & REMOXFS v1 status")
+    sub.add_parser("sd-ls", help="List files on Raspberry Pi FAT32 boot partition")
+    p_scat = sub.add_parser("sd-cat", help="Read a file from FAT32 boot partition (e.g. config.txt)")
+    p_scat.add_argument("name")
+    p_sput = sub.add_parser("sd-put", help="CoW-safe remote flash a file onto FAT32 boot partition (CRC32 verified!)")
+    p_sput.add_argument("local_path")
+    p_sput.add_argument("remote_name", nargs="?")
+
+    p_ffmt = sub.add_parser("fs-format", help="Format custom REMOXFS v1 CoW filesystem (Partition 0x52 or REMOXFS.IMG)")
+    p_ffmt.add_argument("--mb", type=int, default=8, help="Container size in MB if no Partition 0x52 exists (default 8)")
+    sub.add_parser("fs-ls", help="List files in REMOXFS v1 CoW filesystem with txg, rev, CRC32 & provenance")
+    p_fcat = sub.add_parser("fs-cat", help="Read & CRC32-verify a file from REMOXFS v1")
+    p_fcat.add_argument("name")
+    p_fput = sub.add_parser("fs-put", help="Atomically CoW-write a file to REMOXFS v1")
+    p_fput.add_argument("local_path")
+    p_fput.add_argument("name", nargs="?")
+    p_fput.add_argument("--kind", choices=["auto", "raw", "text", "rapp", "js", "rex", "cfg"], default="auto")
+    p_frm = sub.add_parser("fs-rm", help="Atomically CoW-delete a file from REMOXFS v1")
+    p_frm.add_argument("name")
+    p_frun = sub.add_parser("fs-run", help="Load a persistent .rapp binary from REMOXFS v1 & launch on SMP Cores 1..3!")
+    p_frun.add_argument("name")
+
     sub.add_parser("hdmi-regs", help="Inspect live BCM283x HVS, PixelValve2 & HDMI Packet RAM registers")
     p_fs = sub.add_parser("freesync", help="Experimental AMD FreeSync over HDMI 1.4 (SPD InfoFrame + VFP stretch)")
     p_fs.add_argument("state", choices=["on", "off"])
@@ -381,6 +444,69 @@ def main() -> None:
     elif args.cmd == "trace":
         r = send_cmd(ip, 0x2A)
         print(r[8:].decode("utf-8", errors="replace"), end="")
+    elif args.cmd == "sd-info":
+        r = send_cmd(ip, 0x30, timeout=1.5)
+        print(r[8:].decode("utf-8", errors="replace"), end="")
+    elif args.cmd == "sd-ls":
+        r = send_cmd(ip, 0x31, timeout=1.5)
+        print(r[8:].decode("utf-8", errors="replace"), end="")
+    elif args.cmd == "sd-cat":
+        data = fetch_file_udp(ip, 0x32, args.name)
+        sys.stdout.buffer.write(data)
+        if data and not data.endswith(b"\n"):
+            sys.stdout.buffer.write(b"\n")
+    elif args.cmd == "sd-put":
+        if not os.path.exists(args.local_path):
+            sys.exit(f"File not found: {args.local_path}")
+        data = open(args.local_path, "rb").read()
+        rname = args.remote_name or os.path.basename(args.local_path)
+        seq = upload_file_stage(ip, data, f"FAT32:{rname}")
+        r = send_cmd(ip, 0x35, rname.encode("utf-8"), seq=seq, retries=4, timeout=4.0)
+        if r[4] != 0xB5 or len(r) < 13 or r[8] != 1:
+            sys.exit(f"FAT32 write failed (reply=0x{r[4]:02X})")
+        crc = struct.unpack_from("<I", r, 9)[0]
+        print(f"[{ip}] FAT32 CoW-wrote '{rname}' ({len(data)} B, read-back CRC32=0x{crc:08X} OK)! 💾")
+    elif args.cmd == "fs-format":
+        r = send_cmd(ip, 0x36, struct.pack("<H", args.mb), retries=1, timeout=15.0)
+        ok = (r[4] == 0xB6 and len(r) >= 9 and r[8] == 1)
+        print(f"[{ip}] REMOXFS format -> {'OK 🦖💾' if ok else 'FAILED'}")
+        print(r[9:].decode("utf-8", errors="replace"), end="")
+    elif args.cmd == "fs-ls":
+        r = send_cmd(ip, 0x37, timeout=1.5)
+        print(r[8:].decode("utf-8", errors="replace"), end="")
+    elif args.cmd == "fs-cat":
+        data = fetch_file_udp(ip, 0x38, args.name)
+        sys.stdout.buffer.write(data)
+        if data and not data.endswith(b"\n"):
+            sys.stdout.buffer.write(b"\n")
+    elif args.cmd == "fs-put":
+        if not os.path.exists(args.local_path):
+            sys.exit(f"File not found: {args.local_path}")
+        data = open(args.local_path, "rb").read()
+        rname = args.name or os.path.basename(args.local_path)
+        kind_map = {"raw": 0, "text": 1, "rapp": 2, "js": 3, "rex": 4, "cfg": 5}
+        if args.kind == "auto":
+            ext = os.path.splitext(rname)[1].lower()
+            kind = {".txt": 1, ".md": 1, ".rapp": 2, ".js": 3, ".rex": 4, ".cfg": 5}.get(ext, 0)
+        else:
+            kind = kind_map[args.kind]
+        seq = upload_file_stage(ip, data, f"REMOXFS:{rname}")
+        r = send_cmd(ip, 0x39, bytes([kind]) + rname.encode("utf-8"), seq=seq, retries=4, timeout=4.0)
+        if r[4] != 0xB9 or len(r) < 13 or r[8] != 1:
+            sys.exit(f"REMOXFS write failed (reply=0x{r[4]:02X})")
+        txg = struct.unpack_from("<I", r, 9)[0]
+        print(f"[{ip}] REMOXFS CoW committed '{rname}' ({len(data)} B, txg=#{txg}, CRC32 verified)! 🦖💾")
+    elif args.cmd == "fs-rm":
+        r = send_cmd(ip, 0x3A, args.name.encode("utf-8"), timeout=2.0)
+        ok = (r[4] == 0xBA and len(r) >= 9 and r[8] == 1)
+        print(f"[{ip}] REMOXFS rm '{args.name}' -> {'OK' if ok else 'not found'}")
+    elif args.cmd == "fs-run":
+        r = send_cmd(ip, 0x3B, args.name.encode("utf-8"), timeout=2.0)
+        pid = struct.unpack_from("<I", r, 8)[0] if len(r) >= 12 else 0
+        if pid:
+            print(f"[{ip}] Launched persistent REMOXFS app '{args.name}' -> PID {pid} on SMP Cores 1..3! 🚀")
+        else:
+            sys.exit(f"Failed to run '{args.name}' from REMOXFS")
     elif args.cmd == "hdmi-regs":
         r = send_cmd(ip, 0x2B)
         print(r[8:].decode("utf-8", errors="replace"), end="")

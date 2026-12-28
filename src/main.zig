@@ -15,6 +15,9 @@ const smp = @import("smp.zig");
 const sched = @import("sched.zig");
 const app_loader = @import("app_loader.zig");
 const js_runtime = @import("js_runtime.zig");
+const emmc = @import("emmc.zig");
+const fat32 = @import("fat32.zig");
+const remoxfs = @import("remoxfs.zig");
 
 const OsMode = enum { desktop, nexus7, testcard };
 
@@ -63,6 +66,61 @@ fn doReboot() noreturn {
     audio_dev.stop();
     net_stack.eth.shutdown();
     hotload.hardReboot();
+}
+
+/// Safe QEMU-only automated storage self-test (ONLY executes if virtual SD contains QEMUTEST.TXT!).
+noinline fn runQemuStorageSelfTest() void {
+    hw.uartPuts("\n=== QEMU STORAGE SELF-TEST (EMMC + FAT32 + REMOXFS v1) ===\n");
+    var buf: [1024]u8 = undefined;
+    hw.uartPuts(remoxfs.formatInfo(&buf));
+    hw.uartPuts(fat32.listRoot(&buf));
+
+    // 1. Test FAT32 read + CoW-safe overwrite + read-back
+    const new_cfg = "hdmi_group=1\nhdmi_mode=16\n# written by REMOX FAT32 CoW!\n";
+    if (!fat32.writeFile("config.txt", new_cfg)) {
+        hw.uartPuts("FAIL: fat32.writeFile(config.txt)\n");
+        return;
+    }
+    const rlen = fat32.readFile("config.txt", &buf) orelse {
+        hw.uartPuts("FAIL: fat32.readFile(config.txt)\n");
+        return;
+    };
+    if (!std.mem.eql(u8, buf[0..rlen], new_cfg)) {
+        hw.uartPuts("FAIL: fat32 config.txt content mismatch\n");
+        return;
+    }
+    hw.uartPuts("PASS: FAT32 CoW write & read-back verified!\n");
+
+    // 2. Test REMOXFS format + CoW writes + v2 overwrite + cold remount + CRC32 read!
+    if (!remoxfs.format(4)) {
+        hw.uartPuts("FAIL: remoxfs.format(4)\n");
+        return;
+    }
+    if (!remoxfs.writeFile("hello.rex", "fn main() { return 42; }\n", .rex, "selftest")) {
+        hw.uartPuts("FAIL: remoxfs.writeFile v1\n");
+        return;
+    }
+    const v2_body = "fn main() { return 1994; } // updated CoW v2!\n";
+    if (!remoxfs.writeFile("hello.rex", v2_body, .rex, "selftest")) {
+        hw.uartPuts("FAIL: remoxfs.writeFile v2\n");
+        return;
+    }
+    // Cold remount from SD card to prove Dual Ping-Pong Superblock persistence!
+    if (!remoxfs.mount()) {
+        hw.uartPuts("FAIL: remoxfs cold remount\n");
+        return;
+    }
+    const rfs_len = remoxfs.readFile("hello.rex", &buf) orelse {
+        hw.uartPuts("FAIL: remoxfs.readFile(hello.rex)\n");
+        return;
+    };
+    if (!std.mem.eql(u8, buf[0..rfs_len], v2_body)) {
+        hw.uartPuts("FAIL: remoxfs content mismatch\n");
+        return;
+    }
+    hw.uartPuts(remoxfs.formatLs(&buf));
+    hw.uartPuts("PASS: REMOXFS v1 CoW + Dual Superblock + CRC32 verified!\n");
+    hw.uartPuts("=== ALL STORAGE SELF-TESTS PASSED ===\n");
 }
 
 /// Fast burst blit of exact 4:3 480x360 core centered inside 640x360 with pure OLED black pillars,
@@ -705,6 +763,28 @@ export fn kernelMain(r0: u32, r1: u32, r2: u32, boot_cpsr: u32) callconv(.c) nor
 
     demo_engine.initInPlace();
     _ = app_loader.installedCount();
+
+    // Bare-metal SD Card (Arasan EMMC) + FAT32 Boot Partition + REMOXFS v1 CoW Filesystem!
+    if (emmc.init()) {
+        const fat_ok = fat32.mount();
+        const rfs_ok = remoxfs.mount();
+        con.printLine(0xFF90_E0FF, 1, "Storage  : EMMC {d}MB | FAT32={s} | REMOXFS={s} (txg={d} files={d})", .{
+            (emmc.card.total_sectors * 512) / (1024 * 1024),
+            if (fat_ok) "OK" else "no",
+            if (rfs_ok) @tagName(remoxfs.fs.backing) else "unformatted",
+            remoxfs.fs.sb.txg,
+            remoxfs.fs.sb.file_count,
+        });
+        // Safe QEMU-only automated storage self-test (ONLY runs if QEMUTEST.TXT exists on virtual SD!)
+        if (fat_ok and fat32.findFile("QEMUTEST.TXT") != null) {
+            runQemuStorageSelfTest();
+        }
+    } else {
+        con.printLine(0xFFFF_9080, 1, "Storage  : EMMC unavailable (stage={s} irpt=0x{X:0>8})", .{
+            emmc.card.last_stage, emmc.card.last_irpt,
+        });
+    }
+
     if (js_runtime.init()) {
         var js_out: [160]u8 = undefined;
         const js_res = js_runtime.eval("`ES2023 OK: 2**10=${2**10} sin(pi/2)=${Math.sin(Math.PI/2).toFixed(3)} year=${new Uint16Array([1994])[0]}`", &js_out);

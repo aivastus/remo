@@ -10,6 +10,8 @@ const smp = @import("smp.zig");
 const app_loader = @import("app_loader.zig");
 const js_runtime = @import("js_runtime.zig");
 const mailbox = @import("mailbox.zig");
+const fat32 = @import("fat32.zig");
+const remoxfs = @import("remoxfs.zig");
 
 pub const REMO_UDP_PORT: u16 = 7777;
 pub const REMO_BEACON_PORT: u16 = 7778;
@@ -90,6 +92,7 @@ pub const NetStack = struct {
     udp_rx_count: u32 = 0,
     upload: UploadState = .{},
     app_upload: UploadState = .{},
+    file_upload: UploadState = .{},
 
     rx_frame_buf: [1536]u8 = undefined,
     tx_frame_buf: [1536]u8 = undefined,
@@ -678,6 +681,188 @@ pub const NetStack = struct {
                 }
                 const txt = mailbox.formatDisplayRegs(reply[8..]);
                 self.sendUdp(src_mac, self.ip, src_ip, REMO_UDP_PORT, src_port, reply[0 .. 8 + txt.len]);
+                return .none;
+            },
+            0x30 => {
+                // SD_INFO: EMMC + MBR + FAT32 + REMOXFS telemetry
+                reply[4] = 0xB0;
+                const txt = remoxfs.formatInfo(reply[8..]);
+                self.sendUdp(src_mac, self.ip, src_ip, REMO_UDP_PORT, src_port, reply[0 .. 8 + txt.len]);
+                return .none;
+            },
+            0x31 => {
+                // FAT_LS: List files on FAT32 Boot Partition
+                reply[4] = 0xB1;
+                const txt = fat32.listRoot(reply[8..]);
+                self.sendUdp(src_mac, self.ip, src_ip, REMO_UDP_PORT, src_port, reply[0 .. 8 + txt.len]);
+                return .none;
+            },
+            0x32 => {
+                // FAT_CAT <offset:u32> <name...> -> 0xB2 <total_size:u32> <bytes...>
+                if (body.len < 5) return .none;
+                const off: usize = std.mem.readInt(u32, body[0..4], .little);
+                const fname = body[4..];
+                const stage = fat32.stageSlice(fat32.MAX_STAGE_SIZE);
+                const total = fat32.readFile(fname, stage) orelse {
+                    reply[4] = 0xBF;
+                    self.sendUdp(src_mac, self.ip, src_ip, REMO_UDP_PORT, src_port, reply[0..8]);
+                    return .none;
+                };
+                reply[4] = 0xB2;
+                std.mem.writeInt(u32, reply[8..12], @intCast(total), .little);
+                var copied: usize = 0;
+                if (off < total) {
+                    copied = @min(@as(usize, 1300), total - off);
+                    @memcpy(reply[12 .. 12 + copied], stage[off .. off + copied]);
+                }
+                self.sendUdp(src_mac, self.ip, src_ip, REMO_UDP_PORT, src_port, reply[0 .. 12 + copied]);
+                return .none;
+            },
+            0x33 => {
+                // FILE_PUT_BEGIN <total_size:u32> <crc32:u32>
+                if (body.len < 8) return .none;
+                const total_size = std.mem.readInt(u32, body[0..4], .little);
+                const exp_crc = std.mem.readInt(u32, body[4..8], .little);
+                if (total_size > fat32.MAX_STAGE_SIZE) {
+                    reply[4] = 0xBF;
+                    self.sendUdp(src_mac, self.ip, src_ip, REMO_UDP_PORT, src_port, reply[0..8]);
+                    return .none;
+                }
+                self.file_upload = .{
+                    .active = true,
+                    .total_size = total_size,
+                    .expected_crc = exp_crc,
+                    .bytes_written = 0,
+                    .chunks_rx = 0,
+                    .last_rx_us = hw.nowUs(),
+                };
+                reply[4] = 0xB3;
+                std.mem.writeInt(u32, reply[8..12], total_size, .little);
+                self.sendUdp(src_mac, self.ip, src_ip, REMO_UDP_PORT, src_port, reply[0..12]);
+                return .none;
+            },
+            0x34 => {
+                // FILE_PUT_CHUNK <offset:u32> <bytes...>
+                if (!self.file_upload.active or body.len < 4) return .none;
+                const off = std.mem.readInt(u32, body[0..4], .little);
+                const chunk = body[4..];
+                if (@as(u64, off) + chunk.len <= self.file_upload.total_size) {
+                    const dst = fat32.stageSlice(self.file_upload.total_size);
+                    @memcpy(dst[off .. off + chunk.len], chunk);
+                    const end_off: u32 = off + @as(u32, @intCast(chunk.len));
+                    if (end_off > self.file_upload.bytes_written) self.file_upload.bytes_written = end_off;
+                    self.file_upload.chunks_rx +%= 1;
+                    self.file_upload.last_rx_us = hw.nowUs();
+                }
+                reply[4] = 0xB4;
+                std.mem.writeInt(u32, reply[8..12], off, .little);
+                self.sendUdp(src_mac, self.ip, src_ip, REMO_UDP_PORT, src_port, reply[0..12]);
+                return .none;
+            },
+            0x35 => {
+                // FAT_PUT_COMMIT <name...> -> verify CRC32 & CoW-write to FAT32 Boot Partition!
+                if (!self.file_upload.active or body.len < 1) return .none;
+                const staged = fat32.stageSlice(self.file_upload.total_size);
+                const actual_crc = hotload.crc32(staged);
+                self.file_upload.active = false;
+                if (actual_crc != self.file_upload.expected_crc) {
+                    reply[4] = 0xBF;
+                    std.mem.writeInt(u32, reply[8..12], actual_crc, .little);
+                    self.sendUdp(src_mac, self.ip, src_ip, REMO_UDP_PORT, src_port, reply[0..12]);
+                    return .none;
+                }
+                const ok = fat32.writeFile(body, staged);
+                reply[4] = 0xB5;
+                reply[8] = if (ok) 1 else 0;
+                std.mem.writeInt(u32, reply[9..13], actual_crc, .little);
+                self.sendUdp(src_mac, self.ip, src_ip, REMO_UDP_PORT, src_port, reply[0..13]);
+                return .none;
+            },
+            0x36 => {
+                // RFS_FORMAT <size_mb:u16>
+                const sz_mb: u32 = if (body.len >= 2) std.mem.readInt(u16, body[0..2], .little) else 8;
+                const ok = remoxfs.format(if (sz_mb == 0) 8 else sz_mb);
+                reply[4] = 0xB6;
+                reply[8] = if (ok) 1 else 0;
+                const txt = remoxfs.formatInfo(reply[9..]);
+                self.sendUdp(src_mac, self.ip, src_ip, REMO_UDP_PORT, src_port, reply[0 .. 9 + txt.len]);
+                return .none;
+            },
+            0x37 => {
+                // RFS_LS: List REMOXFS v1 Copy-on-Write files with txg, version, CRC32 & author!
+                reply[4] = 0xB7;
+                const txt = remoxfs.formatLs(reply[8..]);
+                self.sendUdp(src_mac, self.ip, src_ip, REMO_UDP_PORT, src_port, reply[0 .. 8 + txt.len]);
+                return .none;
+            },
+            0x38 => {
+                // RFS_CAT <offset:u32> <name...> -> 0xB8 <total_size:u32> <bytes...>
+                if (body.len < 5) return .none;
+                const off: usize = std.mem.readInt(u32, body[0..4], .little);
+                const fname = body[4..];
+                const stage = fat32.stageSlice(fat32.MAX_STAGE_SIZE);
+                const total = remoxfs.readFile(fname, stage) orelse {
+                    reply[4] = 0xBF;
+                    self.sendUdp(src_mac, self.ip, src_ip, REMO_UDP_PORT, src_port, reply[0..8]);
+                    return .none;
+                };
+                reply[4] = 0xB8;
+                std.mem.writeInt(u32, reply[8..12], @intCast(total), .little);
+                var copied: usize = 0;
+                if (off < total) {
+                    copied = @min(@as(usize, 1300), total - off);
+                    @memcpy(reply[12 .. 12 + copied], stage[off .. off + copied]);
+                }
+                self.sendUdp(src_mac, self.ip, src_ip, REMO_UDP_PORT, src_port, reply[0 .. 12 + copied]);
+                return .none;
+            },
+            0x39 => {
+                // RFS_PUT_COMMIT <kind:u8> <name...> -> Atomic CoW commit to REMOXFS!
+                if (!self.file_upload.active or body.len < 2) return .none;
+                const staged = fat32.stageSlice(self.file_upload.total_size);
+                const actual_crc = hotload.crc32(staged);
+                self.file_upload.active = false;
+                if (actual_crc != self.file_upload.expected_crc) {
+                    reply[4] = 0xBF;
+                    std.mem.writeInt(u32, reply[8..12], actual_crc, .little);
+                    self.sendUdp(src_mac, self.ip, src_ip, REMO_UDP_PORT, src_port, reply[0..12]);
+                    return .none;
+                }
+                const kind: remoxfs.FileKind = switch (body[0]) {
+                    1 => .text,
+                    2 => .rapp,
+                    3 => .js,
+                    4 => .rex,
+                    5 => .cfg,
+                    else => .raw,
+                };
+                const ok = remoxfs.writeFile(body[1..], staged, kind, "remo-net");
+                reply[4] = 0xB9;
+                reply[8] = if (ok) 1 else 0;
+                std.mem.writeInt(u32, reply[9..13], @truncate(remoxfs.fs.sb.txg), .little);
+                self.sendUdp(src_mac, self.ip, src_ip, REMO_UDP_PORT, src_port, reply[0..13]);
+                return .none;
+            },
+            0x3A => {
+                // RFS_RM <name...>
+                const ok = remoxfs.deleteFile(body);
+                reply[4] = 0xBA;
+                reply[8] = if (ok) 1 else 0;
+                self.sendUdp(src_mac, self.ip, src_ip, REMO_UDP_PORT, src_port, reply[0..9]);
+                return .none;
+            },
+            0x3B => {
+                // RFS_RUN <name...> -> Load persistent .rapp from REMOXFS & spawn on SMP Cores 1..3!
+                const stage = fat32.stageSlice(app_loader.MAX_APP_SIZE);
+                var pid: u32 = 0;
+                if (remoxfs.readFile(body, stage)) |sz| {
+                    if (app_loader.installFromBytes(stage[0..sz])) |slot| {
+                        pid = app_loader.launchSlot(slot);
+                    }
+                }
+                reply[4] = 0xBB;
+                std.mem.writeInt(u32, reply[8..12], pid, .little);
+                self.sendUdp(src_mac, self.ip, src_ip, REMO_UDP_PORT, src_port, reply[0..12]);
                 return .none;
             },
             else => return .none,

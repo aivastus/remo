@@ -1,0 +1,646 @@
+//! Bare-Metal MBR + FAT32 Boot Partition Driver (CoW-safe file updates + CRC32 read-back!).
+//! Allows REMOX to inspect & remotely flash Raspberry Pi boot files (config.txt, kernel7.img)
+//! over Ethernet without ever pulling the microSD card!
+
+const std = @import("std");
+const emmc = @import("emmc.zig");
+const hotload = @import("hotload.zig");
+const log_mod = @import("log.zig");
+
+pub const MbrPart = struct {
+    bootable: u8 = 0,
+    part_type: u8 = 0,
+    lba_start: u32 = 0,
+    num_sectors: u32 = 0,
+};
+
+pub const Fat32Volume = struct {
+    mounted: bool = false,
+    parts: [4]MbrPart = .{ .{}, .{}, .{}, .{} },
+    part_lba: u32 = 0,
+    part_sectors: u32 = 0,
+    sectors_per_cluster: u32 = 0,
+    reserved_sectors: u32 = 0,
+    num_fats: u32 = 0,
+    fat_size: u32 = 0,
+    root_cluster: u32 = 0,
+    fat_lba: u32 = 0,
+    data_lba: u32 = 0,
+    total_clusters: u32 = 0,
+    label: [11]u8 = "NO NAME    ".*,
+};
+
+pub const DirEntryLoc = struct {
+    dir_lba: u32,
+    entry_idx: usize, // 0..15 within sector
+    first_cluster: u32,
+    file_size: u32,
+    attr: u8,
+};
+
+pub const ContiguousExtent = struct {
+    start_lba: u32,
+    num_sectors: u32,
+};
+
+pub var vol: Fat32Volume = .{};
+
+// Shared staging RAM buffer for remote file uploads (at 64 MB mark, 16 MB max — clear of kernel/hotload/JS!)
+pub const STAGE_ADDR: usize = 0x0400_0000;
+pub const MAX_STAGE_SIZE: usize = 16 * 1024 * 1024;
+
+pub fn stageSlice(size: usize) []u8 {
+    const clamped = @min(size, MAX_STAGE_SIZE);
+    const ptr: [*]u8 = @ptrFromInt(STAGE_ADDR);
+    return ptr[0..clamped];
+}
+
+pub fn clusterToLba(cluster: u32) u32 {
+    return vol.data_lba + (cluster - 2) * vol.sectors_per_cluster;
+}
+
+/// Convert "config.txt" -> "CONFIG  TXT" (uppercase 8.3 FAT format).
+pub fn toFat83(name: []const u8) ?[11]u8 {
+    const trimmed = std.mem.trim(u8, name, " \r\n\t/");
+    if (trimmed.len == 0) return null;
+    var out: [11]u8 = @splat(' ');
+
+    var dot_pos: ?usize = null;
+    for (trimmed, 0..) |c, i| {
+        if (c == '.') dot_pos = i;
+    }
+
+    const base = if (dot_pos) |dp| trimmed[0..dp] else trimmed;
+    const ext = if (dot_pos) |dp| trimmed[dp + 1 ..] else "";
+    if (base.len == 0 or base.len > 8 or ext.len > 3) return null;
+
+    for (base, 0..) |c, i| out[i] = std.ascii.toUpper(c);
+    for (ext, 0..) |c, i| out[8 + i] = std.ascii.toUpper(c);
+    return out;
+}
+
+/// Convert "CONFIG  TXT" -> "CONFIG.TXT" into buf.
+pub fn formatFat83(raw: *const [11]u8, buf: *[13]u8) []const u8 {
+    var base_len: usize = 8;
+    while (base_len > 0 and raw[base_len - 1] == ' ') base_len -= 1;
+    var ext_len: usize = 3;
+    while (ext_len > 0 and raw[8 + ext_len - 1] == ' ') ext_len -= 1;
+
+    var pos: usize = 0;
+    @memcpy(buf[0..base_len], raw[0..base_len]);
+    pos += base_len;
+    if (ext_len > 0) {
+        buf[pos] = '.';
+        pos += 1;
+        @memcpy(buf[pos .. pos + ext_len], raw[8 .. 8 + ext_len]);
+        pos += ext_len;
+    }
+    return buf[0..pos];
+}
+
+fn isFat32Bpb(sec: *const [512]u8) bool {
+    if (sec[510] != 0x55 or sec[511] != 0xAA) return false;
+    const bps = std.mem.readInt(u16, sec[11..13], .little);
+    const spc = sec[13];
+    const fat16_sz = std.mem.readInt(u16, sec[22..24], .little);
+    const fat32_sz = std.mem.readInt(u32, sec[36..40], .little);
+    return bps == 512 and spc >= 1 and (spc & (spc - 1)) == 0 and fat16_sz == 0 and fat32_sz > 0;
+}
+
+pub fn mount() bool {
+    vol = .{};
+    if (!emmc.card.ready) return false;
+
+    var mbr: [512]u8 = undefined;
+    if (!emmc.readBlock(0, &mbr)) return false;
+    if (mbr[510] != 0x55 or mbr[511] != 0xAA) return false;
+
+    var fat_part_lba: u32 = 0;
+    var fat_part_secs: u32 = 0;
+
+    if (isFat32Bpb(&mbr)) {
+        // Superfloppy FAT32 directly at LBA 0
+        fat_part_lba = 0;
+        fat_part_secs = std.mem.readInt(u32, mbr[32..36], .little);
+    } else {
+        // Parse 4 MBR partition entries at offset 446
+        var p: usize = 0;
+        while (p < 4) : (p += 1) {
+            const off = 446 + p * 16;
+            vol.parts[p] = .{
+                .bootable = mbr[off],
+                .part_type = mbr[off + 4],
+                .lba_start = std.mem.readInt(u32, mbr[off + 8 ..][0..4], .little),
+                .num_sectors = std.mem.readInt(u32, mbr[off + 12 ..][0..4], .little),
+            };
+            const pt = vol.parts[p].part_type;
+            if (fat_part_secs == 0 and (pt == 0x0B or pt == 0x0C or pt == 0x0E) and vol.parts[p].num_sectors > 0) {
+                fat_part_lba = vol.parts[p].lba_start;
+                fat_part_secs = vol.parts[p].num_sectors;
+            }
+        }
+        if (fat_part_secs == 0) return false;
+    }
+
+    var bpb: [512]u8 = undefined;
+    if (!emmc.readBlock(fat_part_lba, &bpb)) return false;
+    if (!isFat32Bpb(&bpb)) return false;
+
+    vol.part_lba = fat_part_lba;
+    vol.part_sectors = if (fat_part_secs > 0) fat_part_secs else std.mem.readInt(u32, bpb[32..36], .little);
+    vol.sectors_per_cluster = bpb[13];
+    vol.reserved_sectors = std.mem.readInt(u16, bpb[14..16], .little);
+    vol.num_fats = bpb[16];
+    vol.fat_size = std.mem.readInt(u32, bpb[36..40], .little);
+    vol.root_cluster = std.mem.readInt(u32, bpb[44..48], .little);
+    @memcpy(&vol.label, bpb[71..82]);
+
+    vol.fat_lba = vol.part_lba + vol.reserved_sectors;
+    vol.data_lba = vol.fat_lba + vol.num_fats * vol.fat_size;
+    const data_sectors = vol.part_sectors -| (vol.reserved_sectors + vol.num_fats * vol.fat_size);
+    vol.total_clusters = data_sectors / vol.sectors_per_cluster;
+    vol.mounted = true;
+
+    log_mod.logFmt("FAT32: mounted '{s}' LBA={d} spc={d} clusters={d}", .{
+        &vol.label, vol.part_lba, vol.sectors_per_cluster, vol.total_clusters,
+    });
+    return true;
+}
+
+fn readFatEntry(cluster: u32) ?u32 {
+    if (cluster < 2 or cluster >= vol.total_clusters + 2) return null;
+    const fat_offset: u32 = cluster * 4;
+    const fat_sec = vol.fat_lba + (fat_offset / 512);
+    const ent_off = fat_offset % 512;
+    var sec: [512]u8 = undefined;
+    if (!emmc.readBlock(fat_sec, &sec)) return null;
+    return std.mem.readInt(u32, sec[ent_off..][0..4], .little) & 0x0FFF_FFFF;
+}
+
+fn writeFatEntry(cluster: u32, val: u32) bool {
+    if (cluster < 2 or cluster >= vol.total_clusters + 2) return false;
+    const fat_offset: u32 = cluster * 4;
+    const rel_sec = fat_offset / 512;
+    const ent_off = fat_offset % 512;
+
+    var sec: [512]u8 = undefined;
+    if (!emmc.readBlock(vol.fat_lba + rel_sec, &sec)) return false;
+    const existing = std.mem.readInt(u32, sec[ent_off..][0..4], .little);
+    const updated = (existing & 0xF000_0000) | (val & 0x0FFF_FFFF);
+    std.mem.writeInt(u32, sec[ent_off..][0..4], updated, .little);
+
+    var f: u32 = 0;
+    while (f < vol.num_fats) : (f += 1) {
+        if (!emmc.writeBlock(vol.fat_lba + f * vol.fat_size + rel_sec, &sec)) return false;
+    }
+    return true;
+}
+
+fn isEoc(val: u32) bool {
+    return val >= 0x0FFF_FFF8;
+}
+
+fn flushFatSector(rel_sec: u32, sec: *const [512]u8) bool {
+    var f: u32 = 0;
+    while (f < vol.num_fats) : (f += 1) {
+        if (!emmc.writeBlock(vol.fat_lba + f * vol.fat_size + rel_sec, sec)) return false;
+    }
+    return true;
+}
+
+fn freeClusterChain(start_cluster: u32) void {
+    var sec_buf: [512]u8 = undefined;
+    var cached_sec: u32 = 0xFFFF_FFFF;
+    var dirty = false;
+
+    var cl = start_cluster;
+    var guard: u32 = 0;
+    while (cl >= 2 and cl < vol.total_clusters + 2 and guard < 65536) : (guard += 1) {
+        const rel_sec = (cl * 4) / 512;
+        if (rel_sec != cached_sec) {
+            if (dirty) _ = flushFatSector(cached_sec, &sec_buf);
+            if (!emmc.readBlock(vol.fat_lba + rel_sec, &sec_buf)) return;
+            cached_sec = rel_sec;
+            dirty = false;
+        }
+        const ent_off = (cl * 4) % 512;
+        const raw = std.mem.readInt(u32, sec_buf[ent_off..][0..4], .little);
+        const next = raw & 0x0FFF_FFFF;
+        std.mem.writeInt(u32, sec_buf[ent_off..][0..4], raw & 0xF000_0000, .little);
+        dirty = true;
+        if (isEoc(next) or next < 2) break;
+        cl = next;
+    }
+    if (dirty and cached_sec != 0xFFFF_FFFF) {
+        _ = flushFatSector(cached_sec, &sec_buf);
+    }
+}
+
+/// Find N contiguous free clusters and batch-link them per 512B FAT sector (128x faster!).
+fn allocContiguousClusters(count: u32) ?u32 {
+    if (count == 0 or count > vol.total_clusters) return null;
+    const max_cl = vol.total_clusters + 2;
+    var run_start: u32 = 0;
+    var run_len: u32 = 0;
+
+    var sec_buf: [512]u8 = undefined;
+    var cached_sec: u32 = 0xFFFF_FFFF;
+
+    var cl: u32 = 2;
+    while (cl < max_cl) : (cl += 1) {
+        const rel_sec = (cl * 4) / 512;
+        if (rel_sec != cached_sec) {
+            if (!emmc.readBlock(vol.fat_lba + rel_sec, &sec_buf)) return null;
+            cached_sec = rel_sec;
+        }
+        const ent_off = (cl * 4) % 512;
+        const val = std.mem.readInt(u32, sec_buf[ent_off..][0..4], .little) & 0x0FFF_FFFF;
+        if (val == 0) {
+            if (run_len == 0) run_start = cl;
+            run_len += 1;
+            if (run_len == count) {
+                // Batch-write all 128 FAT entries per sector (64 sector writes for 16 MB instead of 8,192!)
+                var w_sec: [512]u8 = undefined;
+                var w_cached: u32 = 0xFFFF_FFFF;
+                var k: u32 = 0;
+                while (k < count) : (k += 1) {
+                    const c = run_start + k;
+                    const rsec = (c * 4) / 512;
+                    if (rsec != w_cached) {
+                        if (w_cached != 0xFFFF_FFFF) {
+                            if (!flushFatSector(w_cached, &w_sec)) return null;
+                        }
+                        if (!emmc.readBlock(vol.fat_lba + rsec, &w_sec)) return null;
+                        w_cached = rsec;
+                    }
+                    const eoff = (c * 4) % 512;
+                    const prev = std.mem.readInt(u32, w_sec[eoff..][0..4], .little);
+                    const next_val: u32 = if (k + 1 < count) (c + 1) else 0x0FFF_FFFF;
+                    std.mem.writeInt(u32, w_sec[eoff..][0..4], (prev & 0xF000_0000) | next_val, .little);
+                }
+                if (w_cached != 0xFFFF_FFFF) {
+                    if (!flushFatSector(w_cached, &w_sec)) return null;
+                }
+                return run_start;
+            }
+        } else {
+            run_len = 0;
+        }
+    }
+    return null;
+}
+
+pub fn findFile(name: []const u8) ?DirEntryLoc {
+    if (!vol.mounted) return null;
+    const target = toFat83(name) orelse return null;
+
+    var cl = vol.root_cluster;
+    var guard: u32 = 0;
+    var sec: [512]u8 = undefined;
+
+    while (cl >= 2 and cl < vol.total_clusters + 2 and guard < 256) : (guard += 1) {
+        const base_lba = clusterToLba(cl);
+        var s: u32 = 0;
+        while (s < vol.sectors_per_cluster) : (s += 1) {
+            if (!emmc.readBlock(base_lba + s, &sec)) return null;
+            var i: usize = 0;
+            while (i < 16) : (i += 1) {
+                const ent = sec[i * 32 ..][0..32];
+                if (ent[0] == 0x00) return null; // end of directory
+                if (ent[0] == 0xE5) continue; // deleted
+                const attr = ent[11];
+                if (attr == 0x0F or (attr & 0x08) != 0) continue; // LFN or volume label
+                if (std.mem.eql(u8, ent[0..11], &target)) {
+                    const hi = std.mem.readInt(u16, ent[20..22], .little);
+                    const lo = std.mem.readInt(u16, ent[26..28], .little);
+                    const sz = std.mem.readInt(u32, ent[28..32], .little);
+                    return .{
+                        .dir_lba = base_lba + s,
+                        .entry_idx = i,
+                        .first_cluster = (@as(u32, hi) << 16) | lo,
+                        .file_size = sz,
+                        .attr = attr,
+                    };
+                }
+            }
+        }
+        const next = readFatEntry(cl) orelse break;
+        if (isEoc(next)) break;
+        cl = next;
+    }
+    return null;
+}
+
+fn findFreeRootSlot() ?struct { dir_lba: u32, entry_idx: usize } {
+    var cl = vol.root_cluster;
+    var prev_cl: u32 = cl;
+    var guard: u32 = 0;
+    var sec: [512]u8 = undefined;
+
+    while (cl >= 2 and cl < vol.total_clusters + 2 and guard < 256) : (guard += 1) {
+        const base_lba = clusterToLba(cl);
+        var s: u32 = 0;
+        while (s < vol.sectors_per_cluster) : (s += 1) {
+            if (!emmc.readBlock(base_lba + s, &sec)) return null;
+            var i: usize = 0;
+            while (i < 16) : (i += 1) {
+                const b0 = sec[i * 32];
+                if (b0 == 0x00 or b0 == 0xE5) {
+                    return .{ .dir_lba = base_lba + s, .entry_idx = i };
+                }
+            }
+        }
+        prev_cl = cl;
+        const next = readFatEntry(cl) orelse break;
+        if (isEoc(next)) {
+            // Extend root directory by 1 zeroed cluster
+            const new_cl = allocContiguousClusters(1) orelse return null;
+            var zero: [512]u8 = @splat(0);
+            const new_lba = clusterToLba(new_cl);
+            var zs: u32 = 0;
+            while (zs < vol.sectors_per_cluster) : (zs += 1) {
+                if (!emmc.writeBlock(new_lba + zs, &zero)) return null;
+            }
+            if (!writeFatEntry(prev_cl, new_cl)) return null;
+            return .{ .dir_lba = new_lba, .entry_idx = 0 };
+        }
+        cl = next;
+    }
+    return null;
+}
+
+pub fn listRoot(out: []u8) []const u8 {
+    if (!vol.mounted) {
+        return std.fmt.bufPrint(out, "FAT32 not mounted (emmc ready={s} stage={s})\n", .{
+            if (emmc.card.ready) "yes" else "no", emmc.card.last_stage,
+        }) catch out[0..0];
+    }
+
+    var pos: usize = 0;
+    const hdr = std.fmt.bufPrint(out[pos..], "FAT32 Boot Volume '{s}' (LBA={d} spc={d} clusters={d}):\n", .{
+        &vol.label, vol.part_lba, vol.sectors_per_cluster, vol.total_clusters,
+    }) catch return out[0..pos];
+    pos += hdr.len;
+
+    var cl = vol.root_cluster;
+    var guard: u32 = 0;
+    var sec: [512]u8 = undefined;
+    var count: u32 = 0;
+
+    while (cl >= 2 and cl < vol.total_clusters + 2 and guard < 64) : (guard += 1) {
+        const base_lba = clusterToLba(cl);
+        var s: u32 = 0;
+        while (s < vol.sectors_per_cluster) : (s += 1) {
+            if (!emmc.readBlock(base_lba + s, &sec)) break;
+            var i: usize = 0;
+            while (i < 16) : (i += 1) {
+                const ent = sec[i * 32 ..][0..32];
+                if (ent[0] == 0x00) return out[0..pos];
+                if (ent[0] == 0xE5) continue;
+                const attr = ent[11];
+                if (attr == 0x0F or (attr & 0x08) != 0) continue;
+
+                var name_buf: [13]u8 = undefined;
+                const nm = formatFat83(ent[0..11], &name_buf);
+                const hi = std.mem.readInt(u16, ent[20..22], .little);
+                const lo = std.mem.readInt(u16, ent[26..28], .little);
+                const fcl = (@as(u32, hi) << 16) | lo;
+                const sz = std.mem.readInt(u32, ent[28..32], .little);
+                const is_dir = (attr & 0x10) != 0;
+
+                const line = std.fmt.bufPrint(out[pos..], "  {s:<13} {d:>9} B  cl={d:<6} {s}\n", .{
+                    nm, sz, fcl, if (is_dir) "<DIR>" else "",
+                }) catch return out[0..pos];
+                pos += line.len;
+                count += 1;
+            }
+        }
+        const next = readFatEntry(cl) orelse break;
+        if (isEoc(next)) break;
+        cl = next;
+    }
+    return out[0..pos];
+}
+
+pub fn readFile(name: []const u8, dst: []u8) ?usize {
+    const loc = findFile(name) orelse return null;
+    if ((loc.attr & 0x10) != 0) return null; // directory
+    const to_read = @min(@as(usize, loc.file_size), dst.len);
+    if (to_read == 0) return 0;
+
+    var cl = loc.first_cluster;
+    var written: usize = 0;
+    var sec: [512]u8 = undefined;
+    var guard: u32 = 0;
+
+    while (written < to_read and cl >= 2 and cl < vol.total_clusters + 2 and guard < 65536) : (guard += 1) {
+        const base_lba = clusterToLba(cl);
+        var s: u32 = 0;
+        while (s < vol.sectors_per_cluster and written < to_read) : (s += 1) {
+            if (!emmc.readBlock(base_lba + s, &sec)) return null;
+            const n = @min(@as(usize, 512), to_read - written);
+            @memcpy(dst[written .. written + n], sec[0..n]);
+            written += n;
+        }
+        if (written >= to_read) break;
+        const next = readFatEntry(cl) orelse break;
+        if (isEoc(next)) break;
+        cl = next;
+    }
+    return written;
+}
+
+/// Read-back CRC32 verification directly from a file's cluster chain on SD card!
+fn verifyFileCrc(first_cluster: u32, file_size: usize, expected_crc: u32) bool {
+    var crc: u32 = 0xFFFF_FFFF;
+    var cl = first_cluster;
+    var rem = file_size;
+    var sec: [512]u8 = undefined;
+    var guard: u32 = 0;
+
+    while (rem > 0 and cl >= 2 and cl < vol.total_clusters + 2 and guard < 65536) : (guard += 1) {
+        const base_lba = clusterToLba(cl);
+        var s: u32 = 0;
+        while (s < vol.sectors_per_cluster and rem > 0) : (s += 1) {
+            if (!emmc.readBlock(base_lba + s, &sec)) return false;
+            const n = @min(@as(usize, 512), rem);
+            for (sec[0..n]) |b| {
+                crc ^= @as(u32, b);
+                var bit: u32 = 0;
+                while (bit < 8) : (bit += 1) {
+                    if ((crc & 1) != 0) {
+                        crc = (crc >> 1) ^ 0xEDB8_8320;
+                    } else {
+                        crc >>= 1;
+                    }
+                }
+            }
+            rem -= n;
+        }
+        if (rem == 0) break;
+        const next = readFatEntry(cl) orelse return false;
+        if (isEoc(next)) break;
+        cl = next;
+    }
+    return rem == 0 and (~crc) == expected_crc;
+}
+
+/// CoW-safe FAT32 write: allocates fresh clusters, writes all data, verifies CRC32 read-back,
+/// atomically updates the single directory sector, and ONLY THEN frees old clusters!
+pub fn writeFile(name: []const u8, data: []const u8) bool {
+    if (!vol.mounted) return false;
+    const fat_name = toFat83(name) orelse return false;
+
+    const cluster_bytes: usize = @as(usize, vol.sectors_per_cluster) * 512;
+    const clusters_needed: u32 = if (data.len == 0) 0 else @intCast((data.len + cluster_bytes - 1) / cluster_bytes);
+
+    var new_first_cl: u32 = 0;
+    if (clusters_needed > 0) {
+        new_first_cl = allocContiguousClusters(clusters_needed) orelse return false;
+
+        var sec: [512]u8 = undefined;
+        var off: usize = 0;
+        var k: u32 = 0;
+        while (k < clusters_needed) : (k += 1) {
+            const base_lba = clusterToLba(new_first_cl + k);
+            var s: u32 = 0;
+            while (s < vol.sectors_per_cluster) : (s += 1) {
+                @memset(&sec, 0);
+                if (off < data.len) {
+                    const n = @min(@as(usize, 512), data.len - off);
+                    @memcpy(sec[0..n], data[off .. off + n]);
+                    off += n;
+                }
+                if (!emmc.writeBlock(base_lba + s, &sec)) {
+                    freeClusterChain(new_first_cl);
+                    return false;
+                }
+            }
+        }
+
+        // Verify read-back CRC32 BEFORE pointing the directory entry to the new clusters!
+        const exp_crc = hotload.crc32(data);
+        if (!verifyFileCrc(new_first_cl, data.len, exp_crc)) {
+            freeClusterChain(new_first_cl);
+            return false;
+        }
+    }
+
+    // Locate existing dir entry or allocate a new one
+    var dir_lba: u32 = 0;
+    var entry_idx: usize = 0;
+    var old_cluster: u32 = 0;
+    if (findFile(name)) |existing| {
+        if ((existing.attr & 0x10) != 0) {
+            if (new_first_cl >= 2) freeClusterChain(new_first_cl);
+            return false;
+        }
+        dir_lba = existing.dir_lba;
+        entry_idx = existing.entry_idx;
+        old_cluster = existing.first_cluster;
+    } else {
+        const slot = findFreeRootSlot() orelse {
+            if (new_first_cl >= 2) freeClusterChain(new_first_cl);
+            return false;
+        };
+        dir_lba = slot.dir_lba;
+        entry_idx = slot.entry_idx;
+    }
+
+    var dir_sec: [512]u8 = undefined;
+    if (!emmc.readBlock(dir_lba, &dir_sec)) {
+        if (new_first_cl >= 2) freeClusterChain(new_first_cl);
+        return false;
+    }
+
+    const ent = dir_sec[entry_idx * 32 ..][0..32];
+    @memset(ent, 0);
+    @memcpy(ent[0..11], &fat_name);
+    ent[11] = 0x20; // Archive attribute
+    std.mem.writeInt(u16, ent[20..22], @truncate(new_first_cl >> 16), .little);
+    std.mem.writeInt(u16, ent[26..28], @truncate(new_first_cl & 0xFFFF), .little);
+    std.mem.writeInt(u32, ent[28..32], @intCast(data.len), .little);
+
+    // Atomic single-sector directory commit!
+    if (!emmc.writeBlock(dir_lba, &dir_sec)) {
+        if (new_first_cl >= 2) freeClusterChain(new_first_cl);
+        return false;
+    }
+
+    // Only free the old cluster chain AFTER the new file is committed & verified!
+    if (old_cluster >= 2) {
+        freeClusterChain(old_cluster);
+    }
+
+    log_mod.logFmt("FAT32: wrote '{s}' ({d} B, cl={d}, verified OK)", .{ name, data.len, new_first_cl });
+    return true;
+}
+
+/// Find an existing contiguous file (like REMOXFS.IMG) and return its raw LBA extent.
+pub fn findContiguousExtent(name: []const u8) ?ContiguousExtent {
+    const loc = findFile(name) orelse return null;
+    if (loc.first_cluster < 2 or loc.file_size < 65536) return null;
+
+    const cluster_bytes: u32 = vol.sectors_per_cluster * 512;
+    const expected_clusters: u32 = (loc.file_size + cluster_bytes - 1) / cluster_bytes;
+    var cl = loc.first_cluster;
+    var count: u32 = 1;
+    while (count < expected_clusters) : (count += 1) {
+        const next = readFatEntry(cl) orelse return null;
+        if (next != cl + 1) return null; // not contiguous!
+        cl = next;
+    }
+    return .{
+        .start_lba = clusterToLba(loc.first_cluster),
+        .num_sectors = expected_clusters * vol.sectors_per_cluster,
+    };
+}
+
+/// Create (or replace) a guaranteed-contiguous raw container file on FAT32 (e.g., REMOXFS.IMG).
+pub fn createContiguousContainer(name: []const u8, size_bytes: u32) ?ContiguousExtent {
+    if (!vol.mounted) return null;
+    const fat_name = toFat83(name) orelse return null;
+
+    const cluster_bytes: u32 = vol.sectors_per_cluster * 512;
+    const clusters_needed: u32 = (size_bytes + cluster_bytes - 1) / cluster_bytes;
+    if (clusters_needed == 0) return null;
+
+    // If an old one exists, free it first so we can re-allocate cleanly
+    var dir_lba: u32 = 0;
+    var entry_idx: usize = 0;
+    if (findFile(name)) |existing| {
+        if (existing.first_cluster >= 2) freeClusterChain(existing.first_cluster);
+        dir_lba = existing.dir_lba;
+        entry_idx = existing.entry_idx;
+    } else {
+        const slot = findFreeRootSlot() orelse return null;
+        dir_lba = slot.dir_lba;
+        entry_idx = slot.entry_idx;
+    }
+
+    const first_cl = allocContiguousClusters(clusters_needed) orelse return null;
+    const actual_bytes = clusters_needed * cluster_bytes;
+
+    var dir_sec: [512]u8 = undefined;
+    if (!emmc.readBlock(dir_lba, &dir_sec)) {
+        freeClusterChain(first_cl);
+        return null;
+    }
+    const ent = dir_sec[entry_idx * 32 ..][0..32];
+    @memset(ent, 0);
+    @memcpy(ent[0..11], &fat_name);
+    ent[11] = 0x20;
+    std.mem.writeInt(u16, ent[20..22], @truncate(first_cl >> 16), .little);
+    std.mem.writeInt(u16, ent[26..28], @truncate(first_cl & 0xFFFF), .little);
+    std.mem.writeInt(u32, ent[28..32], actual_bytes, .little);
+
+    if (!emmc.writeBlock(dir_lba, &dir_sec)) {
+        freeClusterChain(first_cl);
+        return null;
+    }
+
+    return .{
+        .start_lba = clusterToLba(first_cl),
+        .num_sectors = clusters_needed * vol.sectors_per_cluster,
+    };
+}

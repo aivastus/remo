@@ -170,6 +170,10 @@ extern void remox_js_gfx_text(int32_t x, int32_t y, const char *ptr, uint32_t le
 extern void remox_js_gfx_flip(void);
 extern uint32_t remox_js_gfx_width(void);
 extern uint32_t remox_js_gfx_height(void);
+extern int32_t remox_js_fs_ls(char *buf, uint32_t cap);
+extern int32_t remox_js_fs_read(const char *name, uint32_t name_len, char *buf, uint32_t cap);
+extern int32_t remox_js_fs_write(const char *name, uint32_t name_len, const char *data, uint32_t data_len);
+extern int32_t remox_js_fs_rm(const char *name, uint32_t name_len);
 
 static JSValue js_console_log(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
     (void)this_val;
@@ -255,6 +259,57 @@ static JSValue js_gfx_flip(JSContext *ctx, JSValueConst this_val, int argc, JSVa
     return JS_UNDEFINED;
 }
 
+static JSValue js_fs_ls(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
+    (void)this_val; (void)argc; (void)argv;
+    char *buf = (char *)malloc(2048);
+    if (!buf) return JS_NULL;
+    int32_t n = remox_js_fs_ls(buf, 2048);
+    JSValue res = (n >= 0) ? JS_NewStringLen(ctx, buf, (size_t)n) : JS_NULL;
+    free(buf);
+    return res;
+}
+
+static JSValue js_fs_read(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
+    (void)this_val;
+    if (argc < 1) return JS_NULL;
+    size_t nlen = 0;
+    const char *name = JS_ToCStringLen(ctx, &nlen, argv[0]);
+    if (!name) return JS_NULL;
+    char *buf = (char *)malloc(65536);
+    if (!buf) { JS_FreeCString(ctx, name); return JS_NULL; }
+    int32_t n = remox_js_fs_read(name, (uint32_t)nlen, buf, 65536);
+    JS_FreeCString(ctx, name);
+    JSValue res = (n >= 0) ? JS_NewStringLen(ctx, buf, (size_t)n) : JS_NULL;
+    free(buf);
+    return res;
+}
+
+static JSValue js_fs_write(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
+    (void)this_val;
+    if (argc < 2) return JS_FALSE;
+    size_t nlen = 0, dlen = 0;
+    const char *name = JS_ToCStringLen(ctx, &nlen, argv[0]);
+    const char *data = JS_ToCStringLen(ctx, &dlen, argv[1]);
+    int32_t ok = 0;
+    if (name && data) ok = remox_js_fs_write(name, (uint32_t)nlen, data, (uint32_t)dlen);
+    if (name) JS_FreeCString(ctx, name);
+    if (data) JS_FreeCString(ctx, data);
+    return JS_NewBool(ctx, ok != 0);
+}
+
+static JSValue js_fs_rm(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
+    (void)this_val;
+    if (argc < 1) return JS_FALSE;
+    size_t nlen = 0;
+    const char *name = JS_ToCStringLen(ctx, &nlen, argv[0]);
+    int32_t ok = 0;
+    if (name) {
+        ok = remox_js_fs_rm(name, (uint32_t)nlen);
+        JS_FreeCString(ctx, name);
+    }
+    return JS_NewBool(ctx, ok != 0);
+}
+
 // Persistent QuickJS Runtime & Context (created lazily on first eval!)
 static JSRuntime *g_rt = NULL;
 static JSContext *g_ctx = NULL;
@@ -293,6 +348,14 @@ int remox_qjs_init(void) {
     JS_SetPropertyStr(g_ctx, gfx, "width", JS_NewUint32(g_ctx, remox_js_gfx_width()));
     JS_SetPropertyStr(g_ctx, gfx, "height", JS_NewUint32(g_ctx, remox_js_gfx_height()));
     JS_SetPropertyStr(g_ctx, global, "gfx", gfx);
+
+    // fs.* direct bare-metal REMOXFS v1 Copy-on-Write filesystem!
+    JSValue fs_obj = JS_NewObject(g_ctx);
+    JS_SetPropertyStr(g_ctx, fs_obj, "ls", JS_NewCFunction(g_ctx, js_fs_ls, "ls", 0));
+    JS_SetPropertyStr(g_ctx, fs_obj, "read", JS_NewCFunction(g_ctx, js_fs_read, "read", 1));
+    JS_SetPropertyStr(g_ctx, fs_obj, "write", JS_NewCFunction(g_ctx, js_fs_write, "write", 2));
+    JS_SetPropertyStr(g_ctx, fs_obj, "rm", JS_NewCFunction(g_ctx, js_fs_rm, "rm", 1));
+    JS_SetPropertyStr(g_ctx, global, "fs", fs_obj);
 
     JS_FreeValue(g_ctx, global);
     return 1;

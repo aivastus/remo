@@ -9,6 +9,7 @@ const console_mod = @import("console.zig");
 const desktop_mod = @import("desktop.zig");
 const sched = @import("sched.zig");
 const smp = @import("smp.zig");
+const remoxfs = @import("remoxfs.zig");
 const log_mod = @import("log.zig");
 
 // Force inclusion of freestanding C libc symbols on ARMv7
@@ -92,6 +93,25 @@ export fn remox_js_gfx_width() callconv(.c) u32 {
 
 export fn remox_js_gfx_height() callconv(.c) u32 {
     return gfx_fb_h;
+}
+
+export fn remox_js_fs_ls(buf: [*]u8, cap: u32) callconv(.c) i32 {
+    const sl = remoxfs.formatLs(buf[0..cap]);
+    return @intCast(sl.len);
+}
+
+export fn remox_js_fs_read(name: [*]const u8, name_len: u32, buf: [*]u8, cap: u32) callconv(.c) i32 {
+    const n = remoxfs.readFile(name[0..name_len], buf[0..cap]) orelse return -1;
+    return @intCast(n);
+}
+
+export fn remox_js_fs_write(name: [*]const u8, name_len: u32, data: [*]const u8, data_len: u32) callconv(.c) i32 {
+    const ok = remoxfs.writeFile(name[0..name_len], data[0..data_len], .text, "quickjs");
+    return if (ok) 1 else 0;
+}
+
+export fn remox_js_fs_rm(name: [*]const u8, name_len: u32) callconv(.c) i32 {
+    return if (remoxfs.deleteFile(name[0..name_len])) 1 else 0;
 }
 
 export fn remox_js_gfx_clear(rgb: u32) callconv(.c) void {
