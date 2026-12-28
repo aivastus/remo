@@ -23,22 +23,25 @@ pub const DESK_H: u32 = 540;
 // Cached ARM RAM shadow framebuffer (~2 MB) -> single atomic burst copy, zero flicker!
 pub var desk_canvas: [DESK_W * DESK_H]u32 align(32) = undefined;
 
-// Swiss Modernist Print Palette (Gallery Paper + Deep Ink + 3 Bauhaus Inks)
-const COL_STONE: u32 = 0xFFDD_D7CC; // Warm architectural matte stone desk
-const COL_TICK: u32 = 0xFFC2_BBB0; // Subtle registration marks
-const COL_PAPER: u32 = 0xFFF4_F0E8; // Warm archival gallery paper
-const COL_PAPER_ALT: u32 = 0xFFE9_E3D7; // Recessed paper tray
-const COL_SHADOW: u32 = 0xFF2B_2926; // Hard architectural ink shadow
-const COL_INK: u32 = 0xFF14_1413; // Deep typographic ink black
-const COL_MUTED: u32 = 0xFF60_5B52; // Warm graphite secondary ink
-const COL_RULE: u32 = 0xFFC5_BEB1; // Crisp hairline divider
-const COL_RED: u32 = 0xFFD6_2828; // Swiss International Red
-const COL_RED_TINT: u32 = 0xFFF7_E3E1; // Soft rose paper tint for alert card
-const COL_COBALT: u32 = 0xFF1B_4D7A; // Blueprint Cobalt ink
-const COL_COBALT_TINT: u32 = 0xFFE2_EAF0; // Selected plate tint
-const COL_PINE: u32 = 0xFF1D_6A4A; // Botanical Pine ink (USR sandbox / OK)
-const COL_PINE_TINT: u32 = 0xFFE2_EFE8; // Clean vault paper tint
-const COL_OCHRE: u32 = 0xFFC9_7E12; // Bauhaus Ochre
+// Braun / Dieter Rams Matte Graphite Palette (zero neon vibe-code, 3 AM OLED-friendly!)
+const COL_STONE: u32 = 0xFF15_1412; // Matte warm charcoal desk (zero glare on 65" OLED!)
+const COL_TICK: u32 = 0xFF28_2622; // Subtle architectural drafting ticks
+const COL_PAPER: u32 = 0xFF20_1F1C; // Anodized matte warm graphite sheet
+const COL_PAPER_ALT: u32 = 0xFF18_1715; // Recessed instrument tray
+const COL_SHADOW: u32 = 0xFF0A_0A09; // Hard matte ink shadow
+const COL_INK: u32 = 0xFFE6_E1D7; // Warm bone-paper primary ink
+const COL_MUTED: u32 = 0xFF94_8E82; // Warm stone secondary ink
+const COL_RULE: u32 = 0xFF3A_3732; // Crisp machined hairline divider
+const COL_FRAME: u32 = 0xFF47_433C; // Anodized aluminum window border
+const COL_HDR_ACT: u32 = 0xFF12_1110; // Deep matte header band
+const COL_HDR_DIM: u32 = 0xFF2A_2824; // Inactive graphite header
+const COL_RED: u32 = 0xFFE0_4828; // Braun Signal Vermilion / Swiss Red
+const COL_RED_TINT: u32 = 0xFF2E_1814; // Matte vermilion alert plate
+const COL_COBALT: u32 = 0xFF7A_9EB8; // Muted blueprint steel
+const COL_COBALT_TINT: u32 = 0xFF26_2E34; // Subtle steel selection plate
+const COL_PINE: u32 = 0xFF6D_A37E; // Muted Nordic sage/pine (USR sandbox / OK)
+const COL_PINE_TINT: u32 = 0xFF1A_2820; // Matte pine tray
+const COL_OCHRE: u32 = 0xFFD4_9A38; // Warm Bauhaus ochre
 
 pub const AppChoice = enum {
     none,
@@ -210,32 +213,31 @@ pub const Desktop = struct {
         console_mod.drawStringSans(buf, pitch, DESK_W, DESK_H, x, y, txt, col, 1);
     }
 
-    /// Bauhaus / Swiss Poster Geometric Print Icons (48x48)
+    /// Bauhaus / Braun Geometric Instrument Icons (48x48)
     fn drawAppIcon(buf: [*]u32, pitch: usize, icon_id: u8, ix: i32, iy: i32) void {
         const sz: i32 = 48;
-        fillBox(buf, pitch, ix, iy, sz, sz, COL_PAPER);
-        strokeBox(buf, pitch, ix, iy, sz, sz, COL_INK);
+        fillBox(buf, pitch, ix, iy, sz, sz, COL_PAPER_ALT);
+        strokeBox(buf, pitch, ix, iy, sz, sz, COL_FRAME);
 
         switch (icon_id) {
             0 => {
-                // Nexus 7: Bold Blueprint Cobalt triangle prism on Ink-Black print block
-                fillBox(buf, pitch, ix + 3, iy + 3, sz - 6, sz - 6, COL_INK);
+                // Nexus 7: Warm Bone & Blueprint Steel prism on matte ink
                 var ty: i32 = 0;
                 while (ty < 24) : (ty += 1) {
                     const half = @divTrunc(ty * 15, 24);
                     const y = iy + 11 + ty;
-                    putPx(buf, pitch, ix + 24 - half, y, COL_PAPER);
+                    putPx(buf, pitch, ix + 24 - half, y, COL_INK);
                     putPx(buf, pitch, ix + 24 - half + 1, y, COL_COBALT);
-                    putPx(buf, pitch, ix + 24 + half, y, COL_PAPER);
+                    putPx(buf, pitch, ix + 24 + half, y, COL_INK);
                     putPx(buf, pitch, ix + 24 + half - 1, y, COL_COBALT);
                 }
                 fillBox(buf, pitch, ix + 9, iy + 35, 31, 2, COL_RED);
             },
             1 => {
-                // TV Calib: Crisp Swiss Red outer / Pine Green inner border + Bauhaus bars
+                // TV Calib: Crisp Red outer / Pine inner frame + Braun studio stripes
                 strokeBox(buf, pitch, ix + 4, iy + 4, sz - 8, sz - 8, COL_RED);
                 strokeBox(buf, pitch, ix + 5, iy + 5, sz - 10, sz - 10, COL_PINE);
-                const bars = [_]u32{ COL_INK, COL_OCHRE, COL_COBALT, COL_PINE, COL_RED, COL_PAPER_ALT };
+                const bars = [_]u32{ COL_INK, COL_OCHRE, COL_COBALT, COL_PINE, COL_RED, COL_MUTED };
                 var bx: i32 = 0;
                 while (bx < 34) : (bx += 1) {
                     const col = bars[@min(@as(usize, @intCast(@divTrunc(bx * 6, 34))), 5)];
@@ -243,15 +245,15 @@ pub const Desktop = struct {
                 }
             },
             2 => {
-                // Monitor: 4-Core Multikernel Swiss bar diagram (Core 3 highlighted in Swiss Red!)
+                // Monitor: 4-Core Multikernel instrument bars (Core 3 in Braun Vermilion!)
                 fillBox(buf, pitch, ix + 8, iy + 24, 6, 15, COL_INK);
                 fillBox(buf, pitch, ix + 17, iy + 16, 6, 23, COL_COBALT);
                 fillBox(buf, pitch, ix + 26, iy + 20, 6, 19, COL_PINE);
                 fillBox(buf, pitch, ix + 35, iy + 10, 6, 29, COL_RED);
-                fillBox(buf, pitch, ix + 6, iy + 40, 36, 2, COL_INK);
+                fillBox(buf, pitch, ix + 6, iy + 40, 36, 2, COL_MUTED);
             },
             3 => {
-                // Exploit Test: Swiss Red architectural crosshair emblem
+                // Exploit Test: Braun Vermilion precision target reticle
                 strokeBox(buf, pitch, ix + 10, iy + 10, 28, 28, COL_RED);
                 strokeBox(buf, pitch, ix + 11, iy + 11, 26, 26, COL_RED);
                 fillBox(buf, pitch, ix + 23, iy + 6, 2, 36, COL_INK);
@@ -259,36 +261,38 @@ pub const Desktop = struct {
                 fillBox(buf, pitch, ix + 20, iy + 20, 8, 8, COL_RED);
             },
             else => {
-                // Reboot: Braun/Bauhaus bold geometric power ring
+                // Reboot: Braun minimal geometric power switch
                 strokeBox(buf, pitch, ix + 12, iy + 12, 24, 24, COL_INK);
                 strokeBox(buf, pitch, ix + 13, iy + 13, 22, 22, COL_INK);
-                fillBox(buf, pitch, ix + 19, iy + 9, 10, 8, COL_PAPER);
+                fillBox(buf, pitch, ix + 19, iy + 9, 10, 8, COL_PAPER_ALT);
                 fillBox(buf, pitch, ix + 23, iy + 7, 2, 16, COL_OCHRE);
             },
         }
     }
 
     fn drawWindowChrome(buf: [*]u32, pitch: usize, win: *const Window, active: bool) void {
-        // Hard 4px architectural ink drop-shadow (pure Swiss print depth!)
+        // Hard 4px matte drop-shadow
         fillBox(buf, pitch, win.x + 4, win.y + 4, win.w, win.h, COL_SHADOW);
-        // Warm archival gallery paper sheet
+        // Anodized matte warm graphite body
         fillBox(buf, pitch, win.x, win.y, win.w, win.h, COL_PAPER);
-        // Crisp 2px solid Ink Black outer border
-        strokeBox(buf, pitch, win.x, win.y, win.w, win.h, COL_INK);
-        strokeBox(buf, pitch, win.x + 1, win.y + 1, win.w - 2, win.h - 2, COL_INK);
+        // Crisp machined aluminum border
+        const bcol: u32 = if (active) COL_MUTED else COL_FRAME;
+        strokeBox(buf, pitch, win.x, win.y, win.w, win.h, bcol);
+        strokeBox(buf, pitch, win.x + 1, win.y + 1, win.w - 2, win.h - 2, COL_HDR_ACT);
 
-        // Bold Swiss typographic title band (24px)
-        const tb_col: u32 = if (active) COL_INK else 0xFF7B_756B;
+        // Matte title band (24px)
+        const tb_col: u32 = if (active) COL_HDR_ACT else COL_HDR_DIM;
         fillBox(buf, pitch, win.x + 2, win.y + 2, win.w - 4, 23, tb_col);
-        // Surgical 6px Swiss Red active square mark!
+        fillBox(buf, pitch, win.x + 2, win.y + 25, win.w - 4, 1, COL_RULE);
+        // Single Braun Signal Vermilion active square indicator
         if (active) fillBox(buf, pitch, win.x + 9, win.y + 9, 8, 8, COL_RED);
-        drawText(buf, pitch, win.x + 24, win.y + 6, win.title, COL_PAPER);
+        drawText(buf, pitch, win.x + 24, win.y + 6, win.title, if (active) COL_INK else COL_MUTED);
 
-        // Close box [x]
+        // Close button [x]
         const cx = win.x + win.w - 22;
         const cy = win.y + 5;
-        fillBox(buf, pitch, cx, cy, 16, 15, COL_PAPER);
-        strokeBox(buf, pitch, cx, cy, 16, 15, COL_INK);
+        fillBox(buf, pitch, cx, cy, 16, 15, COL_PAPER_ALT);
+        strokeBox(buf, pitch, cx, cy, 16, 15, COL_FRAME);
         drawText(buf, pitch, cx + 4, cy + 1, "x", COL_INK);
     }
 
@@ -341,14 +345,15 @@ pub const Desktop = struct {
             drawText(buf, pitch, w.x + 14, rapp_y + 3, "USR Sandbox ready  |  ssh remox@remox.local -> fs-run / exploit", COL_MUTED);
         }
 
-        // Contextual footer + bold Ink-Black LAUNCH button (zero overlap!)
+        // Contextual footer + Braun matte LAUNCH switch
         const sel = ICONS[sel_idx];
         const btn_w: i32 = 86;
         const btn_x = w.x + w.w - btn_w - 14;
         const btn_y = w.y + w.h - 32;
-        fillBox(buf, pitch, btn_x, btn_y, btn_w, 24, COL_INK);
+        fillBox(buf, pitch, btn_x, btn_y, btn_w, 24, COL_HDR_ACT);
+        strokeBox(buf, pitch, btn_x, btn_y, btn_w, 24, COL_FRAME);
         fillBox(buf, pitch, btn_x, btn_y, 5, 24, COL_RED);
-        drawText(buf, pitch, btn_x + 21, btn_y + 5, "LAUNCH", COL_PAPER);
+        drawText(buf, pitch, btn_x + 21, btn_y + 5, "LAUNCH", COL_INK);
 
         const max_chars = @min(sel.desc.len, 54);
         drawText(buf, pitch, w.x + 14, w.y + w.h - 27, sel.desc[0..max_chars], COL_INK);
@@ -381,7 +386,7 @@ pub const Desktop = struct {
             const tcol: u32 = if (c == 3) COL_RED else if (online) COL_INK else COL_MUTED;
             drawText(buf, pitch, bx, ly, clbl, tcol);
             fillBox(buf, pitch, bx + 90, ly + 2, bar_w, 10, COL_PAPER_ALT);
-            strokeBox(buf, pitch, bx + 90, ly + 2, bar_w, 10, COL_INK);
+            strokeBox(buf, pitch, bx + 90, ly + 2, bar_w, 10, COL_FRAME);
             if (online) {
                 const fill_w: i32 = if (c == 3) (bar_w - 2) else @divTrunc(@as(i32, pct) * (bar_w - 2), 100);
                 const col: u32 = if (c == 3) COL_RED else if (pct > 75) COL_RED else if (pct > 25) COL_COBALT else COL_PINE;
@@ -390,7 +395,7 @@ pub const Desktop = struct {
         }
         ly += 20;
 
-        fillBox(buf, pitch, w.x + 12, ly, w.w - 24, 1, COL_INK);
+        fillBox(buf, pitch, w.x + 12, ly, w.w - 24, 1, COL_RULE);
         ly += 8;
 
         // === SPLIT GRID: Left = Hardware Security Vault, Right = Process Table ===
@@ -472,7 +477,7 @@ pub const Desktop = struct {
             while (cx < CURSOR_W) : (cx += 1) {
                 const v = CURSOR_BMP[cy][cx];
                 if (v == 0) continue;
-                const col: u32 = if (v == 1) COL_INK else COL_PAPER;
+                const col: u32 = if (v == 1) 0xFF0A_0A09 else COL_INK;
                 putPx(buf, pitch, self.cursor_x + @as(i32, @intCast(cx)), self.cursor_y + @as(i32, @intCast(cy)), col);
             }
         }
@@ -515,20 +520,20 @@ pub const Desktop = struct {
             }
         }
 
-        // 2. Bold Swiss Modernist Ink-Black Top Bar (26px tall, single Swiss Red emblem!)
+        // 2. Matte Charcoal Instrument Top Bar (26px tall, single Braun Vermilion bar!)
         const bar_h: i32 = 26;
-        fillBox(buf, pitch, vis_x0, vis_y0, vis_x1 - vis_x0, bar_h, COL_INK);
+        fillBox(buf, pitch, vis_x0, vis_y0, vis_x1 - vis_x0, bar_h, COL_HDR_ACT);
         fillBox(buf, pitch, vis_x0, vis_y0, 8, bar_h, COL_RED);
-        fillBox(buf, pitch, vis_x0, vis_y0 + bar_h - 1, vis_x1 - vis_x0, 1, COL_INK);
+        fillBox(buf, pitch, vis_x0, vis_y0 + bar_h - 1, vis_x1 - vis_x0, 1, COL_RULE);
 
         var b: [140]u8 = undefined;
-        drawText(buf, pitch, vis_x0 + 16, vis_y0 + 6, "REMOX 1.7  |  [Deck]  [Monitor]  [Calib]  [Nexus 7]", COL_PAPER);
+        drawText(buf, pitch, vis_x0 + 16, vis_y0 + 6, "REMOX 1.7  |  [Deck]  [Monitor]  [Calib]  [Nexus 7]", COL_INK);
 
         const right_bar = std.fmt.bufPrint(&b, "remox.local  |  4-OS  |  SSH-2  |  {d}s", .{
             now / 1_000_000,
         }) catch b[0..0];
         const rx = @max(vis_x1 - @as(i32, @intCast(right_bar.len * 8)) - 14, vis_x0 + 440);
-        drawText(buf, pitch, rx, vis_y0 + 6, right_bar, COL_PAPER);
+        drawText(buf, pitch, rx, vis_y0 + 6, right_bar, COL_MUTED);
 
         // 3. Draw Swiss Paper sheets in Z-order
         if (self.front_win == 0) {

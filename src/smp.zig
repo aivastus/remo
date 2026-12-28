@@ -242,7 +242,7 @@ pub fn parkSecondaryCoresForHotload() void {
     const dst: [*]u8 = @ptrFromInt(SMP_PARK_STUB_ADDR);
     @memcpy(dst[0..s_len], src[0..s_len]);
 
-    // Clean stub through L1+L2 to PoC
+    // Clean stub through L1+L2 to PoC and broadcast Inner-Shareable I-cache invalidate!
     var a: usize = SMP_PARK_STUB_ADDR & ~@as(usize, 31);
     while (a < SMP_PARK_STUB_ADDR + s_len + 64) : (a += 32) {
         asm volatile ("mcr p15, 0, %[addr], c7, c10, 1"
@@ -252,6 +252,13 @@ pub fn parkSecondaryCoresForHotload() void {
         );
     }
     hw.dsb();
+    asm volatile ("mcr p15, 0, %[z], c7, c1, 0" // ICIALLUIS
+        :
+        : [z] "r" (@as(u32, 0)),
+        : .{ .memory = true }
+    );
+    hw.dsb();
+    hw.isb();
 
     // 2. Signal secondary cores to park & wake them via SEV
     @atomicStore(u32, &core_park_req, 1, .release);
@@ -281,6 +288,7 @@ pub fn parkSecondaryCoresForHotload() void {
 pub fn enterParkStub(cid: u32) noreturn {
     disableIrq();
     disableCoreTimer(cid);
+    mmu.setDacr(mmu.DACR_KERNEL);
     if (cid < 4) @atomicStore(u32, &core_parked_flags[cid], 1, .release);
     hw.dsb();
     const StubFn = *const fn () callconv(.c) noreturn;
