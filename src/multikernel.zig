@@ -14,6 +14,7 @@ const smp = @import("smp.zig");
 const vector = @import("vector.zig");
 const log_mod = @import("log.zig");
 const hdmi_audio = @import("hdmi_audio.zig");
+const vchiq = @import("vchiq.zig");
 
 pub const CoreRole = enum(u8) {
     ui_graphics = 0, // Core 0
@@ -136,6 +137,71 @@ pub fn latchStreamTxSlot() u32 {
     const r = @atomicLoad(u32, &stream_ready_idx, .acquire) % 3;
     @atomicStore(u32, &stream_tx_idx, r, .release);
     return r;
+}
+
+// ============================================================================
+// Core 3 Hardware H.264 Streamer (VideoCore IV Silicon via VCHIQ + SMEM Zero-Copy!)
+// Triple-buffered in cached RAM at 0x0560_0000 (3 x 256 KB = 768 KB, clear of RLE16 & sandboxes!)
+// ============================================================================
+const H264_RAM_BASE: usize = 0x0560_0000;
+pub const H264_SLOT_BYTES: usize = 256 * 1024;
+pub var h264_slot_len: [3]u32 align(32) = .{ 0, 0, 0 };
+pub var h264_slot_flags: [3]u32 align(32) = .{ 0, 0, 0 };
+pub var h264_ready_idx: u32 align(32) = 0;
+pub var h264_tx_idx: u32 align(32) = 0;
+pub var h264_frame_seq: u32 align(32) = 0;
+pub var h264_last_req_ms: u32 align(32) = 0;
+pub var h264_want_keyframe: u32 align(32) = 0;
+
+pub inline fn h264SlotPtr(slot: usize) [*]u8 {
+    return @ptrFromInt(H264_RAM_BASE + (slot % 3) * H264_SLOT_BYTES);
+}
+
+pub fn touchH264Stream() void {
+    @atomicStore(u32, &h264_last_req_ms, nowMs32(), .release);
+}
+
+pub fn requestH264Keyframe() void {
+    @atomicStore(u32, &h264_want_keyframe, 1, .release);
+}
+
+pub fn latchH264TxSlot() u32 {
+    const r = @atomicLoad(u32, &h264_ready_idx, .acquire) % 3;
+    @atomicStore(u32, &h264_tx_idx, r, .release);
+    return r;
+}
+
+pub fn captureH264FrameOnCore3() void {
+    if (!hw.IS_ARMV7) return;
+    const fb_addr = @atomicLoad(usize, &rescue_fb_addr, .acquire);
+    const fw = @atomicLoad(u32, &rescue_fb_w, .acquire);
+    const fh = @atomicLoad(u32, &rescue_fb_h, .acquire);
+    const pitch = @atomicLoad(u32, &rescue_fb_pitch, .acquire);
+    if (fb_addr == 0 or fw < 160 or fh < 90 or pitch < fw * 4) return;
+
+    if (!vchiq.hw_enc.ready or !vchiq.hw_enc.is_h264) {
+        if (!vchiq.initHwEncoder(true, 1280, 720, 4_000_000)) return;
+    }
+
+    const rdy = @atomicLoad(u32, &h264_ready_idx, .acquire) % 3;
+    const txi = @atomicLoad(u32, &h264_tx_idx, .acquire) % 3;
+    var wr_idx: usize = 0;
+    while (wr_idx < 3) : (wr_idx += 1) {
+        if (wr_idx != rdy and wr_idx != txi) break;
+    }
+    if (wr_idx >= 3) wr_idx = (rdy + 1) % 3;
+
+    const want_idr = (@atomicRmw(u32, &h264_want_keyframe, .Xchg, 0, .acq_rel) != 0);
+    const dst = h264SlotPtr(wr_idx)[0..H264_SLOT_BYTES];
+    const n = vchiq.encodeFrameEx(fb_addr, fw, fh, pitch / 4, dst, want_idr) orelse return;
+    if (n == 0) return;
+
+    hw.dsb();
+    @atomicStore(u32, &h264_slot_len[wr_idx], @intCast(n), .release);
+    @atomicStore(u32, &h264_slot_flags[wr_idx], vchiq.hw_enc.last_flags, .release);
+    @atomicStore(u32, &h264_ready_idx, @intCast(wr_idx), .release);
+    const prev = @atomicLoad(u32, &h264_frame_seq, .monotonic);
+    @atomicStore(u32, &h264_frame_seq, prev +% 1, .release);
 }
 
 inline fn flushRleRun(dst: [*]u16, out_w: *usize, run_px: u16, run_len: u32, lit_start_out: *usize, lit_len: *u32) void {
@@ -579,11 +645,19 @@ pub fn core3ImmortalDebuggerMain(_: usize) callconv(.c) void {
             }
         }
 
-        // Core 3 Live Video Streamer: whenever a client is watching (within last 10s), capture 640x360 RLE16!
+        // Core 3 Live Video Streamers: Hardware H.264 Silicon (VideoCore IV!) & RLE16 Direct Stream!
+        const now_ms = nowMs32();
+        const last_h264 = @atomicLoad(u32, &h264_last_req_ms, .acquire);
         const last_req = @atomicLoad(u32, &stream_last_req_ms, .acquire);
-        if (last_req != 0 and (nowMs32() -% last_req) < 10_000) {
+        const h264_active = (last_h264 != 0 and (now_ms -% last_h264) < 10_000);
+        const rle_active = (last_req != 0 and (now_ms -% last_req) < 10_000);
+
+        if (h264_active) {
+            captureH264FrameOnCore3();
+            hw.delayMs(1);
+        } else if (rle_active) {
             captureStreamFrameOnCore3();
-            hw.delayMs(2); // Max-speed Core 3 capture (~20+ FPS 640x360 HD) while keeping watchdog alive!
+            hw.delayMs(2);
         } else {
             hw.delayMs(25);
         }

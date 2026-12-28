@@ -248,6 +248,14 @@ pub fn execute(cmdline: []const u8, ctx: *const ShellCtx, out: []u8) ShellResult
         return .{ .text = vchiq.formatInfo(out) };
     }
 
+    if (std.mem.eql(u8, cmd, "h264-test")) {
+        return .{ .text = vchiq.runEncoderTest(true, ctx.fb_arm_addr, ctx.fb_width, ctx.fb_height, ctx.fb_pitch / 4, out) };
+    }
+
+    if (std.mem.eql(u8, cmd, "jpeg-test")) {
+        return .{ .text = vchiq.runEncoderTest(false, ctx.fb_arm_addr, ctx.fb_width, ctx.fb_height, ctx.fb_pitch / 4, out) };
+    }
+
     if (std.mem.eql(u8, cmd, "fs-snap")) {
         if (rest.len == 0) return .{ .text = copyOut(out, "Usage: fs-snap <name>\n") };
         if (remoxfs.createSnapshot(rest)) {
