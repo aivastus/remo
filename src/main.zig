@@ -710,9 +710,9 @@ export fn kernelMain(r0: u32, r1: u32, r2: u32, boot_cpsr: u32) callconv(.c) nor
     const core_mhz = board.clk_core / 1_000_000;
     const ram_mb = (board.arm_mem_size + board.vc_mem_size) / (1024 * 1024);
 
-    // Auto-adapt LG CX 4% overscan calibration to native HDMI resolution (1280x720@120Hz or 1920x1080@50Hz!)
-    const nat_w: u32 = if (board.disp_w >= 640) board.disp_w else 1920;
-    const nat_h: u32 = if (board.disp_h >= 360) board.disp_h else 1080;
+    // Auto-adapt LG CX 4% overscan calibration to native HDMI resolution (ignore hot-reload virtual 960x540!)
+    const nat_w: u32 = if (board.disp_w >= 1280) board.disp_w else 1920;
+    const nat_h: u32 = if (board.disp_h >= 720) board.disp_h else 1080;
     var cal: testcard.CalibRect = .{
         .fb_w = nat_w,
         .fb_h = nat_h,

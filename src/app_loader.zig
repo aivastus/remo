@@ -10,9 +10,9 @@ const smp = @import("smp.zig");
 const log_mod = @import("log.zig");
 
 pub const MAX_APPS: usize = 8;
-pub const APP_MEM_BASE: usize = 0x0400_0000; // 64 MB mark (safe above kernel + 32MB hotload staging)
-pub const APP_SLOT_STRIDE: usize = 0x0040_0000; // 4 MB per installed app slot
-pub const MAX_APP_SIZE: usize = 2 * 1024 * 1024; // 2 MB max per .rapp binary
+pub const APP_MEM_BASE: usize = 0x0600_0000; // 96 MB mark (8 x 1 MB hardware-isolated MMU Domains 1..8!)
+pub const APP_SLOT_STRIDE: usize = 0x0010_0000; // 1 MB per isolated app sandbox (exact ARMv7 Section!)
+pub const MAX_APP_SIZE: usize = 512 * 1024; // 512 KB max per .rapp binary (leaving 512 KB for BSS+stack)
 pub const APP_STAGE_ADDR: usize = 0x0380_0000; // 56 MB mark (temporary receive staging)
 
 /// 64-byte header at offset 0 of every `.rapp` binary.
@@ -66,29 +66,6 @@ pub const InstalledApp = struct {
 
 var app_lock: smp.SpinLock = .{};
 pub var apps: [MAX_APPS]InstalledApp = @splat(.{});
-var app_apis: [MAX_APPS]RemoxApi = undefined;
-
-fn apiWrite(fd: u32, ptr: [*]const u8, len: u32) callconv(.c) i32 {
-    return sched.posixWrite(fd, ptr[0..len]);
-}
-fn apiUsleep(usec: u32) callconv(.c) void {
-    sched.posixUsleep(usec);
-}
-fn apiYield() callconv(.c) void {
-    sched.posixYield();
-}
-fn apiGetPid() callconv(.c) u32 {
-    return sched.posixGetPid();
-}
-fn apiGetCpu() callconv(.c) u32 {
-    return sched.posixGetCpu();
-}
-fn apiClockUs() callconv(.c) u32 {
-    return sched.posixClockUs();
-}
-fn apiExit(code: i32) callconv(.c) noreturn {
-    sched.exitCurrentProcess(code);
-}
 
 pub fn stageSlice(size: usize) []u8 {
     const ptr: [*]u8 = @ptrFromInt(APP_STAGE_ADDR);
@@ -176,7 +153,13 @@ pub fn installFromBytes(data: []const u8) ?usize {
     if (bss_len > 0) {
         @memset(dst[data.len .. data.len + bss_len], 0);
     }
+    // Install 2-instruction USR-mode clean exit trampoline at top of sandbox (mov r7, #1; svc #0)
+    const tramp_ptr: [*]u32 = @ptrFromInt(base_addr + 0x000F_FFE0);
+    tramp_ptr[0] = 0xE3A0_7001; // mov r7, #SYS_EXIT (1)
+    tramp_ptr[1] = 0xEF00_0000; // svc #0
+    tramp_ptr[2] = 0xEAFF_FFFE; // b .
     syncCodeCaches(base_addr, data.len + bss_len);
+    syncCodeCaches(base_addr + 0x000F_FFE0, 64);
 
     const prev_ver = if (apps[slot].used) apps[slot].version else 0;
     apps[slot] = .{
@@ -192,41 +175,44 @@ pub fn installFromBytes(data: []const u8) ?usize {
     @memcpy(apps[slot].name[0..nlen], app_name);
     @memcpy(apps[slot].desc[0..dlen], hdr.desc[0..dlen]);
 
-    app_apis[slot] = .{
-        .abi_version = 1,
-        .write = apiWrite,
-        .usleep = apiUsleep,
-        .yield = apiYield,
-        .getpid = apiGetPid,
-        .getcpu = apiGetCpu,
-        .clock_us = apiClockUs,
-        .exit = apiExit,
-        .slot_base = base_addr,
-        .app_arg = 0,
-    };
-
-    log_mod.logFmt("RAPP installed: '{s}' v{d} ({d}B) @ 0x{X:0>8} [slot {d}]", .{
-        app_name, apps[slot].version, data.len, base_addr, slot,
+    log_mod.logFmt("RAPP installed: '{s}' v{d} ({d}B) @ 0x{X:0>8} [slot {d} / USR Domain {d}]", .{
+        app_name, apps[slot].version, data.len, base_addr, slot, slot + 1,
     });
     return slot;
 }
 
-/// Process trampoline that jumps into an installed `.rapp`'s entry point with `*const RemoxApi`.
-fn rappProcessWrapper(slot_arg: usize) callconv(.c) void {
-    if (slot_arg >= MAX_APPS or !apps[slot_arg].used) return;
-    const EntryFn = *const fn (*const RemoxApi) callconv(.c) void;
-    const entry: EntryFn = @ptrFromInt(apps[slot_arg].entry_addr);
-    entry(&app_apis[slot_arg]);
-}
-
-/// Launch an installed `.rapp` app by slot index as a real preemptively scheduled SMP process!
+/// Launch an installed `.rapp` app in REAL hardware-isolated ARMv7 USR mode (MMU Domain = slot + 1)!
 pub fn launchSlot(slot: usize) u32 {
     if (slot >= MAX_APPS or !apps[slot].used) return 0;
     const name = apps[slot].nameSlice();
-    const pid = sched.spawn(name, rappProcessWrapper, slot, 2, -1, false);
+    const dom: u8 = @intCast(slot + 1);
+    const pid = sched.spawnUserSandbox(name, apps[slot].entry_addr, apps[slot].base_addr, dom, 0);
     if (pid != 0) {
-        log_mod.logFmt("Spawned RAPP '{s}' as PID {d} on SMP Cores 1..3", .{ name, pid });
+        log_mod.logFmt("Spawned RAPP '{s}' as PID {d} [ARMv7 USR/Domain {d} @ 0x{X:0>8}]", .{
+            name, pid, dom, apps[slot].base_addr,
+        });
     }
+    return pid;
+}
+
+/// Built-in live hardware security demonstration: spawns a real ARMv7 USR-mode exploit in Domain 8
+/// that attempts to read Kernel RAM (0x00008000) -> Cortex-A7 silicon MMU triggers immediate DABT trap!
+pub fn launchRogueExploitTest() u32 {
+    const slot: usize = MAX_APPS - 1; // Slot 7 -> Domain 8 @ 0x0670_0000
+    const base_addr = APP_MEM_BASE + slot * APP_SLOT_STRIDE;
+    const code_ptr: [*]u32 = @ptrFromInt(base_addr + 0x40);
+    code_ptr[0] = 0xE3A0_1902; // mov r1, #0x8000 (Kernel _start address — FORBIDDEN to USR mode!)
+    code_ptr[1] = 0xE591_0000; // ldr r0, [r1]    <-- SILICON HARDWARE MMU DATA ABORT FIRES HERE!
+    code_ptr[2] = 0xE3A0_7001; // mov r7, #1 (SYS_EXIT — never reached!)
+    code_ptr[3] = 0xEF00_0000; // svc #0
+    const tramp_ptr: [*]u32 = @ptrFromInt(base_addr + 0x000F_FFE0);
+    tramp_ptr[0] = 0xE3A0_7001;
+    tramp_ptr[1] = 0xEF00_0000;
+    syncCodeCaches(base_addr, 256);
+    syncCodeCaches(base_addr + 0x000F_FFE0, 64);
+
+    const pid = sched.spawnUserSandbox("rogue_exploit", base_addr + 0x40, base_addr, 8, 0);
+    log_mod.logFmt("SEC-TEST: Spawned rogue_exploit (PID {d}) in USR/Domain 8 -> targeting kernel 0x00008000", .{pid});
     return pid;
 }
 

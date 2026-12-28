@@ -2,6 +2,7 @@ const std = @import("std");
 const hw = @import("hw.zig");
 const mailbox = @import("mailbox.zig");
 const log_mod = @import("log.zig");
+const font = @import("font.zig");
 
 // Clean 8x8 monochrome bitmap font for printable ASCII 32..126 (95 glyphs)
 // Bit 7 is leftmost pixel, bit 0 is rightmost pixel.
@@ -200,6 +201,52 @@ pub fn drawString(
     scale: usize,
 ) void {
     drawStringXY(buf, pitch_u32, fb_w, fb_h, x, y, text, fg, bg, scale, scale);
+}
+
+/// Render crisp original REMOX Sans 8x14 geometric font directly to any 32-bit surface.
+pub fn drawStringSans(
+    buf: [*]u32,
+    pitch_u32: usize,
+    fb_w: usize,
+    fb_h: usize,
+    x: i32,
+    y: i32,
+    text: []const u8,
+    fg: u32,
+    scale: usize,
+) void {
+    if (scale == 0) return;
+    var cx: i32 = x;
+    const step: i32 = @intCast(font.GLYPH_W * scale);
+    for (text) |raw_ch| {
+        if (cx + step > @as(i32, @intCast(fb_w))) break;
+        if (cx >= 0) {
+            const ch: u8 = if (raw_ch >= 32 and raw_ch <= 126) raw_ch else ' ';
+            const glyph = font.REMOX_SANS_8X14[ch - 32];
+            var gy: usize = 0;
+            while (gy < font.GLYPH_H) : (gy += 1) {
+                const bits = glyph[gy];
+                if (bits == 0) continue;
+                var sy: usize = 0;
+                while (sy < scale) : (sy += 1) {
+                    const py = y + @as(i32, @intCast(gy * scale + sy));
+                    if (py < 0 or py >= @as(i32, @intCast(fb_h))) continue;
+                    const row = buf + @as(usize, @intCast(py)) * pitch_u32;
+                    var gx: usize = 0;
+                    while (gx < font.GLYPH_W) : (gx += 1) {
+                        if ((bits & (@as(u8, 0x80) >> @intCast(gx))) != 0) {
+                            const bx: usize = @intCast(cx + @as(i32, @intCast(gx * scale)));
+                            var sx: usize = 0;
+                            while (sx < scale) : (sx += 1) {
+                                if (bx + sx < fb_w) row[bx + sx] = fg;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        cx += step;
+    }
 }
 
 pub const Console = struct {

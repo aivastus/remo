@@ -7,6 +7,7 @@
 
 const std = @import("std");
 const hw = @import("hw.zig");
+const mmu = @import("mmu.zig");
 const smp = @import("smp.zig");
 const log_mod = @import("log.zig");
 
@@ -33,6 +34,11 @@ pub const ProcState = enum(u8) {
 
 pub const ProcFn = *const fn (arg: usize) callconv(.c) void;
 
+pub const CAP_STDOUT: u32 = 1 << 0;
+pub const CAP_CLOCK: u32 = 1 << 1;
+pub const CAP_SLEEP: u32 = 1 << 2;
+pub const CAP_ALL: u32 = 0xFFFF_FFFF;
+
 pub const PCB = struct {
     pid: u32 = 0,
     state: ProcState = .unused,
@@ -40,6 +46,9 @@ pub const PCB = struct {
     core_affinity: i8 = -1, // -1 = any worker core (1..3), 0..3 = pinned
     running_core: u8 = 255,
     is_kernel: bool = true,
+    domain_id: u8 = 0, // 0 = Kernel SVC, 1..8 = Hardware-isolated ARMv7 USR MMU Domain!
+    sandbox_base: usize = 0, // 0x0600_0000 + slot*1MB (validated on every SVC pointer!)
+    caps: u32 = CAP_ALL,
     kill_requested: bool = false,
     exit_code: i32 = 0,
     sp: usize = 0,
@@ -111,6 +120,42 @@ var next_pid: u32 = 1;
 pub var total_jiffies: u64 = 0;
 pub var syscall_count: u64 = 0;
 var initialized: bool = false;
+
+// Hardware Security Audit Vault (updated live by Cortex-A7 silicon fault traps & SVC guards!)
+pub var sec_faults_blocked: u32 = 0;
+pub var sec_last_pid: u32 = 0;
+pub var sec_last_addr: u32 = 0;
+pub var sec_last_fsr: u32 = 0;
+pub var sec_last_pc: u32 = 0;
+pub var sec_last_domain: u8 = 0;
+pub var sec_last_kind_len: usize = 0;
+pub var sec_last_kind: [12]u8 = @splat(0);
+pub var sec_last_proc_len: usize = 0;
+pub var sec_last_proc: [20]u8 = @splat(0);
+
+fn recordSecurityTrapLocked(kind: []const u8, pid: u32, proc_name: []const u8, dom: u8, fsr: u32, addr: u32, pc: u32) void {
+    sec_faults_blocked +%= 1;
+    sec_last_pid = pid;
+    sec_last_addr = addr;
+    sec_last_fsr = fsr;
+    sec_last_pc = pc;
+    sec_last_domain = dom;
+    const kl = @min(kind.len, sec_last_kind.len);
+    @memcpy(sec_last_kind[0..kl], kind[0..kl]);
+    sec_last_kind_len = kl;
+    const pl = @min(proc_name.len, sec_last_proc.len);
+    @memcpy(sec_last_proc[0..pl], proc_name[0..pl]);
+    sec_last_proc_len = pl;
+}
+
+inline fn applyProcDacr(slot: usize) void {
+    if (!hw.IS_ARMV7) return;
+    if (slot < MAX_PROCS and !procs[slot].is_kernel and procs[slot].domain_id > 0) {
+        mmu.setDacr(mmu.dacrForUserDomain(procs[slot].domain_id));
+    } else {
+        mmu.setDacr(mmu.DACR_KERNEL);
+    }
+}
 
 // Live POSIX syscall numbers (ARM EABI Linux/POSIX conventions)
 pub const SYS_EXIT: u32 = 1;
@@ -228,28 +273,78 @@ pub fn exitCurrentProcess(code: i32) noreturn {
     }
 }
 
-/// Build an initial ARMv7 SVC stack frame matching `remox_irq_entry` / `remox_enter_task` (328 bytes):
-///   [sp +   0..127] d0..d15   (32 words = 0)
-///   [sp + 128..255] d16..d31  (32 words = 0)
-///   [sp + 256..263] fpscr,pad (2 words = 0)
-///   [sp + 264..319] r0..r12,lr (14 words: r0 = arg, lr = procExitTrampoline)
-///   [sp + 320..327] pc = entry_fn, cpsr = 0x0000_0053 (SVC mode, IRQ enabled, FIQ masked!)
-fn craftInitialStack(slot: usize, entry: ProcFn, arg: usize) usize {
+/// Build an initial ARMv7 SVC or Hardware-Isolated USR stack frame (84 words = 336 bytes):
+///   [sp +   0..127] d0..d15     (32 words = 0)
+///   [sp + 128..255] d16..d31    (32 words = 0)
+///   [sp + 256..263] sp_usr,lr_u (2 words)
+///   [sp + 264..271] fpscr,pad   (2 words = 0)
+///   [sp + 272..327] r0..r12,lr  (14 words: r0 = arg, lr_svc = procExitTrampoline)
+///   [sp + 328..335] pc, cpsr    (2 words: 0x53 = SVC kernel, 0x50 = isolated USR mode!)
+fn craftInitialStackEx(slot: usize, entry_addr: usize, arg: usize, is_user: bool, sp_usr: usize, lr_usr: usize) usize {
     const top = (@intFromPtr(&proc_stacks[slot][0]) + STACK_SIZE) & ~@as(usize, 7);
-    const frame_words: usize = 82; // 328 bytes (8-byte aligned!)
+    const frame_words: usize = 84; // 336 bytes (8-byte aligned!)
     const sp = top - frame_words * 4;
     const words: [*]u32 = @ptrFromInt(sp);
     @memset(words[0..frame_words], 0);
 
-    // r0 is at word index 66 (64 NEON + 2 FPSCR)
-    words[66] = @truncate(arg);
-    // lr is at word index 79 (66 + 13)
-    words[79] = @intFromPtr(&procExitTrampoline);
-    // pc is at word index 80
-    words[80] = @intFromPtr(entry);
-    // cpsr is at word index 81 (SVC=0x13, IRQ=enabled, FIQ=masked)
-    words[81] = 0x0000_0053;
+    words[64] = @truncate(sp_usr);
+    words[65] = @truncate(lr_usr);
+    words[68] = @truncate(arg); // r0
+    words[81] = if (is_user) 0 else @intFromPtr(&procExitTrampoline); // lr_svc
+    words[82] = @truncate(entry_addr); // pc
+    words[83] = if (is_user) 0x0000_0050 else 0x0000_0053; // USR (0x10) vs SVC (0x13), IRQ enabled!
     return sp;
+}
+
+fn craftInitialStack(slot: usize, entry: ProcFn, arg: usize) usize {
+    return craftInitialStackEx(slot, @intFromPtr(entry), arg, false, 0, 0);
+}
+
+/// Spawn a hardware-isolated ARMv7 USR-mode process locked inside its own 1 MB MMU Domain (1..8)!
+pub fn spawnUserSandbox(name: []const u8, entry_addr: usize, sandbox_base: usize, domain_id: u8, arg: usize) u32 {
+    const flags = sched_lock.lockIrqSave();
+    defer sched_lock.unlockIrqRestore(flags);
+
+    var slot: ?usize = null;
+    var i: usize = 4;
+    while (i < MAX_PROCS) : (i += 1) {
+        if (procs[i].state == .unused) {
+            slot = i;
+            break;
+        }
+    }
+    if (slot == null) {
+        i = 4;
+        while (i < MAX_PROCS) : (i += 1) {
+            if (procs[i].state == .zombie) {
+                slot = i;
+                break;
+            }
+        }
+    }
+    const s = slot orelse return 0;
+    const pid = next_pid;
+    next_pid +%= 1;
+
+    // User stack sits at top of its private 1 MB sandbox, right below the 16-byte exit trampoline!
+    const user_tramp: usize = sandbox_base + 0x000F_FFE0;
+    const user_sp: usize = sandbox_base + 0x000F_FFD0;
+
+    procs[s] = .{
+        .pid = pid,
+        .state = .ready,
+        .priority = 2,
+        .core_affinity = -1,
+        .running_core = 255,
+        .is_kernel = false,
+        .domain_id = domain_id,
+        .sandbox_base = sandbox_base,
+        .caps = CAP_STDOUT | CAP_CLOCK | CAP_SLEEP,
+        .sp = craftInitialStackEx(s, entry_addr, arg, hw.IS_ARMV7, user_sp, user_tramp),
+        .entry_arg = arg,
+    };
+    procs[s].setName(name);
+    return pid;
 }
 
 /// Initialize the REMOX PCB table, Core 0 main process, per-core idle threads, and kworker.
@@ -514,6 +609,7 @@ export fn remoxIrqPreempt(cid: u32, cur_sp: usize) callconv(.c) usize {
         cs.ctx_switches +%= 1;
         recordTraceLocked(now_us, cid, 0, from_pid, procs[next_slot].pid);
     }
+    applyProcDacr(next_slot);
     return procs[next_slot].sp;
 }
 
@@ -544,6 +640,7 @@ export fn remoxYieldSwitch(cid: u32, cur_sp: usize) callconv(.c) usize {
         cs.ctx_switches +%= 1;
         recordTraceLocked(now_us, cid, 1, from_pid, procs[next_slot].pid);
     }
+    applyProcDacr(next_slot);
     return procs[next_slot].sp;
 }
 
@@ -560,9 +657,25 @@ export fn remoxSvcDispatch(nr: u32, a0: u32, a1: u32, a2: u32) callconv(.c) i32 
         SYS_GETCPU => return @intCast(cid),
         SYS_CLOCK_US => return @bitCast(@as(u32, @truncate(hw.nowUs()))),
         SYS_WRITE => {
-            // write(fd=1|2, buf, len) -> appends to REMOX UART & live ring log!
+            // write(fd=1|2, buf, len) -> capability + sandbox bounds validated!
+            const slot = core_stats[cid].cur_slot;
             if ((a0 == 1 or a0 == 2) and a1 != 0 and a2 > 0) {
                 const len: usize = @min(a2, 256);
+                if (slot < MAX_PROCS and !procs[slot].is_kernel) {
+                    const p = &procs[slot];
+                    if ((p.caps & CAP_STDOUT) == 0) return -1; // EPERM
+                    // Confused-deputy defense: user pointer MUST lie inside its own 1 MB sandbox!
+                    const sb = p.sandbox_base;
+                    if (a1 < sb or (@as(usize, a1) + len) > (sb + 0x0010_0000)) {
+                        const fl = sched_lock.lockIrqSave();
+                        recordSecurityTrapLocked("SVC-ESC", p.pid, p.nameSlice(), p.domain_id, 0xE014, a1, 0);
+                        sched_lock.unlockIrqRestore(fl);
+                        log_mod.logFmt("[SEC-TRAP] Blocked syscall pointer escape! PID={d} ({s}) ptr=0x{X:0>8}", .{
+                            p.pid, p.nameSlice(), a1,
+                        });
+                        return -14; // EFAULT
+                    }
+                }
                 const ptr: [*]const u8 = @ptrFromInt(a1);
                 const slice = ptr[0..len];
                 hw.uartPuts(slice);
@@ -604,38 +717,66 @@ export fn remoxSvcDispatch(nr: u32, a0: u32, a1: u32, a2: u32) callconv(.c) i32 
     }
 }
 
-/// Fault handler for Undefined Instruction / Prefetch Abort / Data Abort:
-/// Logs the fault cleanly and terminates the faulting user process instead of hanging the OS!
-export fn remoxFaultHandler(kind: u32, fault_pc: u32) callconv(.c) void {
+/// Hardware Security Fault Trap (called from remox_trap_common in start_v7.S on DABT/PABT/UNDEF!):
+/// Records exact faulting PID, MMU Domain, DFSR, DFAR & PC, vaporizes ONLY the offending USR
+/// process, and immediately returns the next safe process SP so the core keeps running at 100%!
+export fn remoxSecurityTrap(kind: u32, fsr: u32, far: u32, fault_pc: u32) callconv(.c) usize {
     const cid = smp.coreId();
     const kname: []const u8 = switch (kind) {
         1 => "UNDEF",
         3 => "PABT",
-        4 => "DABT",
+        4 => "MMU-DABT",
         else => "FAULT",
     };
-    log_mod.logFmt("REMOX {s} on Core {d} at PC=0x{X:0>8}", .{ kname, cid, fault_pc });
-    if (cid != 0) {
-        exitCurrentProcess(-11); // SIGSEGV!
+
+    const flags = sched_lock.lockIrqSave();
+    const cur_slot = core_stats[cid].cur_slot;
+    const pid: u32 = if (cur_slot < MAX_PROCS) procs[cur_slot].pid else 0;
+    const dom: u8 = if (cur_slot < MAX_PROCS) procs[cur_slot].domain_id else 0;
+    var pname_buf: [20]u8 = @splat(0);
+    var pname_len: usize = 0;
+    if (cur_slot < MAX_PROCS) {
+        const s = procs[cur_slot].nameSlice();
+        pname_len = s.len;
+        @memcpy(pname_buf[0..s.len], s);
+        if (cid != 0 and procs[cur_slot].pid != 0) {
+            procs[cur_slot].state = .zombie;
+            procs[cur_slot].exit_code = -11; // SIGSEGV!
+            procs[cur_slot].running_core = 255;
+        }
     }
-    while (true) {}
+    recordSecurityTrapLocked(kname, pid, pname_buf[0..pname_len], dom, fsr, far, fault_pc);
+
+    // Pick next healthy task on this core and switch DACR!
+    const next_slot = if (cid != 0) pickNextSlotLocked(cid, cur_slot) else 0;
+    procs[next_slot].state = .running;
+    procs[next_slot].running_core = @truncate(cid);
+    core_stats[cid].cur_slot = next_slot;
+    const next_sp = procs[next_slot].sp;
+    applyProcDacr(next_slot);
+    sched_lock.unlockIrqRestore(flags);
+
+    log_mod.logFmt("[SEC-TRAP] {s} BLOCKED! PID={d} ({s} USR/D{d}) addr=0x{X:0>8} fsr=0x{X:0>4} pc=0x{X:0>8} -> KILLED!", .{
+        kname, pid, pname_buf[0..pname_len], dom, far, fsr & 0xFFFF, fault_pc,
+    });
+    return next_sp;
 }
 
-/// Format Dinosaur-Book `ps` + OSDI '26 Blink exact microsecond CPU table (`./tools/remo.py ps`).
+/// Format Dinosaur-Book `ps` + OSDI '26 Blink + Hardware Isolation Domain table (`./tools/remo.py ps`).
 pub fn formatPs(out: []u8) []const u8 {
     var pos: usize = 0;
     const pol_name: []const u8 = if (sched_policy == 1) "fair_rr" else "prio_rr";
     const hdr = std.fmt.bufPrint(
         out[pos..],
-        "REMOX SMP CORES={d}  QUANTUM={d}ms ({s})  JIFFIES={d}  SYSCALLS={d}\n" ++
+        "REMOX SMP CORES={d}  QUANTUM={d}ms ({s})  SYSCALLS={d}  SEC_TRAPS={d}\n" ++
             "C0:{d: >3}%  C1:{d: >3}%  C2:{d: >3}%  C3:{d: >3}%  (ctx={d}/{d}/{d}/{d})\n" ++
-            "PID  ST   PRI CPU CORE    RUN_MS  NAME\n",
+            "PID  ST   RING    CPU CORE    RUN_MS  NAME\n",
         .{
             smp.online_core_count,
             smp.quantum_ms,
             pol_name,
-            total_jiffies,
             syscall_count,
+            sec_faults_blocked,
             core_stats[0].load_pct,
             core_stats[1].load_pct,
             core_stats[2].load_pct,
@@ -654,10 +795,12 @@ pub fn formatPs(out: []u8) []const u8 {
     for (&procs) |*p| {
         if (p.state == .unused) continue;
         const core_ch: u8 = if (p.running_core < 4) ('0' + p.running_core) else '-';
+        var rbuf: [8]u8 = undefined;
+        const ring = if (p.is_kernel) "KRN/D0" else (std.fmt.bufPrint(&rbuf, "USR/D{d}", .{p.domain_id}) catch "USR   ");
         const line = std.fmt.bufPrint(
             out[pos..],
-            "{d: >3}  {s}  {d}  {d: >3}%   {c}  {d: >8}  {s}\n",
-            .{ p.pid, p.state.shortName(), p.priority, p.cpu_pct, core_ch, p.run_us_total / 1000, p.nameSlice() },
+            "{d: >3}  {s} {s:<6} {d: >3}%   {c}  {d: >8}  {s}\n",
+            .{ p.pid, p.state.shortName(), ring, p.cpu_pct, core_ch, p.run_us_total / 1000, p.nameSlice() },
         ) catch break;
         pos += line.len;
     }

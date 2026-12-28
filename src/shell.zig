@@ -66,7 +66,8 @@ pub fn execute(cmdline: []const u8, ctx: *const ShellCtx, out: []u8) ShellResult
             "  uname             - OS, CPU, IPv4/IPv6 & mDNS info\r\n" ++
             "  ps / trace        - 4-core SMP process table & OSDI '26 kSTEP trace\r\n" ++
             "  tune <ms|prio|fair> - OSDI '26 Xkernel live scheduler tuning\r\n" ++
-            "  apps / run <name> / kill <pid> - Manage live .rapp processes\r\n" ++
+            "  apps / run <name> / kill <pid> - Manage isolated USR-mode .rapp apps\r\n" ++
+            "  exploit           - Launch rogue USR-mode exploit -> test hardware MMU trap!\r\n" ++
             "  ls / cat <f> / write <f> <txt> / rm <f> - REMOXFS v1 CoW filesystem\r\n" ++
             "  fs-run <f.rapp>   - Load & launch persistent .rapp from REMOXFS v1\r\n" ++
             "  sd-info / sd-ls / sd-cat <f> - Inspect EMMC & FAT32 boot partition\r\n" ++
@@ -143,6 +144,12 @@ pub fn execute(cmdline: []const u8, ctx: *const ShellCtx, out: []u8) ShellResult
         if (rest.len == 0) return .{ .text = copyOut(out, "Usage: rm <filename>\n") };
         const ok = remoxfs.deleteFile(rest);
         return .{ .text = copyOut(out, if (ok) "Deleted (CoW committed)\n" else "Not found\n") };
+    }
+
+    if (std.mem.eql(u8, cmd, "exploit")) {
+        const pid = app_loader.launchRogueExploitTest();
+        const s = std.fmt.bufPrint(out, "Spawned rogue_exploit (PID {d}) in ARMv7 USR/Domain 8 -> targeting kernel 0x00008000!\nCheck `ps` or `log` for hardware MMU Data Abort trap!\n", .{pid}) catch out[0..0];
+        return .{ .text = s };
     }
 
     if (std.mem.eql(u8, cmd, "run")) {

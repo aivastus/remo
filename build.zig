@@ -43,8 +43,10 @@ pub fn build(b: *std.Build) void {
     // Standalone independently hot-updatable REMOX `.rapp` applications (ARMv7 PIC)
     const hello_rapp = addRappApp(b, rpi2_target, optimize, "posix_hello", "apps/posix_hello.zig");
     const stress_rapp = addRappApp(b, rpi2_target, optimize, "smp_stress", "apps/smp_stress.zig");
+    const exploit_rapp = addRappApp(b, rpi2_target, optimize, "rogue_exploit", "apps/rogue_exploit.zig");
     b.getInstallStep().dependOn(&b.addInstallBinFile(hello_rapp, "posix_hello.rapp").step);
     b.getInstallStep().dependOn(&b.addInstallBinFile(stress_rapp, "smp_stress.rapp").step);
+    b.getInstallStep().dependOn(&b.addInstallBinFile(exploit_rapp, "rogue_exploit.rapp").step);
 }
 
 fn addRappApp(

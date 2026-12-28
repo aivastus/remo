@@ -178,27 +178,40 @@ remox_vectors:
     b       remox_fiq_entry         /* 0x1C FIQ */
 
 remox_undef_entry:
-    mov     r0, #1
-    mov     r1, lr
-    bl      remoxFaultHandler
-    b       park_core
+    sub     r3, lr, #4              /* fault_pc */
+    mov     r0, #1                  /* kind = UNDEF */
+    mov     r1, #0
+    mov     r2, #0
+    b       remox_trap_common
 
 remox_pabt_entry:
-    mov     r0, #3
-    mov     r1, lr
-    bl      remoxFaultHandler
-    b       park_core
+    sub     r3, lr, #4              /* fault_pc */
+    mov     r0, #3                  /* kind = PABT */
+    mrc     p15, 0, r1, c5, c0, 1   /* IFSR */
+    mrc     p15, 0, r2, c6, c0, 2   /* IFAR */
+    b       remox_trap_common
 
 remox_dabt_entry:
-    mov     r0, #4
-    mov     r1, lr
-    bl      remoxFaultHandler
-    b       park_core
+    sub     r3, lr, #8              /* fault_pc */
+    mov     r0, #4                  /* kind = DABT */
+    mrc     p15, 0, r1, c5, c0, 0   /* DFSR */
+    mrc     p15, 0, r2, c6, c0, 0   /* DFAR (exact faulting address!) */
+
+/* Hardware Security Fault Trap: switches to SVC mode (valid kernel stack!),
+ * restores kernel DACR, kills ONLY the offending USR process, and resumes next task! */
+remox_trap_common:
+    cpsid   i, #0x13                /* Switch to SVC mode (sp_svc = current PCB kernel stack!) */
+    ldr     r4, =0x55555555
+    mcr     p15, 0, r4, c3, c0, 0   /* Restore kernel DACR */
+    isb
+    bic     sp, sp, #7
+    bl      remoxSecurityTrap       /* Returns next safe task SP in r0! */
+    b       remox_enter_task
 
 remox_fiq_entry:
     subs    pc, lr, #4
 
-/* POSIX EABI SVC #0 Handler:
+/* POSIX EABI SVC #0 Handler (supports BOTH USR-mode & SVC-mode callers!):
  * r7 = syscall_nr, r0..r3 = args -> returns result in r0! */
 remox_svc_entry:
     push    {r1-r12, lr}
@@ -218,9 +231,9 @@ remox_svc_entry:
     pop     {r1-r12, lr}
     movs    pc, lr
 
-/* Preemptive ARMv7 Timer IRQ Handler (Dinosaur Book Ch. 5 Context Switch!)
- * Saves complete GPR + VFP/NEON + {pc, cpsr} frame on the interrupted SVC stack,
- * invokes remoxIrqPreempt(core_id, cur_sp) -> next_sp, and restores next_sp via RFEIA! */
+/* Preemptive ARMv7 Timer IRQ Handler (Dinosaur Book Ch. 5 + Hardware USR/SVC Context Switch!)
+ * Saves complete GPR + USR{sp,lr} + VFP/NEON + {pc, cpsr} frame (84 words = 336 bytes) on SVC stack,
+ * invokes remoxIrqPreempt(core_id, cur_sp) -> next_sp (which switches CP15 DACR!), and restores via RFEIA! */
 remox_irq_entry:
     sub     lr, lr, #4
     srsdb   sp!, #0x13              /* Push {lr_irq (pc), spsr_irq (cpsr)} onto SVC stack */
@@ -229,31 +242,45 @@ remox_irq_entry:
     vmrs    r0, fpscr
     mov     r1, #0
     push    {r0, r1}                /* Save FPSCR + 4B pad (8 bytes) */
+    cps     #0x1F                   /* SYS mode shares banked sp_usr & lr_usr! */
+    mov     r0, sp
+    mov     r1, lr
+    cps     #0x13
+    push    {r0, r1}                /* Save {sp_usr, lr_usr} (8 bytes) */
     vpush   {d16-d31}               /* Save upper NEON d16-d31 (128 bytes) */
-    vpush   {d0-d15}                /* Save lower VFP/NEON d0-d15 (128 bytes) -> total 328 bytes */
+    vpush   {d0-d15}                /* Save lower VFP/NEON d0-d15 (128 bytes) -> total 336 bytes */
 
     mrc     p15, 0, r0, c0, c0, 5   /* r0 = core_id (0..3) */
     and     r0, r0, #3
     mov     r1, sp                  /* r1 = saved task SP */
-    mov     r4, sp
     bic     sp, sp, #7              /* Ensure 8-byte AAPCS alignment for Zig call */
-    bl      remoxIrqPreempt         /* Returns next task SP in r0 */
+    bl      remoxIrqPreempt         /* Switches DACR & returns next task SP in r0 */
     mov     sp, r0
 
     vpop    {d0-d15}
     vpop    {d16-d31}
     pop     {r0, r1}
+    cps     #0x1F
+    mov     sp, r0
+    mov     lr, r1
+    cps     #0x13
+    pop     {r0, r1}
     vmsr    fpscr, r0
     pop     {r0-r12, lr}
-    rfeia   sp!                     /* Atomically restore {pc, cpsr} into next process! */
+    rfeia   sp!                     /* Atomically restore {pc, cpsr} into next SVC or USR process! */
 
-/* Jump directly into a freshly crafted initial PCB stack frame (r0 = task_sp) */
+/* Jump directly into a freshly crafted or saved PCB stack frame (r0 = task_sp) */
 .global remox_enter_task
 .type remox_enter_task, %function
 remox_enter_task:
     mov     sp, r0
     vpop    {d0-d15}
     vpop    {d16-d31}
+    pop     {r0, r1}
+    cps     #0x1F
+    mov     sp, r0
+    mov     lr, r1
+    cps     #0x13
     pop     {r0, r1}
     vmsr    fpscr, r0
     pop     {r0-r12, lr}
@@ -271,6 +298,11 @@ remox_yield_now:
     vmrs    r0, fpscr
     mov     r1, #0
     push    {r0, r1}
+    cps     #0x1F
+    mov     r0, sp
+    mov     r1, lr
+    cps     #0x13
+    push    {r0, r1}
     vpush   {d16-d31}
     vpush   {d0-d15}
 
@@ -278,11 +310,16 @@ remox_yield_now:
     and     r0, r0, #3
     mov     r1, sp
     bic     sp, sp, #7
-    bl      remoxYieldSwitch        /* Returns next task SP in r0 */
+    bl      remoxYieldSwitch        /* Switches DACR & returns next task SP in r0 */
     mov     sp, r0
 
     vpop    {d0-d15}
     vpop    {d16-d31}
+    pop     {r0, r1}
+    cps     #0x1F
+    mov     sp, r0
+    mov     lr, r1
+    cps     #0x13
     pop     {r0, r1}
     vmsr    fpscr, r0
     pop     {r0-r12, lr}

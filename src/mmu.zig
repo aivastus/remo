@@ -8,12 +8,34 @@ var l1_table: [4096]u32 align(16384) linksection(".mmu_table") = undefined;
 
 // Section descriptor flags (ARMv6/ARMv7 short-descriptor format):
 // Bits [1:0] = 0b10 (Section)
-// AP[1:0] (bits 11:10) = 0b11 (Full RW access)
-// Domain (bits 8:5) = 0
+// AP[1:0] (bits 11:10): 0b01 = Privileged RW / User NO ACCESS, 0b11 = Full User+Kernel RW
+// Domain (bits 8:5) = 0 (Kernel/MMIO) or 1..8 (Isolated 1MB User App Sandboxes!)
 const DESC_SECTION: u32 = 0x2;
-const DESC_AP_RW: u32 = 0x3 << 10;
+const DESC_AP_PRIV_RW: u32 = 0x1 << 10;
+const DESC_AP_USER_RW: u32 = 0x3 << 10;
 const DESC_XN: u32 = 1 << 4;
 const DESC_S: u32 = 1 << 16;
+
+pub const USER_SANDBOX_MB_START: u32 = 96; // 0x0600_0000 (8 x 1MB isolated user domains 1..8)
+pub const USER_SANDBOX_COUNT: u32 = 8;
+pub const DACR_KERNEL: u32 = 0x5555_5555; // All 16 domains = Client (kernel honors AP bits)
+
+pub inline fn dacrForUserDomain(domain_id: u8) u32 {
+    if (domain_id == 0 or domain_id > 15) return DACR_KERNEL;
+    // Domain 0 = Client (AP=01 blocks USR access to kernel+MMIO!), ONLY domain_id = Client (AP=11),
+    // all other user app domains = 00 (No Access -> instant hardware Domain Fault!)
+    return (@as(u32, 1) << 0) | (@as(u32, 1) << (@as(u5, @truncate(domain_id)) * 2));
+}
+
+pub inline fn setDacr(val: u32) void {
+    if (!hw.IS_ARMV7) return;
+    asm volatile ("mcr p15, 0, %[d], c3, c0, 0"
+        :
+        : [d] "r" (val),
+        : .{ .memory = true }
+    );
+    hw.isb();
+}
 
 // Normal Memory, Outer & Inner Write-Back, Write-Allocate (TEX=001, C=1, B=1)
 const ATTR_NORMAL_WBWA: u32 = (1 << 12) | (1 << 3) | (1 << 2);
@@ -121,23 +143,29 @@ pub fn enable(vc_mem_base: usize, vc_mem_size: usize) MmuReport {
         const base_addr: u32 = mb << 20;
 
         var attrs: u32 = undefined;
+        var ap_dom: u32 = DESC_AP_PRIV_RW; // Domain 0, Privileged-Only RW (blocks USR mode!)
         if (mb >= periph_mb and mb < periph_mb + 32) {
-            // SoC peripherals (+ ARM local peripherals at 0x40000000 on Pi 2/3)
+            // SoC peripherals (+ ARM local peripherals at 0x40000000 on Pi 2/3) — Kernel-ONLY!
             attrs = ATTR_DEVICE;
         } else if (mb >= dma_mb_start and mb < dma_mb_end) {
-            // Uncached DMA & Mailbox buffer region
+            // Uncached DMA & Mailbox buffer region — Kernel-ONLY!
             attrs = ATTR_NORMAL_NC | share_bit;
         } else if (vc_mem_size > 0 and mb >= fb_mb_start and mb < fb_mb_end) {
-            // Entire VideoCore RAM aperture: Non-cacheable Normal for dynamic FB switching
+            // Entire VideoCore RAM aperture — Kernel-ONLY!
             attrs = ATTR_NORMAL_NC | share_bit;
+        } else if (hw.IS_ARMV7 and mb >= USER_SANDBOX_MB_START and mb < USER_SANDBOX_MB_START + USER_SANDBOX_COUNT) {
+            // Hardware-isolated 1 MB User App Sandbox (Domain 1..8, AP=11 User RW!)
+            const dom: u32 = (mb - USER_SANDBOX_MB_START) + 1;
+            attrs = ATTR_NORMAL_WBWA | share_bit;
+            ap_dom = DESC_AP_USER_RW | (dom << 5);
         } else if (mb < periph_mb) {
-            // Normal RAM: Write-Back Write-Allocate Cacheable!
+            // Kernel Normal RAM: Write-Back Write-Allocate Cacheable, Kernel-ONLY!
             attrs = ATTR_NORMAL_WBWA | share_bit;
         } else {
             attrs = ATTR_STRONGLY_ORDERED;
         }
 
-        l1_table[mb_usize] = base_addr | DESC_SECTION | DESC_AP_RW | attrs;
+        l1_table[mb_usize] = base_addr | DESC_SECTION | ap_dom | attrs;
     }
 
     hw.dsb();
