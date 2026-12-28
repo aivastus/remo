@@ -59,6 +59,12 @@ pub var core0_reincarnate_count: u32 align(32) = 0;
 pub var last_heal_reason_len: usize = 0;
 pub var last_heal_reason: [128]u8 = @splat(0);
 pub var last_heal_pc: u32 = 0;
+pub var last_heal_lr: u32 = 0;
+pub var last_heal_sp: u32 = 0;
+pub var last_heal_cpsr: u32 = 0;
+pub var last_heal_dfsr: u32 = 0;
+pub var last_heal_dfar: u32 = 0;
+pub var last_heal_ts_us: u64 = 0;
 
 pub inline fn isCore0ReincarnateRequested() bool {
     return @atomicLoad(u32, &core0_reincarnate_req, .acquire) != 0;
@@ -279,11 +285,17 @@ pub fn core3ImmortalDebuggerMain(_: usize) callconv(.c) void {
             // 1. INSTANTLY silence HDMI DMA audio so zero repeating crash noise plays!
             hdmi_audio.emergencyMute();
 
-            // Record post-mortem reason for live UI + SSH crashdump
+            // Record full post-mortem register dump for Notepad + SSH crashdump
             const n = @min(crash.reason_len, last_heal_reason.len);
             @memcpy(last_heal_reason[0..n], crash.reason[0..n]);
             last_heal_reason_len = n;
             last_heal_pc = crash.pc;
+            last_heal_lr = crash.lr;
+            last_heal_sp = crash.sp;
+            last_heal_cpsr = crash.cpsr;
+            last_heal_dfsr = crash.dfsr;
+            last_heal_dfar = crash.dfar;
+            last_heal_ts_us = crash.timestamp_us;
 
             hw.uartPuts("\n!!! [OS-3 SELF-HEALER] CORE 0 FAULTED/HUNG -> AUDIO MUTED, REINCARNATING OS-0 LIVE !!!\n");
             log_mod.logFmt("[OS-3 HEALER] OS-0 fault/hang ({s} PC=0x{X:0>8}) -> audio muted, resurrecting OS-0 live!", .{

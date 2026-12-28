@@ -50,6 +50,20 @@ pub fn readChunk(offset_from_oldest: usize, out: []u8) struct { copied: usize, t
     return .{ .copied = to_copy, .total = avail };
 }
 
+/// Copies the newest `min(avail, out.len)` bytes from the circular kernel log ring.
+pub fn readTail(out: []u8) usize {
+    const flags = log_lock.lockIrqSave();
+    defer log_lock.unlockIrqRestore(flags);
+    const avail = @min(write_pos, LOG_CAP);
+    const to_copy = @min(avail, out.len);
+    const start_pos = write_pos - to_copy;
+    var i: usize = 0;
+    while (i < to_copy) : (i += 1) {
+        out[i] = ring[(start_pos + i) % LOG_CAP];
+    }
+    return to_copy;
+}
+
 pub fn logFmt(comptime fmt: []const u8, args: anytype) void {
     var buf: [192]u8 = undefined;
     const s = std.fmt.bufPrint(&buf, fmt, args) catch buf[0..];

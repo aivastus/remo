@@ -17,6 +17,7 @@ const sched = @import("sched.zig");
 const app_loader = @import("app_loader.zig");
 const remoxfs = @import("remoxfs.zig");
 const multikernel = @import("multikernel.zig");
+const log_mod = @import("log.zig");
 
 pub const DESK_W: u32 = if (hw.IS_ARMV7) 1920 else 960;
 pub const DESK_H: u32 = if (hw.IS_ARMV7) 1080 else 540;
@@ -102,9 +103,10 @@ pub const Desktop = struct {
     last_click_us: u64 = 0,
     last_click_icon: u8 = 255,
 
-    win_apps: Window = .{ .x = 66, .y = 92, .w = 1100, .h = 382, .title = "01  APPLICATIONS & USR SANDBOX", .visible = true },
+    win_apps: Window = .{ .x = 66, .y = 92, .w = 1090, .h = 386, .title = "01  APPLICATIONS & USR SANDBOX", .visible = true },
     win_sys: Window = .{ .x = 66, .y = 498, .w = 1760, .h = 512, .title = "02  4-CORE MULTIKERNEL & SECURITY VAULT", .visible = true },
-    front_win: u8 = 0,
+    win_note: Window = .{ .x = 1178, .y = 92, .w = 648, .h = 386, .title = "03  NOTEPAD // CRASHDUMP", .visible = true },
+    z_order: [3]u8 = .{ 1, 2, 0 }, // back -> front (z_order[2] is active frontmost window!)
     dragging_win: ?u8 = null,
     drag_off_x: i32 = 0,
     drag_off_y: i32 = 0,
@@ -115,6 +117,9 @@ pub const Desktop = struct {
     drawn_cx: i32 = -100,
     drawn_cy: i32 = -100,
     hover_dismiss: ?u8 = null,
+    note_buf: [2048]u8 = @splat(0),
+    note_len: usize = 0,
+    note_status: []const u8 = "READY",
 
     inline fn sc(v: i32) i32 {
         return if (HD_SCALE == 2) v else @divTrunc(v, 2);
@@ -151,17 +156,28 @@ pub const Desktop = struct {
             self.initialized = true;
             self.selected_icon = 0;
             self.hover_icon = null;
-            self.front_win = 0;
+            self.z_order = .{ 1, 2, 0 };
             self.last_click_icon = 255;
             self.cursor_x = ml + @divTrunc(vis_w, 2);
             self.cursor_y = mt + @divTrunc(vis_h, 2);
-            const panel_w = @min(vis_w - sc(56), sc(1770));
+            const panel_w = @min(vis_w - sc(56), sc(1772));
+            const apps_w = @min(panel_w, sc(1090));
+            const gap = sc(22);
+            const note_w = @max(panel_w - apps_w - gap, sc(480));
             self.win_apps = .{
                 .x = ml + sc(28),
                 .y = mt + sc(72),
-                .w = @min(panel_w, sc(1120)),
+                .w = apps_w,
                 .h = sc(386),
                 .title = "01  APPLICATIONS & USR SANDBOX",
+                .visible = true,
+            };
+            self.win_note = .{
+                .x = ml + sc(28) + apps_w + gap,
+                .y = mt + sc(72),
+                .w = note_w,
+                .h = sc(386),
+                .title = "03  NOTEPAD // CRASHDUMP",
                 .visible = true,
             };
             self.win_sys = .{
@@ -172,8 +188,105 @@ pub const Desktop = struct {
                 .title = "02  4-CORE MULTIKERNEL & SECURITY VAULT",
                 .visible = true,
             };
+            self.populateCrashdumpNotepad();
         }
         return true;
+    }
+
+    fn getWin(self: *Desktop, wid: u8) *Window {
+        return switch (wid) {
+            0 => &self.win_apps,
+            1 => &self.win_sys,
+            else => &self.win_note,
+        };
+    }
+
+    fn getWinConst(self: *const Desktop, wid: u8) *const Window {
+        return switch (wid) {
+            0 => &self.win_apps,
+            1 => &self.win_sys,
+            else => &self.win_note,
+        };
+    }
+
+    fn bringToFront(self: *Desktop, wid: u8) void {
+        if (self.z_order[2] == wid) return;
+        if (self.z_order[1] == wid) {
+            self.z_order[1] = self.z_order[2];
+            self.z_order[2] = wid;
+        } else {
+            self.z_order[0] = self.z_order[1];
+            self.z_order[1] = self.z_order[2];
+            self.z_order[2] = wid;
+        }
+    }
+
+    /// Populate Notepad with live OS-3 crashdump registers + newest kernel log lines!
+    pub fn populateCrashdumpNotepad(self: *Desktop) void {
+        var pos: usize = 0;
+        const heals = @atomicLoad(u32, &multikernel.core0_reincarnate_count, .acquire);
+        const has_crash = (heals > 0) or (multikernel.last_heal_reason_len > 0) or (@atomicLoad(u32, &multikernel.crash.active, .acquire) != 0);
+
+        if (has_crash) {
+            const rsn = if (multikernel.last_heal_reason_len > 0)
+                multikernel.last_heal_reason[0..multikernel.last_heal_reason_len]
+            else
+                multikernel.crash.reason[0..multikernel.crash.reason_len];
+            const hdr = std.fmt.bufPrint(self.note_buf[pos..],
+                "=== OS-3 CRASHDUMP (LIVE HEALS: {d}) ===\n" ++
+                    "REASON: {s}\n" ++
+                    "PC=0x{X:0>8}  LR=0x{X:0>8}  SP=0x{X:0>8}\n" ++
+                    "CPSR=0x{X:0>8}  DFSR=0x{X:0>8}  DFAR=0x{X:0>8}\n" ++
+                    "--- RECENT KERNEL LOG ---\n",
+                .{
+                    heals,
+                    rsn,
+                    multikernel.last_heal_pc,
+                    multikernel.last_heal_lr,
+                    multikernel.last_heal_sp,
+                    multikernel.last_heal_cpsr,
+                    multikernel.last_heal_dfsr,
+                    multikernel.last_heal_dfar,
+                },
+            ) catch self.note_buf[pos..pos];
+            pos += hdr.len;
+            self.note_status = "CRASHDUMP LOADED";
+        } else {
+            const hdr = std.fmt.bufPrint(self.note_buf[pos..],
+                "=== REMOX NOTEPAD & CRASHDUMP ===\n" ++
+                    "STATUS: 0 CRASHES (OS-3 SELF-HEAL ARMED)\n" ++
+                    "TYPE HERE OR CLICK [DUMP] / [SAVE]\n" ++
+                    "--- RECENT KERNEL LOG ---\n",
+                .{},
+            ) catch self.note_buf[pos..pos];
+            pos += hdr.len;
+            self.note_status = "LIVE LOG";
+        }
+
+        var tail_raw: [700]u8 = undefined;
+        const tlen = log_mod.readTail(&tail_raw);
+        // Skip first partial line if buffer was full
+        var start: usize = 0;
+        if (tlen == tail_raw.len) {
+            while (start < tlen and tail_raw[start] != '\n') : (start += 1) {}
+            if (start < tlen) start += 1;
+        }
+        const avail = self.note_buf.len - pos;
+        const copy_n = @min(tlen - start, avail);
+        if (copy_n > 0) {
+            @memcpy(self.note_buf[pos .. pos + copy_n], tail_raw[start .. start + copy_n]);
+            pos += copy_n;
+        }
+        self.note_len = pos;
+        self.dirty = true;
+    }
+
+    /// Auto-open & focus Notepad with fresh crashdump right after OS-3 resurrects OS-0!
+    pub fn openCrashdumpNotepad(self: *Desktop) void {
+        self.populateCrashdumpNotepad();
+        self.win_note.visible = true;
+        self.bringToFront(2);
+        self.dirty = true;
     }
 
     fn fillBox(buf: [*]u32, pitch: usize, x: i32, y: i32, w: i32, h: i32, col: u32) void {
@@ -215,14 +328,14 @@ pub const Desktop = struct {
         x1: i32,
     };
 
-    fn computeTopBar(vis_x0: i32) [5]TopItem {
-        const labels = [5][]const u8{ "REMOX 2.0", "Deck", "Monitor", "Calib", "Nexus 7" };
-        var out: [5]TopItem = undefined;
+    fn computeTopBar(vis_x0: i32) [6]TopItem {
+        const labels = [6][]const u8{ "REMOX 2.0", "Deck", "Monitor", "Notepad", "Calib", "Nexus 7" };
+        var out: [6]TopItem = undefined;
         var cx: i32 = vis_x0 + sc(38);
         for (labels, 0..) |lbl, i| {
             const w = measureProp(lbl, 18.0);
             out[i] = .{ .label = lbl, .x0 = cx, .x1 = cx + w };
-            cx += w + sc(44);
+            cx += w + sc(40);
         }
         return out;
     }
@@ -478,6 +591,77 @@ pub const Desktop = struct {
         }
     }
 
+    /// Window 03: Interactive Notepad & Live OS-3 Crashdump Viewer (editable via USB KBD + save to REMOXFS!)
+    fn drawNoteWindow(self: *const Desktop, buf: [*]u32, pitch: usize, active: bool) void {
+        const w = &self.win_note;
+        if (!w.visible) return;
+        self.drawWindowChrome(buf, pitch, w, active);
+
+        const lx = w.x + sc(22);
+        const text_top = w.y + sc(62);
+        const foot_y = w.y + w.h - sc(56);
+        const line_h = sc(25);
+        const max_lines: usize = @intCast(@max(@divTrunc(foot_y - text_top - sc(8), line_h), 1));
+        const char_w: i32 = @max(@as(i32, @intFromFloat(@ceil(7.4 * fs(13.5) * 0.1))), 5);
+        const max_cols: usize = @intCast(@max(@divTrunc(w.w - sc(44), char_w), 12));
+
+        // Collect wrapped/split lines and show the newest `max_lines` so tail & typing stay visible!
+        const LineSlice = struct { s: usize, e: usize };
+        var lines: [64]LineSlice = undefined;
+        var lcnt: usize = 0;
+        var i: usize = 0;
+        const txt = self.note_buf[0..self.note_len];
+        while (i <= txt.len and lcnt < lines.len) {
+            const start = i;
+            var col: usize = 0;
+            while (i < txt.len and txt[i] != '\n' and col < max_cols) : ({
+                i += 1;
+                col += 1;
+            }) {}
+            lines[lcnt] = .{ .s = start, .e = i };
+            lcnt += 1;
+            if (i < txt.len and txt[i] == '\n') {
+                i += 1;
+            } else if (i >= txt.len) {
+                break;
+            }
+        }
+
+        const first_line: usize = if (lcnt > max_lines) lcnt - max_lines else 0;
+        var ly = text_top;
+        var li = first_line;
+        while (li < lcnt) : (li += 1) {
+            const sl = txt[lines[li].s..lines[li].e];
+            const is_hdr = std.mem.startsWith(u8, sl, "===") or std.mem.startsWith(u8, sl, "REASON:");
+            const is_reg = std.mem.startsWith(u8, sl, "PC=") or std.mem.startsWith(u8, sl, "CPSR=");
+            const col: u32 = if (is_hdr) COL_SIGNAL else if (is_reg) COL_SAGE else if (std.mem.startsWith(u8, sl, "---")) COL_MUTED else COL_INK;
+            if (sl.len > 0) {
+                drawMono(buf, pitch, lx, ly, sl, col, 13.5, 1.35);
+            }
+            if (active and li + 1 == lcnt) {
+                const cur_x = lx + vector.measureTextMono(sl, fs(13.5)) + sc(2);
+                if (cur_x < w.x + w.w - sc(18)) {
+                    fillBox(buf, pitch, cur_x, ly - sc(1), sc(2), sc(16), COL_SIGNAL);
+                }
+            }
+            ly += line_h;
+        }
+
+        // Minimal 1px footer toolbar: [DUMP]  [SAVE]  [CLR]  + status
+        fillBox(buf, pitch, w.x + sc(16), foot_y, w.w - sc(32), 1, COL_RULE);
+        const by = foot_y + sc(11);
+        const bh = sc(34);
+        const btns = [_][]const u8{ "DUMP", "SAVE", "CLR" };
+        var bx = lx;
+        for (btns) |bl| {
+            const bw = measureProp(bl, 14.0) + sc(28);
+            strokeBox(buf, pitch, bx, by, bw, bh, COL_BORDER_DIM);
+            drawProp(buf, pitch, bx + sc(14), by + sc(10), bl, COL_INK, 14.0, 1.4);
+            bx += bw + sc(14);
+        }
+        drawProp(buf, pitch, bx + sc(10), by + sc(10), self.note_status, COL_MUTED, 14.0, 1.35);
+    }
+
     // Tiny cached dirty-rect cursor compositor (0.04 ms per move -> silky 120Hz+ cursor tracking!)
     const CUR_PAD: i32 = 4;
     const CUR_W: i32 = 34;
@@ -611,13 +795,14 @@ pub const Desktop = struct {
         const rx = @max(vis_x1 - measureProp(right_bar, 17.0) - sc(20), vis_x0 + sc(900));
         drawProp(buf, pitch, rx, vis_y0 + sc(16), right_bar, COL_MUTED, 17.0, 1.55);
 
-        // 3. Draw 1px #777777 Full HD windows in Z-order
-        if (self.front_win == 0) {
-            self.drawSysWindow(buf, pitch, false, info);
-            self.drawAppsWindow(buf, pitch, true);
-        } else {
-            self.drawAppsWindow(buf, pitch, false);
-            self.drawSysWindow(buf, pitch, true, info);
+        // 3. Draw 1px #777777 Full HD windows in Z-order (back -> front!)
+        for (self.z_order, 0..) |wid, zi| {
+            const is_front = (zi == 2);
+            switch (wid) {
+                0 => self.drawAppsWindow(buf, pitch, is_front),
+                1 => self.drawSysWindow(buf, pitch, is_front, info),
+                else => self.drawNoteWindow(buf, pitch, is_front),
+            }
         }
 
         // 4. Atomic Double-Buffer copy of PRISTINE cursor-free desktop + stamp vector cursor on target page!
@@ -666,7 +851,7 @@ pub const Desktop = struct {
             1 => .launch_testcard,
             2 => {
                 self.win_sys.visible = true;
-                self.front_win = 1;
+                self.bringToFront(1);
                 self.dirty = true;
                 return .none;
             },
@@ -681,6 +866,36 @@ pub const Desktop = struct {
         };
     }
 
+    /// Translate USB HID Boot Keyboard usage code + Shift modifier into printable ASCII for Notepad!
+    fn hidKeyToAscii(code: u8, mods: u8) ?u8 {
+        const shift = (mods & 0x22) != 0;
+        if (code >= 0x04 and code <= 0x1D) {
+            const base: u8 = if (shift) 'A' else 'a';
+            return base + (code - 0x04);
+        }
+        if (code >= 0x1E and code <= 0x27) {
+            const normal = "1234567890";
+            const shifted = "!@#$%^&*()";
+            const idx = code - 0x1E;
+            return if (shift) shifted[idx] else normal[idx];
+        }
+        return switch (code) {
+            0x28 => '\n',
+            0x2C => ' ',
+            0x2D => if (shift) '_' else '-',
+            0x2E => if (shift) '+' else '=',
+            0x2F => if (shift) '{' else '[',
+            0x30 => if (shift) '}' else ']',
+            0x31 => if (shift) '|' else '\\',
+            0x33 => if (shift) ':' else ';',
+            0x34 => if (shift) '"' else '\'',
+            0x36 => if (shift) '<' else ',',
+            0x37 => if (shift) '>' else '.',
+            0x38 => if (shift) '?' else '/',
+            else => null,
+        };
+    }
+
     pub fn handleHid(self: *Desktop, ev: usb_eth.HidEvent, cal: *const testcard.CalibRect) AppChoice {
         const fw: i32 = @intCast(@max(cal.fb_w, 1));
         const fh: i32 = @intCast(@max(cal.fb_h, 1));
@@ -689,18 +904,37 @@ pub const Desktop = struct {
         const mt: i32 = @divTrunc(cal.top * @as(i32, DESK_H), fh);
         const mb: i32 = @divTrunc(cal.bottom * @as(i32, DESK_H), fh);
 
-        switch (ev.key_pressed) {
+        // If Notepad window (wid=2) is active & visible, route typing keys directly into Notepad!
+        if (ev.key_pressed != 0 and self.z_order[2] == 2 and self.win_note.visible) {
+            if (ev.key_pressed == 0x2A) { // Backspace
+                if (self.note_len > 0) {
+                    self.note_len -= 1;
+                    self.note_status = "EDITED";
+                    self.dirty = true;
+                }
+            } else if (ev.key_pressed == 0x29) { // ESC -> focus Deck
+                self.bringToFront(0);
+                self.dirty = true;
+            } else if (hidKeyToAscii(ev.key_pressed, ev.modifiers)) |ch| {
+                if (self.note_len < self.note_buf.len) {
+                    self.note_buf[self.note_len] = ch;
+                    self.note_len += 1;
+                    self.note_status = "EDITED";
+                    self.dirty = true;
+                }
+            }
+        } else switch (ev.key_pressed) {
             0 => {},
             0x4F, 0x2B => {
                 self.selected_icon = (self.selected_icon + 1) % @as(u8, ICONS.len);
                 self.win_apps.visible = true;
-                self.front_win = 0;
+                self.bringToFront(0);
                 self.dirty = true;
             },
             0x50 => {
                 self.selected_icon = if (self.selected_icon == 0) @as(u8, ICONS.len - 1) else self.selected_icon - 1;
                 self.win_apps.visible = true;
-                self.front_win = 0;
+                self.bringToFront(0);
                 self.dirty = true;
             },
             0x28, 0x2C => return self.activateIcon(self.selected_icon),
@@ -718,7 +952,7 @@ pub const Desktop = struct {
             self.cursor_dirty = true;
 
             if (self.dragging_win) |dw| {
-                const win: *Window = if (dw == 0) &self.win_apps else &self.win_sys;
+                const win: *Window = self.getWin(dw);
                 win.x = std.math.clamp(self.cursor_x - self.drag_off_x, ml, @as(i32, DESK_W) - mr - sc(120));
                 win.y = std.math.clamp(self.cursor_y - self.drag_off_y, mt + sc(50), @as(i32, DESK_H) - mb - sc(60));
                 self.dirty = true;
@@ -744,9 +978,11 @@ pub const Desktop = struct {
 
         var new_hover_dismiss: ?u8 = null;
         const dsz = sc(13);
-        const order_h = if (self.front_win == 0) [2]u8{ 0, 1 } else [2]u8{ 1, 0 };
-        for (order_h) |wid| {
-            const win: *const Window = if (wid == 0) &self.win_apps else &self.win_sys;
+        var zi: usize = 3;
+        while (zi > 0) {
+            zi -= 1;
+            const wid = self.z_order[zi];
+            const win: *const Window = self.getWinConst(wid);
             if (!win.visible) continue;
             const dx = win.x + win.w - sc(32);
             const dy = win.y + sc(17);
@@ -768,9 +1004,11 @@ pub const Desktop = struct {
         if (ev.mouse_click_right) {
             const mx = self.cursor_x;
             const my = self.cursor_y;
-            const order = if (self.front_win == 0) [2]u8{ 0, 1 } else [2]u8{ 1, 0 };
-            for (order) |wid| {
-                const win: *Window = if (wid == 0) &self.win_apps else &self.win_sys;
+            var rzi: usize = 3;
+            while (rzi > 0) {
+                rzi -= 1;
+                const wid = self.z_order[rzi];
+                const win: *Window = self.getWin(wid);
                 if (!win.visible) continue;
                 if (hitRect(mx, my, win.x, win.y, win.w, sc(48))) {
                     win.visible = false;
@@ -788,27 +1026,33 @@ pub const Desktop = struct {
                 const top_items = computeTopBar(ml);
                 if (mx >= top_items[1].x0 - sc(16) and mx < top_items[1].x1 + sc(16)) {
                     self.win_apps.visible = true;
-                    self.front_win = 0;
+                    self.bringToFront(0);
                     self.dirty = true;
                 } else if (mx >= top_items[2].x0 - sc(16) and mx < top_items[2].x1 + sc(16)) {
                     self.win_sys.visible = true;
-                    self.front_win = 1;
+                    self.bringToFront(1);
                     self.dirty = true;
                 } else if (mx >= top_items[3].x0 - sc(16) and mx < top_items[3].x1 + sc(16)) {
-                    return .launch_testcard;
+                    self.win_note.visible = true;
+                    self.bringToFront(2);
+                    self.dirty = true;
                 } else if (mx >= top_items[4].x0 - sc(16) and mx < top_items[4].x1 + sc(16)) {
+                    return .launch_testcard;
+                } else if (mx >= top_items[5].x0 - sc(16) and mx < top_items[5].x1 + sc(16)) {
                     return .launch_nexus7;
                 }
                 return .none;
             }
 
-            const order = if (self.front_win == 0) [2]u8{ 0, 1 } else [2]u8{ 1, 0 };
-            for (order) |wid| {
-                const win: *Window = if (wid == 0) &self.win_apps else &self.win_sys;
+            var lzi: usize = 3;
+            while (lzi > 0) {
+                lzi -= 1;
+                const wid = self.z_order[lzi];
+                const win: *Window = self.getWin(wid);
                 if (!win.visible) continue;
                 if (!hitRect(mx, my, win.x, win.y, win.w, win.h)) continue;
 
-                self.front_win = wid;
+                self.bringToFront(wid);
                 self.dirty = true;
 
                 // Minimal 13x13 hollow square dismiss target in top-right (no Win95 [X]!)
@@ -820,6 +1064,37 @@ pub const Desktop = struct {
                     self.dragging_win = wid;
                     self.drag_off_x = mx - win.x;
                     self.drag_off_y = my - win.y;
+                    return .none;
+                }
+
+                if (wid == 2) {
+                    // Notepad footer buttons: [DUMP]  [SAVE]  [CLR]
+                    const foot_y = win.y + win.h - sc(56);
+                    const by = foot_y + sc(11);
+                    const bh = sc(34);
+                    if (my >= by and my < by + bh) {
+                        const btns = [_][]const u8{ "DUMP", "SAVE", "CLR" };
+                        var bx = win.x + sc(22);
+                        for (btns, 0..) |bl, bi| {
+                            const bw = measureProp(bl, 14.0) + sc(28);
+                            if (mx >= bx and mx < bx + bw) {
+                                switch (bi) {
+                                    0 => self.populateCrashdumpNotepad(),
+                                    1 => {
+                                        const ok = remoxfs.writeFile("notepad.txt", self.note_buf[0..self.note_len], .text, "notepad");
+                                        self.note_status = if (ok) "SAVED REMOXFS" else "SAVE FAILED";
+                                    },
+                                    else => {
+                                        self.note_len = 0;
+                                        self.note_status = "CLEARED";
+                                    },
+                                }
+                                self.dirty = true;
+                                return .none;
+                            }
+                            bx += bw + sc(14);
+                        }
+                    }
                     return .none;
                 }
 

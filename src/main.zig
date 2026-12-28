@@ -93,8 +93,8 @@ export fn remoxCore0RecoverMain() callconv(.c) noreturn {
     // Re-arm quiet HDMI audio so Nexus 7 works again later (stays silent on Desktop!)
     _ = audio_dev.init(g_clk_pixel);
     desk.dragging_win = null;
-    desk.dirty = true;
     desk.win_sys.visible = true;
+    desk.openCrashdumpNotepad();
 
     runOsModeLoop(.desktop);
 }
