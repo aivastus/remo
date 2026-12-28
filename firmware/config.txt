@@ -22,8 +22,8 @@ sdram_freq=500
 over_voltage=2
 initial_turbo=60
 
-# 128MB GPU memory (1080p60 double-buffered FB + 12-QPU V3D + VCHIQ/MMAL H.264 & JPEG encoders!)
-gpu_mem=128
+# 192MB GPU memory (1080p60 double-buffered FB + 12-QPU V3D + 1080p VCHIQ/MMAL H.264 & JPEG encoders!)
+gpu_mem=192
 
 # Run 32-bit kernel7.img on Pi 2 & Pi 3 (Pi 1/Zero automatically boots kernel.img)
 arm_64bit=0

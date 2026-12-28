@@ -18,6 +18,7 @@ const app_loader = @import("app_loader.zig");
 const js_runtime = @import("js_runtime.zig");
 const rex_lang = @import("rex_lang.zig");
 const v3d = @import("v3d.zig");
+const vchiq = @import("vchiq.zig");
 const n7_assets = @import("n7_assets");
 const emmc = @import("emmc.zig");
 const fat32 = @import("fat32.zig");
@@ -164,6 +165,7 @@ fn core3RescueNetLoop() callconv(.c) noreturn {
     };
     while (true) {
         multikernel.beat(3);
+        hotload.feedWatchdog(12);
         const act = net_stack.poll(&rescue_stats);
         if (act == .reboot) doReboot();
         hw.delayUs(500);
@@ -493,7 +495,10 @@ noinline fn runDesktopLoop(
     core_mhz: u32,
     ram_mb: u32,
 ) OsMode {
+    multikernel.publishFb(0, 0, 0, 0);
+    vchiq.quiesceEncoder();
     if (!desk.enter(cal)) return .nexus7;
+    syncFbStats(stats, desk.fb, desk.page);
     setCore2AudioMode(0);
     stats.testcard_on = false;
     stats.stage_label = "REMOX 2.0 Vector Desktop (1920x1080 SVG)";
@@ -1262,8 +1267,19 @@ noinline fn runV3dDemoLoop(cal: *testcard.CalibRect, stats: *net_mod.LiveStats) 
         return .desktop;
     }
 
-    const fb = mailbox.initFramebufferPages(1920, 1080, 2);
-    if (!fb.ok) return .desktop;
+    @atomicStore(u32, &vchiq.v3d_running, 1, .release);
+    defer @atomicStore(u32, &vchiq.v3d_running, 0, .release);
+    // Reuse Desktop's already-allocated 1920x1080 double-buffered FB when present (saves 16.6 MB VC4 RAM & zero flicker!)
+    var fb: mailbox.Framebuffer = undefined;
+    if (desk.fb.ok and desk.fb.width == 1920 and desk.fb.height == 1080 and desk.double_buf) {
+        fb = desk.fb;
+    } else {
+        multikernel.publishFb(0, 0, 0, 0);
+        vchiq.quiesceEncoder();
+        fb = mailbox.initFramebufferPages(1920, 1080, 2);
+        if (!fb.ok) return .desktop;
+    }
+    syncFbStats(stats, fb, 0);
     const pitch_u32: usize = @as(usize, fb.pitch) / 4;
     const double_buf = (fb.virt_height >= fb.height * 2);
     var cur_page: u32 = 0;
@@ -1627,10 +1643,12 @@ export fn kernelMain(r0: u32, r1: u32, r2: u32, boot_cpsr: u32) callconv(.c) nor
     };
     syncCalStats(&stats, &cal);
 
-    // Only disarm the 15s hardware watchdog once engine + network are cleanly up!
-    // (In QEMU where eth.stage == .no_root_dev, disarm normally; on real Pi, require IP or clean boot)
-    if (net_stack.ip[0] != 0 or net_stack.eth.stage == .no_root_dev) {
-        hotload.disarmWatchdog();
+    // Keep Mars-Rover Silicon Watchdog (PM_WDOG = 12s) ALWAYS ARMED on real Pi hardware!
+    // Core 3 feeds PM_WDOG every loop; if a silicon/GPU/AXI lockup ever stalls all cores, Pi auto-recovers in 12s!
+    if (net_stack.eth.stage == .no_root_dev) {
+        hotload.disarmWatchdog(); // QEMU has no real PM watchdog reset loop needed
+    } else if (net_stack.ip[0] != 0) {
+        hotload.armWatchdog(12);
     }
 
     // Arm Core 3 Self-Healing Reincarnation Watchdog for Core 0 now that boot is complete!

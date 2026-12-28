@@ -40,8 +40,10 @@ pub fn crc32(data: []const u8) u32 {
     return ~crc;
 }
 
+pub var hw_wdog_armed: u32 align(32) = 0;
+
 /// Arm BCM hardware watchdog timer (65536 ticks/sec, max ~15s).
-/// If not disarmed before expiry, the Pi performs a full hardware reboot back to golden SD ROM!
+/// If not fed before expiry, BCM2836 silicon performs a full hardware reboot back to golden SD ROM!
 pub fn armWatchdog(seconds: u32) void {
     const secs: u32 = @min(@max(seconds, 1), 15);
     const ticks: u32 = secs * 65536;
@@ -49,10 +51,21 @@ pub fn armWatchdog(seconds: u32) void {
     const cur = hw.read32(PM_RSTC);
     hw.write32(PM_RSTC, PM_PASSWORD | (cur & PM_RSTC_WRCFG_CLR) | PM_RSTC_WRCFG_FULL_RESET);
     hw.dsb();
+    @atomicStore(u32, &hw_wdog_armed, 1, .release);
 }
 
-/// Disarm hardware watchdog once the new OS has booted cleanly.
+/// Feed the Always-Armed BCM Silicon Watchdog (called by Core 3 Immortal Debugger every loop!).
+pub fn feedWatchdog(seconds: u32) void {
+    if (@atomicLoad(u32, &hw_wdog_armed, .acquire) == 0) return;
+    const secs: u32 = @min(@max(seconds, 1), 15);
+    const ticks: u32 = secs * 65536;
+    hw.write32(PM_WDOG, PM_PASSWORD | (ticks & 0x000F_FFFF));
+    hw.dsb();
+}
+
+/// Disarm hardware watchdog (used only in QEMU / clean shutdown).
 pub fn disarmWatchdog() void {
+    @atomicStore(u32, &hw_wdog_armed, 0, .release);
     hw.write32(PM_RSTC, PM_PASSWORD | 0x0000_0102); // Reset/stop watchdog
     hw.dsb();
 }

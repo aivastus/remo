@@ -29,11 +29,12 @@ const INDEX_HTML =
     "button{background:#000;color:#ebebeb;border:1px solid #777;padding:5px 12px;font:inherit;cursor:pointer}" ++
     "button.hi{border-color:#e04828;color:#e04828}" ++
     "button:hover{border-color:#e04828;color:#e04828}</style></head><body>" ++
-    "<canvas id=c width=1280 height=720></canvas>" ++
+    "<canvas id=c width=1920 height=1080></canvas>" ++
     "<div id=bar>Connecting directly to REMOX Port 80...</div>" ++
     "<div id=tip></div>" ++
     "<div class=row>" ++
-    "<button class=hi onclick=setCodec('h264')>720p H.264 HW SILICON</button>" ++
+    "<button class=hi onclick=setH264(1)>1080p H.264 HW</button>" ++
+    "<button onclick=setH264(0)>720p H.264 HW</button>" ++
     "<button onclick=setRle(0)>640x360 RLE</button>" ++
     "<button onclick=setRle(1)>960x540 RLE</button>" ++
     "<button onclick=setRle(2)>1080p RLE</button>" ++
@@ -52,6 +53,7 @@ const INDEX_HTML =
     "for(let i=0;i<64;i++)G6[i]=((i*255/63)|0)<<8;" ++
     "function go(n){fetch('/app/'+n);}" ++
     "function setRle(n){fetch('/res/'+n);setCodec('rle');}" ++
+    "function setH264(n){fetch('/h264res/'+n);setCodec('h264');}" ++
     "function setCodec(m){if(m==='h264'&&typeof VideoDecoder==='undefined'){" ++
     "tip.textContent='Safari hides WebCodecs on plain HTTP LAN: run `ssh -N -L 8080:127.0.0.1:80 remox@remox.local` & open http://localhost:8080/  (or `ffplay -fflags nobuffer http://remox.local/h264.raw`)';return;}" ++
     "mode=m;if(ac)ac.abort();}" ++
@@ -176,6 +178,16 @@ const HttpSession = struct {
                 const line = rx[0..nl];
                 conn.consumeRx(rx.len);
 
+                if (std.mem.startsWith(u8, line, "GET /h264res/") and line.len >= 14) {
+                    const ch = line[13];
+                    if (ch == '0' or ch == '1') {
+                        multikernel.setH264ResMode(ch - '0');
+                    }
+                    _ = conn.writeTx(OK_HDR);
+                    conn.close();
+                    self.phase = .idle;
+                    return .none;
+                }
                 if (std.mem.startsWith(u8, line, "GET /h264.raw")) {
                     multikernel.touchH264Stream();
                     multikernel.requestH264Keyframe();

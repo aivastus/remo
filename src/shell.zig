@@ -252,6 +252,10 @@ pub fn execute(cmdline: []const u8, ctx: *const ShellCtx, out: []u8) ShellResult
         return .{ .text = vchiq.runEncoderTest(true, ctx.fb_arm_addr, ctx.fb_width, ctx.fb_height, ctx.fb_pitch / 4, out) };
     }
 
+    if (std.mem.eql(u8, cmd, "dma-test")) {
+        return .{ .text = vchiq.runDmaTest(@truncate(ctx.fb_base_addr), ctx.fb_arm_addr, ctx.fb_pitch * ctx.fb_height, out) };
+    }
+
     if (std.mem.eql(u8, cmd, "jpeg-test")) {
         return .{ .text = vchiq.runEncoderTest(false, ctx.fb_arm_addr, ctx.fb_width, ctx.fb_height, ctx.fb_pitch / 4, out) };
     }

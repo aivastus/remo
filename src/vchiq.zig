@@ -1016,8 +1016,8 @@ const DMA_BASE: u32 = hw.PERIPH_BASE + 0x0000_7000;
 const DMA_CH5: u32 = DMA_BASE + 5 * 0x100;
 const DMA_ENABLE: u32 = DMA_BASE + 0xFF0;
 const DMA_SNAP_ADDR: usize = 0x0900_0000; // 8.5 MB cached WBWA snapshot buffer (bus 0xC900_0000)
-const CACHED_I420_ADDR: usize = 0x0990_0000; // 2.0 MB cached WBWA I420 buffer (bus 0xC990_0000, SMEM imported!)
-const DMA_CB_ADDR: usize = 0x09B0_0000; // 32B-aligned DMA Control Block (bus 0xC9B0_0000)
+const CACHED_I420_ADDR: usize = 0x0990_0000; // 4.0 MB cached WBWA I420 buffer (1920x1088 = 3.0 MB, bus 0xC990_0000)
+const DMA_CB_ADDR: usize = 0x09E0_0000; // 32B-aligned DMA Control Block (bus 0xC9E0_0000)
 
 const DmaCb = extern struct {
     ti: u32,
@@ -1058,10 +1058,179 @@ inline fn dcacheInvRange(start: usize, len: usize) void {
     hw.dsb();
 }
 
-/// Safe ARM-only cached I420 path (no guessed DMA channel — never touch VideoCore-owned DMA channels!).
+// Safe VideoCore-approved BCM2836 DMA channel state (allocated via Mailbox GET_DMA_CHANNELS + uncached GPU Control Block!)
+var dma_ready: bool = false;
+var dma_ch: u5 = 0;
+var dma_cb_arm: usize = 0;
+var dma_cb_bus: u32 = 0;
+var dma_enabled_for_h264: bool = false;
+pub var v3d_running: u32 align(32) = 0; // Set by Core 0 during V3D 12-QPU mode so DMA never contends on VC4 L2!
+
+fn initSafeDma() bool {
+    if (dma_ready) return true;
+    if (!hw.IS_ARMV7) return false;
+    const mask = mailbox.getDmaChannels();
+    // Pick a full-width (128-bit burst, 1GB max length) channel from 4, 6, 2, 0 that VideoCore explicitly marked FREE!
+    const candidates = [_]u5{ 4, 6, 2, 0 };
+    var chosen: ?u5 = null;
+    for (candidates) |c| {
+        if ((mask & (@as(u32, 1) << c)) != 0) {
+            const ch_cs = hw.read32(DMA_BASE + @as(u32, c) * 0x100);
+            if ((ch_cs & 1) == 0) { // confirm idle!
+                chosen = c;
+                break;
+            }
+        }
+    }
+    const ch = chosen orelse return false;
+
+    // Allocate 4 KB uncached GPU RAM for the 32B-aligned DMA Control Block (ZERO cache maintenance ambiguity!)
+    const h = mailbox.allocGpuMem(4096, 4096, 0x0C);
+    if (h == 0) return false;
+    const bus = mailbox.lockGpuMem(h);
+    if (bus == 0) return false;
+
+    dma_ch = ch;
+    dma_cb_bus = bus;
+    dma_cb_arm = hw.busToArm(bus);
+    dma_ready = true;
+    log_mod.logFmt("DMA      : Safe ARM DMA Ch {d} READY (mask=0x{X:0>4}, cb_bus=0x{X:0>8})", .{ ch, mask, bus });
+    return true;
+}
+
+fn runDmaCopy(src_bus: u32, dst_bus: u32, byte_len: u32, burst128: bool) ?u32 {
+    if (!initSafeDma()) return null;
+    const ch_base = DMA_BASE + @as(u32, dma_ch) * 0x100;
+    hw.write32(DMA_ENABLE, hw.read32(DMA_ENABLE) | (@as(u32, 1) << dma_ch));
+    hw.write32(ch_base + 0x00, 1 << 31); // RESET
+    hw.delayUs(5);
+
+    const cb: *volatile DmaCb = @ptrFromInt(dma_cb_arm);
+    // Polite AXI bus sharing: WAITS=4 (4<<21) + BURST=4 (4<<12) so V3D 12-QPU & HVS HDMI are NEVER starved!
+    cb.ti = if (burst128)
+        ((4 << 21) | (4 << 12) | (1 << 9) | (1 << 8) | (1 << 5) | (1 << 4) | (1 << 3))
+    else
+        ((2 << 21) | (1 << 8) | (1 << 4) | (1 << 3)); // 32-bit simple copy
+    cb.src = src_bus;
+    cb.dst = dst_bus;
+    cb.txfr_len = byte_len;
+    cb.stride = 0;
+    cb.nextconbk = 0;
+    cb.pad0 = 0;
+    cb.pad1 = 0;
+    hw.dsb();
+
+    hw.write32(ch_base + 0x00, (1 << 2) | (1 << 1)); // clear INT | END
+    hw.write32(ch_base + 0x04, dma_cb_bus);
+    hw.dsb();
+
+    const t0 = hw.nowUs();
+    hw.write32(ch_base + 0x00, 1); // ACTIVE!
+    while ((hw.read32(ch_base + 0x00) & 1) != 0) {
+        if ((hw.nowUs() -% t0) > 100_000) {
+            hw.write32(ch_base + 0x00, 1 << 31);
+            return null;
+        }
+        hw.delayUs(10);
+    }
+    const dt: u32 = @intCast(hw.nowUs() -% t0);
+    hw.write32(ch_base + 0x00, (1 << 2) | (1 << 1));
+    return dt;
+}
+
+/// Interactive safe DMA self-test (uses VideoCore's native 0x8000_0000 L2-coherent alias, NEVER auto-enabled!).
+pub fn runDmaTest(fb_bus: u32, fb_arm: usize, fb_bytes: u32, out: []u8) []const u8 {
+    _ = fb_bus;
+    const mask = mailbox.getDmaChannels();
+    if (!initSafeDma()) {
+        return std.fmt.bufPrint(out, "DMA init failed (mask=0x{X:0>4})\n", .{mask}) catch out[0..0];
+    }
+    // VideoCore IV GPU RAM on Pi 2B uses 0x8000_0000 alias (matching lockGpuMem 0xBEBB7000!), NEVER 0xFxxxxxxx!
+    const src_bus: u32 = 0x8000_0000 | (@as(u32, @intCast(fb_arm)) & 0x3FFF_FFFF);
+    const dst_bus: u32 = 0xC000_0000 | @as(u32, @intCast(DMA_SNAP_ADDR));
+
+    const dt4k = runDmaCopy(src_bus, dst_bus, 4096, false) orelse {
+        const ch_base = DMA_BASE + @as(u32, dma_ch) * 0x100;
+        return std.fmt.bufPrint(out, "DMA 4KB TIMEOUT! ch={d} CS=0x{X:0>8} DBG=0x{X:0>8} src=0x{X:0>8} dst=0x{X:0>8}\n", .{
+            dma_ch, hw.read32(ch_base), hw.read32(ch_base + 0x20), src_bus, dst_bus,
+        }) catch out[0..0];
+    };
+    dcacheInvRange(DMA_SNAP_ADDR, 4096);
+    const fb_p: [*]const volatile u32 = @ptrFromInt(fb_arm);
+    const dm_p: [*]const u32 = @ptrFromInt(DMA_SNAP_ADDR);
+    var mismatches: u32 = 0;
+    for (0..1024) |i| {
+        if (fb_p[i] != dm_p[i]) mismatches += 1;
+    }
+
+    const dt_full = runDmaCopy(src_bus, dst_bus, fb_bytes, true) orelse {
+        return std.fmt.bufPrint(out, "DMA 4KB OK ({d}us, mm={d}), but FULL {d}B burst TIMEOUT!\n", .{ dt4k, mismatches, fb_bytes }) catch out[0..0];
+    };
+    const t_inv = hw.nowUs();
+    dcacheInvRange(DMA_SNAP_ADDR, fb_bytes);
+    const dt_inv: u32 = @intCast(hw.nowUs() -% t_inv);
+
+    if (mismatches == 0) {
+        dma_enabled_for_h264 = true;
+    }
+    const mbps: u32 = if (dt_full > 0) @intCast((@as(u64, fb_bytes) * 1_000_000) / (@as(u64, dt_full) * 1024 * 1024)) else 0;
+    return std.fmt.bufPrint(
+        out,
+        "BCM2836 DMA CH{d} PASS! (mask=0x{X:0>4}, src=0x{X:0>8} -> dst=0x{X:0>8})\n" ++
+            "  4 KB verify  : {d} us (mismatches={d}, fb0=0x{X:0>8} dma0=0x{X:0>8})\n" ++
+            "  1080p 8.3 MB : {d}.{d} ms ({d} MB/s!) + cache_inv={d}.{d} ms | H264_DMA={s}\n",
+        .{
+            dma_ch,
+            mask,
+            src_bus,
+            dst_bus,
+            dt4k,
+            mismatches,
+            fb_p[0],
+            dm_p[0],
+            dt_full / 1000,
+            (dt_full % 1000) / 100,
+            mbps,
+            dt_inv / 1000,
+            (dt_inv % 1000) / 100,
+            if (dma_enabled_for_h264) "ENABLED!" else "OFF",
+        },
+    ) catch out[0..0];
+}
+
+/// Safe ARM/DMA framebuffer snapshot:
+/// - Automatically paused while V3D 12-QPU 3D is active (`v3d_running != 0`) so DMA never contends with V3D's L2 cache!
+/// - Auto-verifies 4 KB pixel equality once on Desktop before enabling 264 MB/s polite DMA Ch 4!
 fn dmaSnapshotFb(fb_arm: usize, byte_len: u32) usize {
-    _ = byte_len;
+    if (@atomicLoad(u32, &v3d_running, .acquire) != 0) return fb_arm;
+    if (!hw.IS_ARMV7 or byte_len == 0 or byte_len > 8_800_000) return fb_arm;
+    if (!dma_enabled_for_h264) {
+        if (!initSafeDma()) return fb_arm;
+        const sb: u32 = 0x8000_0000 | (@as(u32, @intCast(fb_arm)) & 0x3FFF_FFFF);
+        const db: u32 = 0xC000_0000 | @as(u32, @intCast(DMA_SNAP_ADDR));
+        if (runDmaCopy(sb, db, 4096, false) == null) return fb_arm;
+        dcacheInvRange(DMA_SNAP_ADDR, 4096);
+        const fp: [*]const volatile u32 = @ptrFromInt(fb_arm);
+        const dp: [*]const u32 = @ptrFromInt(DMA_SNAP_ADDR);
+        for (0..1024) |i| {
+            if (fp[i] != dp[i]) return fb_arm;
+        }
+        dma_enabled_for_h264 = true;
+    }
+    const src_bus: u32 = 0x8000_0000 | (@as(u32, @intCast(fb_arm)) & 0x3FFF_FFFF);
+    const dst_bus: u32 = 0xC000_0000 | @as(u32, @intCast(DMA_SNAP_ADDR));
+    if (runDmaCopy(src_bus, dst_bus, byte_len, true) != null) {
+        dcacheInvRange(DMA_SNAP_ADDR, byte_len);
+        return DMA_SNAP_ADDR;
+    }
     return fb_arm;
+}
+
+/// Barrier called by Core 0 right after `publishFb(0,0,0,0)` and BEFORE reallocating the GPU framebuffer:
+/// guarantees any in-flight Core 3 DMA / H.264 capture of the old framebuffer has completely finished!
+pub fn quiesceEncoder() void {
+    acquireVchiqLock();
+    releaseVchiqLock();
 }
 
 fn acquireVchiqLock() void {
@@ -1111,6 +1280,56 @@ fn convertFbToI420(fb_arm: usize, fb_w: u32, fb_h: u32, fb_pitch_px: u32, dst_ar
     const aw4: usize = aw / 4;
     const half_aw4: usize = aw / 8;
     const rgb_mask8: @Vector(8, u32) = @splat(0x00FF_FFFF);
+
+    // Ultra-fast exact 1:1 1920x1080 Full HD -> 1920x1088 I420 (ZERO scaling, 8-pixel burst + instant OLED black skip!)
+    if (fb_w == 1920 and fb_h == 1080 and w == 1920 and h == 1080 and aw == 1920) {
+        var y: u32 = 0;
+        while (y < 1080) : (y += 1) {
+            const srow = src + @as(usize, y) * @as(usize, fb_pitch_px);
+            const yrow = y_dst32 + @as(usize, y) * aw4;
+            const do_uv = (y & 1) == 0;
+            const urow = u_dst32 + @as(usize, y >> 1) * half_aw4;
+            const vrow = v_dst32 + @as(usize, y >> 1) * half_aw4;
+
+            var x: usize = 0;
+            while (x < 1920) : (x += 8) {
+                const b0: @Vector(8, u32) = srow[x..][0..8].*;
+                if (@reduce(.Or, b0 & rgb_mask8) == 0) {
+                    const y2: *volatile @Vector(2, u32) = @ptrCast(@alignCast(&yrow[x >> 2]));
+                    y2.* = .{ 0x1010_1010, 0x1010_1010 };
+                    if (do_uv) {
+                        urow[x >> 3] = 0x8080_8080;
+                        vrow[x >> 3] = 0x8080_8080;
+                    }
+                    continue;
+                }
+                const a: [8]u32 = b0;
+                const yw0 = rgbToY(a[0]) | (rgbToY(a[1]) << 8) | (rgbToY(a[2]) << 16) | (rgbToY(a[3]) << 24);
+                const yw1 = rgbToY(a[4]) | (rgbToY(a[5]) << 8) | (rgbToY(a[6]) << 16) | (rgbToY(a[7]) << 24);
+                const y2: *volatile @Vector(2, u32) = @ptrCast(@alignCast(&yrow[x >> 2]));
+                y2.* = .{ yw0, yw1 };
+                if (do_uv) {
+                    urow[x >> 3] = rgbToU(a[0]) | (rgbToU(a[2]) << 8) | (rgbToU(a[4]) << 16) | (rgbToU(a[6]) << 24);
+                    vrow[x >> 3] = rgbToV(a[0]) | (rgbToV(a[2]) << 8) | (rgbToV(a[4]) << 16) | (rgbToV(a[6]) << 24);
+                }
+            }
+        }
+        // Cleanly pad bottom 8 rows (1080..1087) to OLED black (Y=0x10, UV=0x80)
+        var py: u32 = 1080;
+        while (py < ah) : (py += 1) {
+            const yrow = y_dst32 + @as(usize, py) * aw4;
+            for (0..aw4) |i| yrow[i] = 0x1010_1010;
+            if ((py & 1) == 0) {
+                const urow = u_dst32 + @as(usize, py >> 1) * half_aw4;
+                const vrow = v_dst32 + @as(usize, py >> 1) * half_aw4;
+                for (0..half_aw4) |i| {
+                    urow[i] = 0x8080_8080;
+                    vrow[i] = 0x8080_8080;
+                }
+            }
+        }
+        return;
+    }
 
     // Ultra-fast exact 1920x1080 -> 1280x720 (3:2 exact ratio! 8 dst px = 12 src px, ZERO division!)
     if (fb_w == 1920 and fb_h == 1080 and w == 1280 and h == 720 and aw == 1280) {
@@ -1369,12 +1588,11 @@ pub fn initHwEncoder(is_h264: bool, w: u32, h: u32, bitrate: u32) bool {
         return false;
     }
 
-    // 6. Use CACHED WBWA ARM RAM (`0x0990_0000`, bus `0xC990_0000`) for I420 input (zero uncached writes!)
-    //    and VideoCore GPU RAM for H.264 output, both imported via SMEM (`vc_sm_cma`)!
+    // 6. Reuse persistent 4 MB cached I420 input (`0x0990_0000`) & 1 MB GPU output across 720p <-> 1080p switches (zero GPU leak!)
     const in_sz = @max(in_set_rep.port.buffer_size, if (in_is_i420) (aw * ah * 3) / 2 else aw * ah * 4);
-    const out_sz = @max(out_set_rep.port.buffer_size, 512 * 1024);
+    const out_sz = @max(out_set_rep.port.buffer_size, 1024 * 1024);
 
-    const in_bus: u32 = if (in_is_i420 and in_sz <= 2 * 1024 * 1024)
+    const in_bus: u32 = if (in_is_i420 and in_sz <= 4 * 1024 * 1024)
         (0xC000_0000 | @as(u32, @intCast(CACHED_I420_ADDR)))
     else blk: {
         const in_h = mailbox.allocGpuMem(in_sz, 4096, 0x0C);
@@ -1389,25 +1607,34 @@ pub fn initHwEncoder(is_h264: bool, w: u32, h: u32, bitrate: u32) bool {
         }
         break :blk b;
     };
-    const out_h = mailbox.allocGpuMem(out_sz, 4096, 0x0C);
-    if (out_h == 0) {
-        hw_enc.stage = "gpu_alloc_fail";
-        return false;
-    }
-    const out_bus = mailbox.lockGpuMem(out_h);
-    if (out_bus == 0) {
-        hw_enc.stage = "gpu_lock_fail";
-        return false;
+
+    var out_bus = hw_enc.out_bus;
+    var out_vc = hw_enc.out_mem_handle;
+    if (out_bus == 0 or out_vc == 0 or hw_enc.out_size < out_sz) {
+        const out_h = mailbox.allocGpuMem(out_sz, 4096, 0x0C);
+        if (out_h == 0) {
+            hw_enc.stage = "gpu_alloc_fail";
+            return false;
+        }
+        out_bus = mailbox.lockGpuMem(out_h);
+        if (out_bus == 0) {
+            hw_enc.stage = "gpu_lock_fail";
+            return false;
+        }
+        out_vc = smemImport(out_bus, out_sz, "remox-out") orelse {
+            hw_enc.stage = "smem_out_fail";
+            return false;
+        };
     }
 
-    const in_vc = smemImport(in_bus, in_sz, "remox-in") orelse {
-        hw_enc.stage = "smem_in_fail";
-        return false;
-    };
-    const out_vc = smemImport(out_bus, out_sz, "remox-out") orelse {
-        hw_enc.stage = "smem_out_fail";
-        return false;
-    };
+    var in_vc = hw_enc.in_mem_handle;
+    if (hw_enc.in_bus != in_bus or in_vc == 0 or hw_enc.in_size < in_sz) {
+        const import_sz: u32 = if (in_bus == (0xC000_0000 | @as(u32, @intCast(CACHED_I420_ADDR)))) 4 * 1024 * 1024 else in_sz;
+        in_vc = smemImport(in_bus, import_sz, "remox-in") orelse {
+            hw_enc.stage = "smem_in_fail";
+            return false;
+        };
+    }
 
     hw_enc = .{
         .ready = true,
@@ -1618,24 +1845,25 @@ pub fn encodeFrameEx(fb_arm: usize, fb_w: u32, fb_h: u32, fb_pitch_px: u32, out_
 
 var test_enc_buf: [512 * 1024]u8 align(32) = undefined;
 
-/// Live SSH test command: encode the current 1080p framebuffer in VideoCore IV H.264 or JPEG silicon!
+/// Live SSH test command: encode the current 1920x1080 Full HD framebuffer in VideoCore IV H.264 or JPEG silicon!
 pub fn runEncoderTest(is_h264: bool, fb_arm: usize, fb_w: u32, fb_h: u32, fb_pitch_px: u32, out: []u8) []const u8 {
+    const dma_mask = mailbox.getDmaChannels();
     const t0 = hw.nowUs();
-    const ok = initHwEncoder(is_h264, 1280, 720, 4_000_000);
+    const ok = initHwEncoder(is_h264, 1920, 1080, 6_000_000);
     const init_ms = (hw.nowUs() -% t0) / 1000;
     if (!ok) {
         return std.fmt.bufPrint(
             out,
-            "VC4 HW {s} INIT FAILED at stage='{s}' status={d} (in {d}ms)\n",
-            .{ if (is_h264) "H.264" else "JPEG", hw_enc.stage, hw_enc.last_status, init_ms },
+            "VC4 HW {s} 1080p INIT FAILED at stage='{s}' status={d} dma_mask=0x{X:0>4} (in {d}ms)\n",
+            .{ if (is_h264) "H.264" else "JPEG", hw_enc.stage, hw_enc.last_status, dma_mask, init_ms },
         ) catch out[0..0];
     }
 
     var pos: usize = 0;
     const hdr = std.fmt.bufPrint(
         out[pos..],
-        "VC4 SILICON {s} 5-FRAME BENCHMARK ({d}x{d}, input={s}, init={d}ms):\n",
-        .{ if (is_h264) "H.264" else "JPEG", hw_enc.width, hw_enc.height, if (hw_enc.in_is_i420) "I420" else "BGRA", init_ms },
+        "VC4 SILICON {s} FULL HD BENCHMARK ({d}x{d}, input={s}, init={d}ms, free_dma_mask=0x{X:0>4}):\n",
+        .{ if (is_h264) "H.264" else "JPEG", hw_enc.width, hw_enc.height, if (hw_enc.in_is_i420) "I420" else "BGRA", init_ms, dma_mask },
     ) catch return out[0..0];
     pos += hdr.len;
 

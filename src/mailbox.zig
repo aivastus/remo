@@ -9,8 +9,23 @@ const MBOX_FULL: u32 = 0x8000_0000;
 const MBOX_EMPTY: u32 = 0x4000_0000;
 const CH_PROP: u32 = 8;
 
-// 16-byte aligned mailbox buffer in uncached DMA RAM
+// 16-byte aligned mailbox buffer in uncached DMA RAM + SMP spinlock (Core 0..3 safe!)
 var mbox_buf: [64]u32 align(16) linksection(".dma_uncached") = undefined;
+var mbox_lock: u32 align(32) = 0;
+
+inline fn lockMbox() void {
+    // ARMv7 LDREX/STREX only works after MMU is enabled (SCTLR.M == 1; single-core before MMU anyway!)
+    if ((hw.readSctlr() & 1) == 0) return;
+    while (@cmpxchgWeak(u32, &mbox_lock, 0, 1, .acquire, .monotonic) != null) {
+        hw.delayUs(5);
+    }
+}
+
+inline fn unlockMbox() void {
+    if ((hw.readSctlr() & 1) == 0) return;
+    hw.dsb();
+    @atomicStore(u32, &mbox_lock, 0, .release);
+}
 
 pub fn callProp(word_count: usize) bool {
     mbox_buf[0] = @intCast(word_count * 4);
@@ -47,6 +62,8 @@ pub fn callProp(word_count: usize) bool {
 }
 
 pub fn queryU32(tag: u32) u32 {
+    lockMbox();
+    defer unlockMbox();
     mbox_buf[2] = tag;
     mbox_buf[3] = 4;
     mbox_buf[4] = 0;
@@ -57,6 +74,8 @@ pub fn queryU32(tag: u32) u32 {
 }
 
 pub fn queryPairU32(tag: u32) [2]u32 {
+    lockMbox();
+    defer unlockMbox();
     mbox_buf[2] = tag;
     mbox_buf[3] = 8;
     mbox_buf[4] = 0;
@@ -68,6 +87,8 @@ pub fn queryPairU32(tag: u32) [2]u32 {
 }
 
 pub fn getClockRate(clk_id: u32) u32 {
+    lockMbox();
+    defer unlockMbox();
     mbox_buf[2] = 0x0003_0002; // Get clock rate
     mbox_buf[3] = 8;
     mbox_buf[4] = 4;
@@ -79,6 +100,8 @@ pub fn getClockRate(clk_id: u32) u32 {
 }
 
 pub fn getClockMeasured(clk_id: u32) u32 {
+    lockMbox();
+    defer unlockMbox();
     mbox_buf[2] = 0x0003_0047; // Get clock rate measured
     mbox_buf[3] = 8;
     mbox_buf[4] = 4;
@@ -90,6 +113,8 @@ pub fn getClockMeasured(clk_id: u32) u32 {
 }
 
 pub fn getMaxClockRate(clk_id: u32) u32 {
+    lockMbox();
+    defer unlockMbox();
     mbox_buf[2] = 0x0003_0004; // Get max clock rate
     mbox_buf[3] = 8;
     mbox_buf[4] = 4;
@@ -101,6 +126,8 @@ pub fn getMaxClockRate(clk_id: u32) u32 {
 }
 
 pub fn setClockRate(clk_id: u32, rate_hz: u32) u32 {
+    lockMbox();
+    defer unlockMbox();
     mbox_buf[2] = 0x0003_8002; // Set clock rate
     mbox_buf[3] = 12;
     mbox_buf[4] = 12;
@@ -128,6 +155,8 @@ pub fn boostTurboClocks() void {
 /// Set power state for a VideoCore device (device 3 = USB HCD).
 /// state bit 0 = ON, bit 1 = wait for stable.
 pub fn setPowerState(device_id: u32, state: u32) bool {
+    lockMbox();
+    defer unlockMbox();
     mbox_buf[2] = 0x0002_8001;
     mbox_buf[3] = 8;
     mbox_buf[4] = 0; // Request code = 0 per RPi Mailbox Property spec
@@ -140,6 +169,8 @@ pub fn setPowerState(device_id: u32, state: u32) bool {
 
 /// Query Raspberry Pi's factory Ethernet MAC address (6 bytes).
 pub fn getBoardMac() [6]u8 {
+    lockMbox();
+    defer unlockMbox();
     mbox_buf[2] = 0x0001_0003;
     mbox_buf[3] = 8;
     mbox_buf[4] = 0;
@@ -274,6 +305,8 @@ pub const Framebuffer = struct {
 };
 
 pub fn initFramebufferPages(width: u32, height: u32, num_pages: u32) Framebuffer {
+    lockMbox();
+    defer unlockMbox();
     const pages: u32 = @max(num_pages, 1);
     const virt_h: u32 = height * pages;
     var i: usize = 2;
@@ -377,6 +410,8 @@ pub fn initFramebuffer(width: u32, height: u32, double_buffer: bool) Framebuffer
 }
 
 pub fn setVirtualOffset(x: u32, y: u32) bool {
+    lockMbox();
+    defer unlockMbox();
     mbox_buf[2] = 0x0004_8009;
     mbox_buf[3] = 8;
     mbox_buf[4] = 8;
@@ -388,6 +423,8 @@ pub fn setVirtualOffset(x: u32, y: u32) bool {
 
 /// Power on/off VideoCore IV 12-QPU 3D GPU silicon (`TAG_ENABLE_QPU = 0x0003_0012`).
 pub fn enableQpu(enable: bool) bool {
+    lockMbox();
+    defer unlockMbox();
     mbox_buf[2] = 0x0003_0012;
     mbox_buf[3] = 4;
     mbox_buf[4] = 4;
@@ -398,6 +435,8 @@ pub fn enableQpu(enable: bool) bool {
 
 /// Set V3D GPU clock rate (CLK_V3D = 5, e.g. 250_000_000 or 300_000_000 Hz).
 pub fn setV3dClock(hz: u32) u32 {
+    lockMbox();
+    defer unlockMbox();
     mbox_buf[2] = 0x0003_8002;
     mbox_buf[3] = 12;
     mbox_buf[4] = 12;
@@ -411,6 +450,8 @@ pub fn setV3dClock(hz: u32) u32 {
 
 /// Allocate coherent VideoCore GPU memory (`TAG_ALLOC_MEM = 0x0003_000C`), returns handle (0 on failure).
 pub fn allocGpuMem(size: u32, alignment: u32, flags: u32) u32 {
+    lockMbox();
+    defer unlockMbox();
     mbox_buf[2] = 0x0003_000C;
     mbox_buf[3] = 12;
     mbox_buf[4] = 12;
@@ -422,9 +463,24 @@ pub fn allocGpuMem(size: u32, alignment: u32, flags: u32) u32 {
     return mbox_buf[5];
 }
 
+/// Query VideoCore IV for the exact bitmask of DMA channels free for ARM (`TAG_GET_DMA_CHANNELS = 0x0006_0001`).
+/// Bit N == 1 means Channel N is guaranteed free and NOT used by VideoCore firmware!
+pub fn getDmaChannels() u32 {
+    lockMbox();
+    defer unlockMbox();
+    mbox_buf[2] = 0x0006_0001;
+    mbox_buf[3] = 4;
+    mbox_buf[4] = 0;
+    mbox_buf[5] = 0;
+    mbox_buf[6] = 0;
+    if (!callProp(7)) return 0;
+    return mbox_buf[5];
+}
+
 /// Register VCHIQ shared slot-zero bus address with VideoCore IV (`RPI_FIRMWARE_VCHIQ_INIT = 0x0004_8010`).
-/// Returns 0 on success (VideoCore accepted slot_zero), or non-zero error code.
 pub fn initVchiq(channelbase: u32) u32 {
+    lockMbox();
+    defer unlockMbox();
     mbox_buf[2] = 0x0004_8010;
     mbox_buf[3] = 4;
     mbox_buf[4] = 4;
@@ -436,6 +492,8 @@ pub fn initVchiq(channelbase: u32) u32 {
 
 /// Lock allocated VideoCore GPU memory handle (`TAG_LOCK_MEM = 0x0003_000D`), returns bus address!
 pub fn lockGpuMem(handle: u32) u32 {
+    lockMbox();
+    defer unlockMbox();
     mbox_buf[2] = 0x0003_000D;
     mbox_buf[3] = 4;
     mbox_buf[4] = 4;

@@ -14,6 +14,7 @@ const smp = @import("smp.zig");
 const vector = @import("vector.zig");
 const log_mod = @import("log.zig");
 const hdmi_audio = @import("hdmi_audio.zig");
+const hotload = @import("hotload.zig");
 const vchiq = @import("vchiq.zig");
 
 pub const CoreRole = enum(u8) {
@@ -144,7 +145,7 @@ pub fn latchStreamTxSlot() u32 {
 // Triple-buffered in cached RAM at 0x0560_0000 (3 x 256 KB = 768 KB, clear of RLE16 & sandboxes!)
 // ============================================================================
 const H264_RAM_BASE: usize = 0x0560_0000;
-pub const H264_SLOT_BYTES: usize = 256 * 1024;
+pub const H264_SLOT_BYTES: usize = 512 * 1024;
 pub var h264_slot_len: [3]u32 align(32) = .{ 0, 0, 0 };
 pub var h264_slot_flags: [3]u32 align(32) = .{ 0, 0, 0 };
 pub var h264_ready_idx: u32 align(32) = 0;
@@ -152,9 +153,15 @@ pub var h264_tx_idx: u32 align(32) = 0;
 pub var h264_frame_seq: u32 align(32) = 0;
 pub var h264_last_req_ms: u32 align(32) = 0;
 pub var h264_want_keyframe: u32 align(32) = 0;
+pub var h264_res_mode: u32 align(32) = 1; // 0=1280x720 Fast HD, 1=1920x1080 Full HD!
 
 pub inline fn h264SlotPtr(slot: usize) [*]u8 {
     return @ptrFromInt(H264_RAM_BASE + (slot % 3) * H264_SLOT_BYTES);
+}
+
+pub fn setH264ResMode(m: u32) void {
+    @atomicStore(u32, &h264_res_mode, @min(m, 1), .release);
+    @atomicStore(u32, &h264_want_keyframe, 1, .release);
 }
 
 pub fn touchH264Stream() void {
@@ -179,8 +186,12 @@ pub fn captureH264FrameOnCore3() void {
     const pitch = @atomicLoad(u32, &rescue_fb_pitch, .acquire);
     if (fb_addr == 0 or fw < 160 or fh < 90 or pitch < fw * 4) return;
 
-    if (!vchiq.hw_enc.ready or !vchiq.hw_enc.is_h264) {
-        if (!vchiq.initHwEncoder(true, 1280, 720, 4_000_000)) return;
+    const rm = @atomicLoad(u32, &h264_res_mode, .acquire);
+    const enc_w: u32 = if (rm == 0) 1280 else 1920;
+    const enc_h: u32 = if (rm == 0) 720 else 1080;
+    const enc_br: u32 = if (rm == 0) 4_000_000 else 6_000_000;
+    if (!vchiq.hw_enc.ready or !vchiq.hw_enc.is_h264 or vchiq.hw_enc.width != enc_w or vchiq.hw_enc.height != enc_h) {
+        if (!vchiq.initHwEncoder(true, enc_w, enc_h, enc_br)) return;
     }
 
     const rdy = @atomicLoad(u32, &h264_ready_idx, .acquire) % 3;
@@ -556,10 +567,13 @@ pub fn drawCore3RescueScreen() void {
 /// Dedicated OS-3 (Physical Core 3) Immortal Debugger & Watchdog main loop!
 /// Never runs untrusted user .rapp apps; monitors Core 0 every 25ms and seizes control on crash/hang!
 pub fn core3ImmortalDebuggerMain(_: usize) callconv(.c) void {
-    log_mod.logFmt("MULTIKERNEL: OS-3 Immortal Debugger ONLINE on Core 3 (monitoring Core 0!)", .{});
+    log_mod.logFmt("MULTIKERNEL: OS-3 Immortal Debugger ONLINE on Core 3 (monitoring Core 0 + PM_WDOG silicon watchdog!)", .{});
     while (true) {
         if (smp.isParkRequested()) smp.enterParkStub(3);
         beat(3);
+        // Feed BCM2836 Hardware Silicon Watchdog ONLY while Core 3 is running cleanly!
+        // If a catastrophic AXI/GPU/VPU lockup ever freezes all cores, PM_WDOG auto-reboots in 12s (zero power-cycling!).
+        hotload.feedWatchdog(12);
 
         // Check if Core 0 explicitly reported a panic/fault OR stopped beating for > 4.5 seconds!
         const panicked = @atomicLoad(u32, &crash.active, .acquire) != 0;
