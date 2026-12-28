@@ -682,6 +682,14 @@ export fn frexp(x: f64, e: *c_int) callconv(.c) f64 {
     return r.significand;
 }
 export fn copysign(x: f64, y: f64) callconv(.c) f64 { return std.math.copysign(x, y); }
-export fn fmin(x: f64, y: f64) callconv(.c) f64 { return @min(x, y); }
-export fn fmax(x: f64, y: f64) callconv(.c) f64 { return @max(x, y); }
+export fn fmin(x: f64, y: f64) callconv(.c) f64 {
+    if (std.math.isNan(x)) return y;
+    if (std.math.isNan(y)) return x;
+    return if (x < y) x else y;
+}
+export fn fmax(x: f64, y: f64) callconv(.c) f64 {
+    if (std.math.isNan(x)) return y;
+    if (std.math.isNan(y)) return x;
+    return if (x > y) x else y;
+}
 export fn nan(_: [*:0]const u8) callconv(.c) f64 { return std.math.nan(f64); }

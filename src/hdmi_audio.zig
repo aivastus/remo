@@ -90,8 +90,8 @@ pub fn popTapStereo1024(out_l: *[1024]i16, out_r: *[1024]i16) bool {
     const wr = @atomicLoad(u32, &tap_wr, .acquire);
     var rd = @atomicLoad(u32, &tap_rd, .monotonic);
     var avail = wr -% rd;
-    // Keep a tight ~93 ms cushion (4096 frames) for crisp A/V sync without silence dropouts!
-    if (avail > 8192) {
+    // Only trim tap if genuinely >300ms behind (13312 frames) so encode bursts never cause audio skips!
+    if (avail > 13312) {
         rd = wr -% 4096;
         avail = 4096;
     }

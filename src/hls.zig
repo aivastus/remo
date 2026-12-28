@@ -9,11 +9,11 @@ const vchiq = @import("vchiq.zig");
 const hdmi_audio = @import("hdmi_audio.zig");
 const aac = @import("aac.zig");
 
-// 12 Rolling 384 KB HLS MPEG-TS segments in untouched high cached RAM (160..164.5 MB, 4.5 MB total!)
+// 12 Rolling 512 KB HLS MPEG-TS segments in untouched high cached RAM (160..166 MB, 6.0 MB total!)
 // 10-segment live sliding window (~11s) + #EXT-X-START:-3.5s jitter buffer -> silky-smooth QuickTime & Safari!
 const HLS_RAM_BASE: usize = 0x0A00_0000;
 pub const HLS_NUM_SEGS: usize = 12;
-pub const HLS_SEG_CAP: usize = 384 * 1024; // 384 KB per ~1.1s 1080p H.264 + AAC-LC segment
+pub const HLS_SEG_CAP: usize = 512 * 1024; // 512 KB per ~1.0s 1080p H.264 + AAC-LC segment (zero PES truncation!)
 const TS_PKT: usize = 188;
 
 const PID_PAT: u16 = 0x0000;
@@ -25,7 +25,7 @@ const PID_AUD: u16 = 0x0101;
 // Survives bare-metal kernel hot-reloads intact alongside the 4.5 MB segment ring at 0x0A00_0000
 // so Apple QuickTime Player & Safari keep playing seamlessly across live kernel upgrades!
 const HLS_HANDOFF_ADDR: usize = 0x07F0_0200;
-const HLS_HANDOFF_MAGIC: u32 = 0x484C_5332; // "HLS2"
+const HLS_HANDOFF_MAGIC: u32 = 0x484C_5333; // "HLS3" (512 KB atomic PES slots)
 
 const HlsHandoffSeg = extern struct {
     seq: u32,
@@ -298,6 +298,9 @@ fn emitVideoFrameTs(dst: [*]u8, pos: *usize, h264: []const u8, is_key: bool, pts
     pes_hdr[19] = 0xF0;
 
     const total_es = pes_hdr.len + h264.len;
+    // Atomic all-or-nothing PES guard: never emit a truncated video PES packet at segment boundary!
+    const max_ts_bytes = ((total_es + 175) / 176 + 1) * TS_PKT;
+    if (pos.* + max_ts_bytes > HLS_SEG_CAP) return;
     var off: usize = 0;
     var first = true;
 
@@ -377,8 +380,9 @@ fn emitVideoFrameTs(dst: [*]u8, pos: *usize, h264: []const u8, is_key: bool, pts
 }
 
 /// Emit one complete ADTS MPEG-4 AAC-LC audio frame (1024 stereo samples @ 44.1 kHz) as PES + MPEG-TS on PID 0x0101!
-fn emitAudioFrameTs(dst: [*]u8, pos: *usize, adts: []const u8, pts: u64) void {
-    if (adts.len == 0) return;
+/// Atomic all-or-nothing: NEVER emits a half-written/truncated audio PES packet!
+fn emitAudioFrameTs(dst: [*]u8, pos: *usize, adts: []const u8, pts: u64) bool {
+    if (adts.len == 0) return false;
     var pes_hdr: [14]u8 = undefined;
     pes_hdr[0] = 0x00;
     pes_hdr[1] = 0x00;
@@ -392,11 +396,12 @@ fn emitAudioFrameTs(dst: [*]u8, pos: *usize, adts: []const u8, pts: u64) void {
     writePts(pes_hdr[9..14], pts);
 
     const total_es = pes_hdr.len + adts.len;
+    const need_bytes = ((total_es + 183) / 184) * TS_PKT;
+    if (pos.* + need_bytes > HLS_SEG_CAP) return false;
     var off: usize = 0;
     var first = true;
 
     while (off < total_es) {
-        if (pos.* + TS_PKT > HLS_SEG_CAP) return;
         const p = dst + pos.*;
         const rem = total_es - off;
 
@@ -440,6 +445,7 @@ fn emitAudioFrameTs(dst: [*]u8, pos: *usize, adts: []const u8, pts: u64) void {
         pos.* += TS_PKT;
         first = false;
     }
+    return true;
 }
 
 /// Encode & interleave 44.1 kHz Stereo AAC-LC frames from the live HDMI PCM tap up to `limit_pts`!
@@ -449,13 +455,15 @@ fn drainAudioUpTo(dst: [*]u8, pos: *usize, limit_pts: u64, force_flush: bool) vo
     if (audio_epoch_pts == 0) return;
     var guard: u32 = 0;
     while (guard < 16) : (guard += 1) {
+        // Reserve safe space for a full ADTS PES packet (~4 KB) before popping audio samples!
+        if (pos.* + 4800 > HLS_SEG_CAP) break;
         const aud_pts: u64 = audio_epoch_pts + (audio_samples_emitted * 90_000) / aac.SAMPLE_RATE;
         if (aud_pts >= limit_pts) break;
         // If we haven't fallen > 180ms behind and HDMI tap is momentarily < 1024 frames, wait for next tick (zero clicks!)
         if (!force_flush and hdmi_audio.tapAvailFrames() < 1024 and (limit_pts -% aud_pts) < 16_200) break;
         _ = hdmi_audio.popTapStereo1024(&aac_pcm_l, &aac_pcm_r);
         const adts = aac_enc.encodeFrame(&aac_pcm_l, &aac_pcm_r, &aac_pkt_buf);
-        emitAudioFrameTs(dst, pos, adts, aud_pts);
+        if (!emitAudioFrameTs(dst, pos, adts, aud_pts)) break;
         audio_samples_emitted += aac.FRAME_SAMPLES;
     }
 }
@@ -465,7 +473,7 @@ pub fn shouldForceKeyframe() bool {
     if (cur_frames == 0) return true;
     const elapsed_us: u64 = hw.nowUs() -% cur_start_us;
     if (elapsed_us >= 950_000) return true; // ~1.0s segment -> exact 1.0x real-time QuickTime & Safari playback!
-    if (cur_len + 160_000 >= HLS_SEG_CAP) return true;
+    if (cur_len + 192_000 >= HLS_SEG_CAP) return true; // 192 KB headroom -> zero audio/video PES truncation!
     return false;
 }
 
