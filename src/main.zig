@@ -453,8 +453,8 @@ noinline fn runDesktopLoop(
 ) OsMode {
     if (!desk.enter(cal)) return .nexus7;
     stats.testcard_on = false;
-    stats.stage_label = "REMO Desktop GUI (960x540)";
-    log_mod.logFmt("Entered REMO Desktop GUI (960x540)", .{});
+    stats.stage_label = "REMOX 2.0 Vector Desktop (1920x1080 SVG)";
+    log_mod.logFmt("Entered REMO Desktop GUI (1920x1080 SVG Vector)", .{});
 
     var last_refresh_us: u64 = 0;
     var last_upload_ui_us: u64 = 0;
@@ -484,6 +484,9 @@ noinline fn runDesktopLoop(
                 .launch_nexus7 => return .nexus7,
                 .launch_testcard => return .testcard,
                 .reboot_rover => doReboot(),
+            }
+            if (desk.cursor_dirty and !desk.dirty) {
+                desk.fastUpdateCursor();
             }
         }
 

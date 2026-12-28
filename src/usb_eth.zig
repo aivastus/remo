@@ -167,6 +167,7 @@ pub const UsbEth = struct {
     repeat_next_us: u64 = 0,
     prev_mouse_btns: u8 = 0,
     last_hid_poll_us: u64 = 0,
+    last_kbd_poll_us: u64 = 0,
     hid_kbd_events: u32 = 0,
     hid_mouse_events: u32 = 0,
 
@@ -685,7 +686,7 @@ pub const UsbEth = struct {
         }
     }
 
-    /// Non-blocking poll of USB HID Keyboard & Mouse (throttled to ~60 Hz).
+    /// Non-blocking high-rate poll of USB HID Mouse (500 Hz) & Keyboard (~83 Hz)!
     pub fn pollHid(self: *UsbEth) HidEvent {
         var ev: HidEvent = .{
             .modifiers = self.prev_modifiers,
@@ -694,71 +695,13 @@ pub const UsbEth = struct {
         if (!self.kbd.present and !self.mouse.present) return ev;
 
         const now = hw.nowUs();
-        if (now -% self.last_hid_poll_us < 16_000) return ev;
-        self.last_hid_poll_us = now;
+        const poll_mouse = self.mouse.present and (now -% self.last_hid_poll_us >= 2_000);
+        const poll_kbd = self.kbd.present and (now -% self.last_kbd_poll_us >= 12_000);
+        if (!poll_mouse and !poll_kbd) return ev;
 
-        // 1. Poll Keyboard (8-byte boot report: [mods, rsv, k0..k5])
-        if (self.kbd.present) {
-            const len: u32 = @min(self.kbd.mps, 8);
-            const r = self.ch0Chunk(
-                self.kbd.dev_addr,
-                self.kbd.ep_in,
-                EPTYPE_INTR,
-                true,
-                self.kbd.mps,
-                self.kbd.speed,
-                self.kbd.hub_port,
-                &self.kbd.pid,
-                @intFromPtr(&usb_hid_buf),
-                len,
-                false, // Non-blocking: return immediately on NAK!
-                3,
-            );
-            if (r.res == .ok and r.actual >= 8) {
-                self.hid_kbd_events +%= 1;
-                self.prev_modifiers = usb_hid_buf[0];
-                ev.modifiers = self.prev_modifiers;
-                const keys = usb_hid_buf[2..8];
-                // Detect fresh key-down edge
-                for (keys) |k| {
-                    if (k == 0 or k == 1) continue;
-                    var was_down = false;
-                    for (self.prev_keys) |pk| {
-                        if (pk == k) {
-                            was_down = true;
-                            break;
-                        }
-                    }
-                    if (!was_down and ev.key_pressed == 0) {
-                        ev.key_pressed = k;
-                        ev.has_event = true;
-                        self.repeat_key = k;
-                        self.repeat_next_us = now + 320_000; // 320ms initial delay
-                    }
-                }
-                // Stop repeating if the held key was released
-                if (self.repeat_key != 0) {
-                    var still_down = false;
-                    for (keys) |k| {
-                        if (k == self.repeat_key) {
-                            still_down = true;
-                            break;
-                        }
-                    }
-                    if (!still_down) self.repeat_key = 0;
-                }
-                @memcpy(&self.prev_keys, keys);
-            } else if (self.repeat_key != 0 and now >= self.repeat_next_us) {
-                // Smooth auto-repeat while a key (e.g. Arrow / Shift+Arrow) is held down
-                ev.key_pressed = self.repeat_key;
-                ev.key_repeat = true;
-                ev.has_event = true;
-                self.repeat_next_us = now + 35_000; // ~28 Hz repeat
-            }
-        }
-
-        // 2. Poll Mouse (3..4 byte boot report: [buttons, dx, dy, ...])
-        if (self.mouse.present) {
+        // 1. Poll Mouse FIRST at up to 500 Hz (2 ms) for silky-smooth cursor tracking!
+        if (poll_mouse) {
+            self.last_hid_poll_us = now;
             const len: u32 = @min(self.mouse.mps, 8);
             const r = self.ch0Chunk(
                 self.mouse.dev_addr,
@@ -771,8 +714,8 @@ pub const UsbEth = struct {
                 &self.mouse.pid,
                 @intFromPtr(&usb_hid_buf),
                 len,
-                false,
-                3,
+                false, // Non-blocking: return immediately on NAK!
+                2,
             );
             if (r.res == .ok and r.actual >= 3) {
                 self.hid_mouse_events +%= 1;
@@ -789,6 +732,64 @@ pub const UsbEth = struct {
                     ev.has_event = true;
                 }
                 self.prev_mouse_btns = btns;
+            }
+        }
+
+        // 2. Poll Keyboard independently at ~83 Hz (12 ms) so low-speed KBD never stalls mouse!
+        if (poll_kbd) {
+            self.last_kbd_poll_us = now;
+            const len: u32 = @min(self.kbd.mps, 8);
+            const r = self.ch0Chunk(
+                self.kbd.dev_addr,
+                self.kbd.ep_in,
+                EPTYPE_INTR,
+                true,
+                self.kbd.mps,
+                self.kbd.speed,
+                self.kbd.hub_port,
+                &self.kbd.pid,
+                @intFromPtr(&usb_hid_buf),
+                len,
+                false, // Non-blocking: return immediately on NAK!
+                2,
+            );
+            if (r.res == .ok and r.actual >= 8) {
+                self.hid_kbd_events +%= 1;
+                self.prev_modifiers = usb_hid_buf[0];
+                ev.modifiers = self.prev_modifiers;
+                const keys = usb_hid_buf[2..8];
+                for (keys) |k| {
+                    if (k == 0 or k == 1) continue;
+                    var was_down = false;
+                    for (self.prev_keys) |pk| {
+                        if (pk == k) {
+                            was_down = true;
+                            break;
+                        }
+                    }
+                    if (!was_down and ev.key_pressed == 0) {
+                        ev.key_pressed = k;
+                        ev.has_event = true;
+                        self.repeat_key = k;
+                        self.repeat_next_us = now + 320_000;
+                    }
+                }
+                if (self.repeat_key != 0) {
+                    var still_down = false;
+                    for (keys) |k| {
+                        if (k == self.repeat_key) {
+                            still_down = true;
+                            break;
+                        }
+                    }
+                    if (!still_down) self.repeat_key = 0;
+                }
+                @memcpy(&self.prev_keys, keys);
+            } else if (self.repeat_key != 0 and now >= self.repeat_next_us) {
+                ev.key_pressed = self.repeat_key;
+                ev.key_repeat = true;
+                ev.has_event = true;
+                self.repeat_next_us = now + 35_000;
             }
         }
 
