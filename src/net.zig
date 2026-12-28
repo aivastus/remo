@@ -12,6 +12,15 @@ const js_runtime = @import("js_runtime.zig");
 const mailbox = @import("mailbox.zig");
 const fat32 = @import("fat32.zig");
 const remoxfs = @import("remoxfs.zig");
+const ipv6 = @import("ipv6.zig");
+const mdns = @import("mdns.zig");
+const tcp = @import("tcp.zig");
+const ssh = @import("ssh.zig");
+const shell = @import("shell.zig");
+
+// Keep large TCP/SSH buffers in static .bss (zero SVC stack pressure!)
+var tcp_stack: tcp.TcpStack = .{};
+var ssh_srv: ssh.SshServer = .{};
 
 pub const REMO_UDP_PORT: u16 = 7777;
 pub const REMO_BEACON_PORT: u16 = 7778;
@@ -88,6 +97,9 @@ pub const NetStack = struct {
     dhcp_xid: u32 = 0x5245_4D01,
     last_dhcp_us: u64 = 0,
     last_beacon_us: u64 = 0,
+    last_mdns_us: u64 = 0,
+    mdns_announced: bool = false,
+    v6: ipv6.Ipv6State = .{},
     ip_id: u16 = 1,
     udp_rx_count: u32 = 0,
     upload: UploadState = .{},
@@ -101,8 +113,11 @@ pub const NetStack = struct {
         self.* = .{};
         if (!self.eth.init()) return false;
 
-        // Derive unique DHCP XID from MAC
+        // Derive unique DHCP XID from MAC + initialize IPv6 EUI-64 & SSH-2 Ed25519 Host Key!
         self.dhcp_xid = 0x5245_0000 | (@as(u32, self.eth.mac[4]) << 8) | self.eth.mac[5];
+        self.v6.init(self.eth.mac);
+        tcp_stack = .{};
+        ssh_srv.init(self.eth.mac);
 
         // Start DHCP handshake and wait briefly during boot so IP prints on screen
         self.sendDhcp(1); // DHCPDISCOVER
@@ -881,7 +896,87 @@ pub const NetStack = struct {
         self.sendUdp(BROADCAST_MAC, self.ip, BROADCAST_IP, REMO_UDP_PORT, REMO_BEACON_PORT, pkt[0 .. 8 + txt.len]);
     }
 
-    /// Non-blocking poll: drains pending RX packets, handles ARP/DHCP/REMO UDP, and sends beacons.
+    fn sendUdpV6(
+        self: *NetStack,
+        dst_mac: [6]u8,
+        src_ip: [16]u8,
+        dst_ip: [16]u8,
+        src_port: u16,
+        dst_port: u16,
+        payload: []const u8,
+    ) void {
+        if (payload.len > 1440) return;
+        const udp_len: u16 = @intCast(8 + payload.len);
+        var udp: [1448]u8 = undefined;
+        std.mem.writeInt(u16, udp[0..2], src_port, .big);
+        std.mem.writeInt(u16, udp[2..4], dst_port, .big);
+        std.mem.writeInt(u16, udp[4..6], udp_len, .big);
+        udp[6] = 0;
+        udp[7] = 0;
+        @memcpy(udp[8 .. 8 + payload.len], payload);
+        var csum = ipv6.pseudoChecksum(src_ip, dst_ip, ipv6.PROTO_UDP, udp[0..udp_len]);
+        if (csum == 0) csum = 0xFFFF; // RFC 8200: 0 checksum transmitted as 0xFFFF in UDPv6
+        std.mem.writeInt(u16, udp[6..8], csum, .big);
+        const flen = ipv6.buildFrame(&self.tx_frame_buf, self.eth.mac, dst_mac, src_ip, dst_ip, ipv6.PROTO_UDP, 255, udp[0..udp_len]);
+        if (flen > 0) _ = self.eth.sendFrame(self.tx_frame_buf[0..flen]);
+    }
+
+    fn sendIcmpv4Reply(self: *NetStack, dst_mac: [6]u8, dst_ip: [4]u8, icmp_req: []const u8) void {
+        if (icmp_req.len < 8 or icmp_req.len > 1460 or icmp_req[0] != 8) return;
+        const ip_len: u16 = @intCast(20 + icmp_req.len);
+        @memcpy(self.tx_frame_buf[0..6], &dst_mac);
+        @memcpy(self.tx_frame_buf[6..12], &self.eth.mac);
+        self.tx_frame_buf[12] = 0x08;
+        self.tx_frame_buf[13] = 0x00;
+
+        const ip = self.tx_frame_buf[14..34];
+        ip[0] = 0x45;
+        ip[1] = 0x00;
+        std.mem.writeInt(u16, ip[2..4], ip_len, .big);
+        std.mem.writeInt(u16, ip[4..6], self.ip_id, .big);
+        self.ip_id +%= 1;
+        ip[6] = 0x40;
+        ip[7] = 0x00;
+        ip[8] = 64;
+        ip[9] = 1; // ICMP
+        ip[10] = 0;
+        ip[11] = 0;
+        @memcpy(ip[12..16], &self.ip);
+        @memcpy(ip[16..20], &dst_ip);
+        std.mem.writeInt(u16, ip[10..12], ipv4Checksum(ip), .big);
+
+        const icmp = self.tx_frame_buf[34 .. 34 + icmp_req.len];
+        @memcpy(icmp, icmp_req);
+        icmp[0] = 0; // Echo Reply
+        icmp[1] = 0;
+        icmp[2] = 0;
+        icmp[3] = 0;
+        var sum: u32 = 0;
+        var i: usize = 0;
+        while (i + 1 < icmp.len) : (i += 2) sum += (@as(u32, icmp[i]) << 8) | icmp[i + 1];
+        if (i < icmp.len) sum += @as(u32, icmp[i]) << 8;
+        while ((sum >> 16) != 0) sum = (sum & 0xFFFF) + (sum >> 16);
+        std.mem.writeInt(u16, icmp[2..4], @truncate(~sum), .big);
+
+        var total = 34 + icmp_req.len;
+        if (total < 60) {
+            @memset(self.tx_frame_buf[total..60], 0);
+            total = 60;
+        }
+        _ = self.eth.sendFrame(self.tx_frame_buf[0..total]);
+    }
+
+    fn sendMdnsAnnouncement(self: *NetStack) void {
+        var buf: [512]u8 = undefined;
+        const pkt = mdns.buildAnnouncement(&buf, self.ip, &self.v6);
+        if (pkt.len == 0) return;
+        if (self.hasIp()) {
+            self.sendUdp(mdns.MDNS_MAC_V4, self.ip, mdns.MDNS_IP_V4, mdns.MDNS_PORT, mdns.MDNS_PORT, pkt);
+        }
+        self.sendUdpV6(ipv6.MDNS_MAC_V6, self.v6.link_local, ipv6.MDNS_MULTICAST_V6, mdns.MDNS_PORT, mdns.MDNS_PORT, pkt);
+    }
+
+    /// Non-blocking poll: drains pending RX packets, handles ARP/IPv4/IPv6/NDP/mDNS/TCP/SSH-2/DHCP/REMO UDP.
     pub fn poll(self: *NetStack, stats: *const LiveStats) ControlAction {
         if (!self.isReady()) return .none;
 
@@ -896,6 +991,12 @@ pub const NetStack = struct {
         if (self.hasIp() and !self.upload.active and (now -% self.last_beacon_us) >= 2_500_000) {
             self.last_beacon_us = now;
             self.sendBeacon(stats);
+        }
+        // Gratuitous mDNS announcement (remox.local + _ssh._tcp.local) on first IP bind + every 20s
+        if (self.hasIp() and !self.upload.active and (!self.mdns_announced or (now -% self.last_mdns_us) >= 20_000_000)) {
+            self.mdns_announced = true;
+            self.last_mdns_us = now;
+            self.sendMdnsAnnouncement();
         }
         // Abort stalled upload after 6 seconds of silence
         if (self.upload.active and (now -% self.upload.last_rx_us) >= 6_000_000) {
@@ -921,31 +1022,123 @@ pub const NetStack = struct {
                     self.sendArpReply(req_mac, req_ip);
                 }
             } else if (ethertype == 0x0800 and frame.len >= 34) {
-                // IPv4
+                // IPv4 (clamp to exact IPv4 total_len so Ethernet trailer padding doesn't pollute TCP/ICMP!)
                 const ihl: usize = @as(usize, frame[14] & 0x0F) * 4;
-                if (ihl < 20 or frame.len < 14 + ihl + 8) continue;
+                const ip_total: usize = std.mem.readInt(u16, frame[16..18], .big);
+                if (ihl < 20 or ip_total < ihl or 14 + ip_total > frame.len) continue;
                 const proto = frame[14 + 9];
-                if (proto != 17) continue; // UDP only
+                var src_mac: [6]u8 = undefined;
+                var src_ip: [4]u8 = undefined;
+                var dst_ip: [4]u8 = undefined;
+                @memcpy(&src_mac, frame[6..12]);
+                @memcpy(&src_ip, frame[14 + 12 .. 14 + 16]);
+                @memcpy(&dst_ip, frame[14 + 16 .. 14 + 20]);
+                const l4 = frame[14 + ihl .. 14 + ip_total];
 
-                const udp_off = 14 + ihl;
-                const src_port = std.mem.readInt(u16, frame[udp_off..][0..2], .big);
-                const dst_port = std.mem.readInt(u16, frame[udp_off + 2 ..][0..2], .big);
-                const udp_len = std.mem.readInt(u16, frame[udp_off + 4 ..][0..2], .big);
-                if (udp_len < 8 or udp_off + udp_len > frame.len) continue;
-                const payload = frame[udp_off + 8 .. udp_off + udp_len];
+                if (proto == 1) {
+                    // ICMPv4 Echo Request (ping remox.local!)
+                    if (self.hasIp() and std.mem.eql(u8, &dst_ip, &self.ip)) {
+                        self.sendIcmpv4Reply(src_mac, src_ip, l4);
+                    }
+                } else if (proto == 6) {
+                    // TCPv4 (SSH-2 port 22!)
+                    if (self.hasIp() and std.mem.eql(u8, &dst_ip, &self.ip)) {
+                        const z16: [16]u8 = @splat(0);
+                        tcp_stack.handleIncoming(&self.eth, self.ip, &self.v6, false, src_mac, src_ip, z16, z16, l4);
+                    }
+                } else if (proto == 17 and l4.len >= 8) {
+                    // UDPv4
+                    const src_port = std.mem.readInt(u16, l4[0..2], .big);
+                    const dst_port = std.mem.readInt(u16, l4[2..4], .big);
+                    const udp_len = std.mem.readInt(u16, l4[4..6], .big);
+                    if (udp_len < 8 or udp_len > l4.len) continue;
+                    const payload = l4[8..udp_len];
 
-                if (dst_port == DHCP_CLIENT_PORT) {
-                    self.handleDhcpReply(payload);
-                } else if (dst_port == REMO_UDP_PORT) {
-                    var src_mac: [6]u8 = undefined;
-                    var src_ip: [4]u8 = undefined;
-                    @memcpy(&src_mac, frame[6..12]);
-                    @memcpy(&src_ip, frame[14 + 12 .. 14 + 16]);
-                    const act = self.handleRemoUdp(src_mac, src_ip, src_port, payload, stats);
-                    if (act != .none) return act;
+                    if (dst_port == DHCP_CLIENT_PORT) {
+                        self.handleDhcpReply(payload);
+                    } else if (dst_port == REMO_UDP_PORT) {
+                        const act = self.handleRemoUdp(src_mac, src_ip, src_port, payload, stats);
+                        if (act != .none) return act;
+                    } else if (dst_port == mdns.MDNS_PORT and self.hasIp()) {
+                        var mbuf: [512]u8 = undefined;
+                        const rep = mdns.handleQuery(payload, src_port, self.ip, &self.v6, &mbuf);
+                        if (rep.payload.len > 0) {
+                            if (rep.unicast) {
+                                self.sendUdp(src_mac, self.ip, src_ip, mdns.MDNS_PORT, src_port, rep.payload);
+                            } else {
+                                self.sendUdp(mdns.MDNS_MAC_V4, self.ip, mdns.MDNS_IP_V4, mdns.MDNS_PORT, mdns.MDNS_PORT, rep.payload);
+                            }
+                        }
+                    }
+                }
+            } else if (ethertype == 0x86DD and frame.len >= 54) {
+                // IPv6 (Link-Local EUI-64 + SLAAC + NDP + ping6 + mDNSv6 + TCPv6 SSH-2!)
+                if ((frame[14] >> 4) != 6) continue;
+                const plen: usize = std.mem.readInt(u16, frame[18..20], .big);
+                if (54 + plen > frame.len) continue;
+                const next_hdr = frame[20];
+                var src_mac: [6]u8 = undefined;
+                var src_ip6: [16]u8 = undefined;
+                var dst_ip6: [16]u8 = undefined;
+                @memcpy(&src_mac, frame[6..12]);
+                @memcpy(&src_ip6, frame[22..38]);
+                @memcpy(&dst_ip6, frame[38..54]);
+                const l4 = frame[54 .. 54 + plen];
+
+                const for_me = self.v6.isMyAddr(&dst_ip6) or
+                    self.v6.isMySolicitedMulticast(&dst_ip6) or
+                    std.mem.eql(u8, &dst_ip6, &ipv6.ALL_NODES_MULTICAST) or
+                    std.mem.eql(u8, &dst_ip6, &ipv6.MDNS_MULTICAST_V6);
+                if (!for_me) continue;
+
+                self.v6.learnNeighbor(src_ip6, src_mac);
+
+                if (next_hdr == ipv6.PROTO_ICMPV6) {
+                    const flen = ipv6.handleIcmpv6(&self.v6, src_mac, src_ip6, l4, &self.tx_frame_buf);
+                    if (flen > 0) _ = self.eth.sendFrame(self.tx_frame_buf[0..flen]);
+                } else if (next_hdr == ipv6.PROTO_TCP and self.v6.isMyAddr(&dst_ip6)) {
+                    const z4: [4]u8 = @splat(0);
+                    tcp_stack.handleIncoming(&self.eth, self.ip, &self.v6, true, src_mac, z4, src_ip6, dst_ip6, l4);
+                } else if (next_hdr == ipv6.PROTO_UDP and l4.len >= 8) {
+                    const src_port = std.mem.readInt(u16, l4[0..2], .big);
+                    const dst_port = std.mem.readInt(u16, l4[2..4], .big);
+                    const udp_len = std.mem.readInt(u16, l4[4..6], .big);
+                    if (udp_len < 8 or udp_len > l4.len) continue;
+                    const payload = l4[8..udp_len];
+                    if (dst_port == mdns.MDNS_PORT) {
+                        var mbuf: [512]u8 = undefined;
+                        const rep = mdns.handleQuery(payload, src_port, self.ip, &self.v6, &mbuf);
+                        if (rep.payload.len > 0) {
+                            if (rep.unicast) {
+                                self.sendUdpV6(src_mac, self.v6.srcAddrFor(&src_ip6), src_ip6, mdns.MDNS_PORT, src_port, rep.payload);
+                            } else {
+                                self.sendUdpV6(ipv6.MDNS_MAC_V6, self.v6.link_local, ipv6.MDNS_MULTICAST_V6, mdns.MDNS_PORT, mdns.MDNS_PORT, rep.payload);
+                            }
+                        }
+                    }
                 }
             }
         }
-        return .none;
+
+        // Poll SSH-2 sessions & flush dual-stack TCP segments!
+        const sctx: shell.ShellCtx = .{
+            .ip4 = self.ip,
+            .v6 = &self.v6,
+            .arm_mhz = stats.arm_mhz,
+            .fb_base_addr = stats.fb_base_addr,
+            .fb_arm_addr = stats.fb_arm_addr,
+            .fb_width = stats.fb_width,
+            .fb_height = stats.fb_height,
+            .fb_virt_height = stats.fb_virt_height,
+            .fb_pitch = stats.fb_pitch,
+        };
+        const eff = ssh_srv.pollAll(&tcp_stack, &sctx);
+        tcp_stack.flush(&self.eth, self.ip, &self.v6);
+
+        return switch (eff) {
+            .reboot => .reboot,
+            .set_app => |m| .{ .set_app = m },
+            else => .none,
+        };
     }
 };

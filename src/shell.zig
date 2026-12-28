@@ -1,0 +1,209 @@
+//! Interactive & Non-Interactive REMOX OS Shell (`remox> `), served over SSH-2!
+//! Connects directly to REMOXFS v1, FAT32 boot partition, 4-Core SMP Scheduler,
+//! OSDI '26 kSTEP/Xkernel, QuickJS ES2023, .rapp loader, and HDMI registers.
+
+const std = @import("std");
+const hw = @import("hw.zig");
+const smp = @import("smp.zig");
+const sched = @import("sched.zig");
+const app_loader = @import("app_loader.zig");
+const js_runtime = @import("js_runtime.zig");
+const mailbox = @import("mailbox.zig");
+const fat32 = @import("fat32.zig");
+const remoxfs = @import("remoxfs.zig");
+const log_mod = @import("log.zig");
+const ipv6 = @import("ipv6.zig");
+
+pub const ShellEffect = union(enum) {
+    none,
+    exit_session,
+    reboot,
+    set_app: u8,
+};
+
+pub const ShellCtx = struct {
+    ip4: [4]u8,
+    v6: *const ipv6.Ipv6State,
+    arm_mhz: u32,
+    fb_base_addr: usize,
+    fb_arm_addr: usize,
+    fb_width: u32,
+    fb_height: u32,
+    fb_virt_height: u32,
+    fb_pitch: u32,
+};
+
+pub const ShellResult = struct {
+    text: []const u8,
+    effect: ShellEffect = .none,
+};
+
+pub fn banner(ctx: *const ShellCtx, out: []u8) []const u8 {
+    var v6_buf: [48]u8 = undefined;
+    const v6_str = ctx.v6.formatLinkLocal(&v6_buf);
+    return std.fmt.bufPrint(
+        out,
+        "\x1b[1;36m=== REMOX OS v1.5 (Bare-Metal Zig | 4-Core SMP | REMOXFS v1 | QuickJS ES2023) ===\x1b[0m\r\n" ++
+            "Host: \x1b[1;33mremox.local\x1b[0m  IPv4: {d}.{d}.{d}.{d}  IPv6: {s}  CPU: {d}MHz ({d} cores)\r\n" ++
+            "Type \x1b[1;32mhelp\x1b[0m for commands, \x1b[1;32mjs <code>\x1b[0m for ES2023 JS, \x1b[1;32mexit\x1b[0m to disconnect.\r\n",
+        .{ ctx.ip4[0], ctx.ip4[1], ctx.ip4[2], ctx.ip4[3], v6_str, ctx.arm_mhz, smp.online_core_count },
+    ) catch out[0..0];
+}
+
+pub fn execute(cmdline: []const u8, ctx: *const ShellCtx, out: []u8) ShellResult {
+    const trimmed = std.mem.trim(u8, cmdline, " \t\r\n");
+    if (trimmed.len == 0) return .{ .text = out[0..0] };
+
+    // Split command word + remaining args
+    var sp: usize = 0;
+    while (sp < trimmed.len and trimmed[sp] != ' ' and trimmed[sp] != '\t') : (sp += 1) {}
+    const cmd = trimmed[0..sp];
+    const rest = std.mem.trimStart(u8, trimmed[sp..], " \t");
+
+    if (std.mem.eql(u8, cmd, "help") or std.mem.eql(u8, cmd, "?")) {
+        const txt =
+            "REMOX Shell Commands:\r\n" ++
+            "  uname             - OS, CPU, IPv4/IPv6 & mDNS info\r\n" ++
+            "  ps / trace        - 4-core SMP process table & OSDI '26 kSTEP trace\r\n" ++
+            "  tune <ms|prio|fair> - OSDI '26 Xkernel live scheduler tuning\r\n" ++
+            "  apps / run <name> / kill <pid> - Manage live .rapp processes\r\n" ++
+            "  ls / cat <f> / write <f> <txt> / rm <f> - REMOXFS v1 CoW filesystem\r\n" ++
+            "  fs-run <f.rapp>   - Load & launch persistent .rapp from REMOXFS v1\r\n" ++
+            "  sd-info / sd-ls / sd-cat <f> - Inspect EMMC & FAT32 boot partition\r\n" ++
+            "  js <expr>         - Evaluate live ES2023 JavaScript (QuickJS + fs/gfx)\r\n" ++
+            "  hdmi              - Inspect HVS / PixelValve2 / HDMI Packet RAM regs\r\n" ++
+            "  app <desktop|nexus7|testcard> - Switch active TV display mode\r\n" ++
+            "  log / reboot / exit\r\n";
+        return .{ .text = copyOut(out, txt) };
+    }
+
+    if (std.mem.eql(u8, cmd, "exit") or std.mem.eql(u8, cmd, "quit") or std.mem.eql(u8, cmd, "logout")) {
+        return .{ .text = copyOut(out, "Bye from REMOX! 🦖\r\n"), .effect = .exit_session };
+    }
+
+    if (std.mem.eql(u8, cmd, "reboot")) {
+        return .{ .text = copyOut(out, "Triggering hardware watchdog reboot...\r\n"), .effect = .reboot };
+    }
+
+    if (std.mem.eql(u8, cmd, "uname")) {
+        var v6_buf: [48]u8 = undefined;
+        const v6_str = ctx.v6.formatLinkLocal(&v6_buf);
+        const s = std.fmt.bufPrint(
+            out,
+            "REMOX 1.5.0 remox.local ARMv7 Cortex-A7 @ {d}MHz ({d} cores) IPv4={d}.{d}.{d}.{d} IPv6={s} uptime={d}s\n",
+            .{
+                ctx.arm_mhz, smp.online_core_count,
+                ctx.ip4[0],  ctx.ip4[1],  ctx.ip4[2], ctx.ip4[3],
+                v6_str,      hw.nowUs() / 1_000_000,
+            },
+        ) catch out[0..0];
+        return .{ .text = s };
+    }
+
+    if (std.mem.eql(u8, cmd, "ps")) return .{ .text = sched.formatPs(out) };
+    if (std.mem.eql(u8, cmd, "trace")) return .{ .text = sched.formatTrace(out) };
+    if (std.mem.eql(u8, cmd, "apps")) return .{ .text = app_loader.formatAppList(out) };
+    if (std.mem.eql(u8, cmd, "hdmi")) return .{ .text = mailbox.formatDisplayRegs(out) };
+    if (std.mem.eql(u8, cmd, "sd-info")) return .{ .text = remoxfs.formatInfo(out) };
+    if (std.mem.eql(u8, cmd, "sd-ls")) return .{ .text = fat32.listRoot(out) };
+    if (std.mem.eql(u8, cmd, "ls") or std.mem.eql(u8, cmd, "fs-ls")) return .{ .text = remoxfs.formatLs(out) };
+
+    if (std.mem.eql(u8, cmd, "log")) {
+        const res = log_mod.readChunk(0, out);
+        return .{ .text = out[0..res.copied] };
+    }
+
+    if (std.mem.eql(u8, cmd, "cat") or std.mem.eql(u8, cmd, "fs-cat")) {
+        if (rest.len == 0) return .{ .text = copyOut(out, "Usage: cat <filename>\n") };
+        const n = remoxfs.readFile(rest, out) orelse return .{ .text = copyOut(out, "File not found or CRC error\n") };
+        return .{ .text = out[0..n] };
+    }
+
+    if (std.mem.eql(u8, cmd, "sd-cat")) {
+        if (rest.len == 0) return .{ .text = copyOut(out, "Usage: sd-cat <8.3-filename>\n") };
+        const n = fat32.readFile(rest, out) orelse return .{ .text = copyOut(out, "FAT32 file not found\n") };
+        return .{ .text = out[0..n] };
+    }
+
+    if (std.mem.eql(u8, cmd, "write")) {
+        var k: usize = 0;
+        while (k < rest.len and rest[k] != ' ' and rest[k] != '\t') : (k += 1) {}
+        const fname = rest[0..k];
+        const body = std.mem.trimStart(u8, rest[k..], " \t");
+        if (fname.len == 0) return .{ .text = copyOut(out, "Usage: write <filename> <text>\n") };
+        const ok = remoxfs.writeFile(fname, body, .text, "ssh-shell");
+        if (!ok) return .{ .text = copyOut(out, "REMOXFS write failed (formatted?)\n") };
+        const s = std.fmt.bufPrint(out, "Committed '{s}' ({d} B, txg=#{d}, CRC32 verified)\n", .{
+            fname, body.len, remoxfs.fs.sb.txg,
+        }) catch out[0..0];
+        return .{ .text = s };
+    }
+
+    if (std.mem.eql(u8, cmd, "rm")) {
+        if (rest.len == 0) return .{ .text = copyOut(out, "Usage: rm <filename>\n") };
+        const ok = remoxfs.deleteFile(rest);
+        return .{ .text = copyOut(out, if (ok) "Deleted (CoW committed)\n" else "Not found\n") };
+    }
+
+    if (std.mem.eql(u8, cmd, "run")) {
+        if (rest.len == 0) return .{ .text = copyOut(out, "Usage: run <app_name>\n") };
+        const pid = app_loader.launchByName(rest);
+        if (pid == 0) return .{ .text = copyOut(out, "App not found in RAM registry (try `apps` or `fs-run`)\n") };
+        const s = std.fmt.bufPrint(out, "Spawned '{s}' -> PID {d} on SMP Cores 1..3\n", .{ rest, pid }) catch out[0..0];
+        return .{ .text = s };
+    }
+
+    if (std.mem.eql(u8, cmd, "fs-run")) {
+        if (rest.len == 0) return .{ .text = copyOut(out, "Usage: fs-run <file.rapp>\n") };
+        const stage = fat32.stageSlice(app_loader.MAX_APP_SIZE);
+        const sz = remoxfs.readFile(rest, stage) orelse return .{ .text = copyOut(out, "Not found on REMOXFS\n") };
+        const slot = app_loader.installFromBytes(stage[0..sz]) orelse return .{ .text = copyOut(out, "Invalid .rapp binary\n") };
+        const pid = app_loader.launchSlot(slot);
+        const s = std.fmt.bufPrint(out, "Loaded '{s}' from REMOXFS -> PID {d} on Cores 1..3\n", .{ rest, pid }) catch out[0..0];
+        return .{ .text = s };
+    }
+
+    if (std.mem.eql(u8, cmd, "kill")) {
+        const pid = std.fmt.parseInt(u32, rest, 10) catch return .{ .text = copyOut(out, "Usage: kill <pid>\n") };
+        const ok = sched.killPid(pid);
+        return .{ .text = copyOut(out, if (ok) "Killed\n" else "PID not found / protected\n") };
+    }
+
+    if (std.mem.eql(u8, cmd, "tune")) {
+        if (std.mem.eql(u8, rest, "fair") or std.mem.eql(u8, rest, "fair_rr")) {
+            sched.sched_policy = 1;
+        } else if (std.mem.eql(u8, rest, "prio") or std.mem.eql(u8, rest, "prio_rr")) {
+            sched.sched_policy = 0;
+        } else if (std.fmt.parseInt(u32, rest, 10)) |ms| {
+            smp.setQuantumMs(ms);
+        } else |_| {
+            return .{ .text = copyOut(out, "Usage: tune <1..50 | prio | fair>\n") };
+        }
+        const s = std.fmt.bufPrint(out, "Xkernel tuned: quantum={d}ms policy={s}\n", .{
+            smp.quantum_ms, if (sched.sched_policy == 1) "fair_rr" else "prio_rr",
+        }) catch out[0..0];
+        return .{ .text = s };
+    }
+
+    if (std.mem.eql(u8, cmd, "js")) {
+        if (rest.len == 0) return .{ .text = copyOut(out, "Usage: js <es2023_code>\n") };
+        js_runtime.bindFramebuffer(ctx.fb_base_addr, ctx.fb_arm_addr, ctx.fb_width, ctx.fb_height, ctx.fb_virt_height, ctx.fb_pitch);
+        return .{ .text = js_runtime.eval(rest, out) };
+    }
+
+    if (std.mem.eql(u8, cmd, "app")) {
+        if (std.mem.eql(u8, rest, "desktop")) return .{ .text = copyOut(out, "Switching to REMO Desktop\n"), .effect = .{ .set_app = 0 } };
+        if (std.mem.eql(u8, rest, "nexus7")) return .{ .text = copyOut(out, "Launching Nexus 7\n"), .effect = .{ .set_app = 1 } };
+        if (std.mem.eql(u8, rest, "testcard")) return .{ .text = copyOut(out, "Launching Broadcast Test Card\n"), .effect = .{ .set_app = 2 } };
+        return .{ .text = copyOut(out, "Usage: app <desktop|nexus7|testcard>\n") };
+    }
+
+    const s = std.fmt.bufPrint(out, "Unknown command '{s}' (try `help`)\n", .{cmd}) catch out[0..0];
+    return .{ .text = s };
+}
+
+fn copyOut(out: []u8, s: []const u8) []const u8 {
+    const n = @min(s.len, out.len);
+    @memcpy(out[0..n], s[0..n]);
+    return out[0..n];
+}

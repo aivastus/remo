@@ -754,9 +754,13 @@ export fn kernelMain(r0: u32, r1: u32, r2: u32, boot_cpsr: u32) callconv(.c) nor
     con.printLine(0xFF40_C8FF, 1, "USB/Net  : Initializing DWC2 + LAN9514 + HID Keyboard/Mouse + DHCP...", .{});
     _ = net_stack.init(3000);
 
-    con.printLine(0xFF80_FF90, 1, "Network  : {s}  IP={d}.{d}.{d}.{d}  Kbd={s}  Mouse={s}", .{
+    var v6_buf: [48]u8 = undefined;
+    con.printLine(0xFF80_FF90, 1, "Network  : {s}  IP={d}.{d}.{d}.{d}  mDNS=remox.local  SSH-2=:22", .{
         @tagName(net_stack.eth.stage),
         net_stack.ip[0], net_stack.ip[1], net_stack.ip[2], net_stack.ip[3],
+    });
+    con.printLine(0xFF80_E0FF, 1, "IPv6/HID : {s}  Kbd={s}  Mouse={s}", .{
+        net_stack.v6.formatLinkLocal(&v6_buf),
         if (net_stack.eth.kbd.present) "OK" else "no",
         if (net_stack.eth.mouse.present) "OK" else "no",
     });
