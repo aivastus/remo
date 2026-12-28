@@ -5,7 +5,8 @@ const mmu = @import("mmu.zig");
 const smp = @import("smp.zig");
 const hyp_el2 = @import("hyp_el2.zig");
 
-pub const STAGE_ADDR: usize = 0x0200_0000; // 32 MB mark (safe above ~10 MB kernel)
+pub const STAGE_ADDR: usize = 0x0200_0000; // 32 MB mark (safe above ~18 MB kernel+vault)
+pub const STAGE_COMP_ADDR: usize = 0x02C0_0000; // 44 MB mark (LZ4 wire-compressed staging buffer)
 pub const MAX_IMAGE_SIZE: usize = 12 * 1024 * 1024;
 const TRAMPOLINE_ADDR: usize = 0x01F0_0000; // 31 MB mark (untouched by 0x8000 copy)
 
@@ -22,6 +23,11 @@ extern const hotload_trampoline_end: u8;
 
 pub fn stageSlice(size: usize) []u8 {
     const ptr: [*]u8 = @ptrFromInt(STAGE_ADDR);
+    return ptr[0..size];
+}
+
+pub fn stageCompSlice(size: usize) []u8 {
+    const ptr: [*]u8 = @ptrFromInt(STAGE_COMP_ADDR);
     return ptr[0..size];
 }
 

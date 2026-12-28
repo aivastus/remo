@@ -465,8 +465,10 @@ fn allocCoWRunAt(count: u32, start_hint: u32, excl1_s: u32, excl1_n: u32, excl2_
 
 pub fn findEntryIndex(name: []const u8) ?usize {
     if (!fs.mounted) return null;
+    const trimmed = std.mem.trim(u8, name, " \r\n\t/");
+    if (trimmed.len == 0) return null;
     for (fs.cat.entries, 0..) |e, idx| {
-        if (e.active != 0 and std.mem.eql(u8, e.nameSlice(), name)) return idx;
+        if (e.active != 0 and std.mem.eql(u8, e.nameSlice(), trimmed)) return idx;
     }
     return null;
 }
@@ -944,9 +946,15 @@ pub fn formatSnaps(out: []u8) []const u8 {
 }
 
 pub fn formatLs(out: []u8) []const u8 {
+    return formatLsDir("", out);
+}
+
+/// Unix-style directory-aware `ls [dir]` (e.g. `ls /`, `ls /etc`, `ls /usr/share/nexus7`, `ls /bin`).
+pub fn formatLsDir(dir_arg: []const u8, out: []u8) []const u8 {
     if (!fs.mounted) {
         return std.fmt.bufPrint(out, "REMOXFS not mounted (run `./tools/remo.py fs-format` to initialize!)\n", .{}) catch out[0..0];
     }
+    const prefix = std.mem.trim(u8, dir_arg, " \t\r\n/");
     var pos: usize = 0;
     const used_kb: u64 = @as(u64, fs.sb.used_blocks) * 4;
     const total_kb: u64 = @as(u64, fs.sb.total_blocks) * 4;
@@ -956,22 +964,29 @@ pub fn formatLs(out: []u8) []const u8 {
     const hdr = if (total_kb >= 1024 * 1024)
         std.fmt.bufPrint(
             out[pos..],
-            "REMOXFS v2 [Mini-ZFS/{s}] txg={d} snaps={d} heals={d} ARC={d}% ({d} KB used / {d} MB total, {d} MB free):\n",
-            .{ @tagName(fs.backing), fs.sb.txg, fs.sb.snap_count, fs.sb.heals_count, arc_pct, used_kb, total_kb / 1024, free_kb / 1024 },
+            "REMOXFS v2 [Mini-ZFS/{s}] /{s}  txg={d} snaps={d} heals={d} ARC={d}% ({d} KB used / {d} MB total, {d} MB free):\n",
+            .{ @tagName(fs.backing), prefix, fs.sb.txg, fs.sb.snap_count, fs.sb.heals_count, arc_pct, used_kb, total_kb / 1024, free_kb / 1024 },
         ) catch return out[0..pos]
     else
         std.fmt.bufPrint(
             out[pos..],
-            "REMOXFS v2 [Mini-ZFS/{s}] txg={d} snaps={d} heals={d} ARC={d}% ({d}/{d} KB used, {d} KB free):\n",
-            .{ @tagName(fs.backing), fs.sb.txg, fs.sb.snap_count, fs.sb.heals_count, arc_pct, used_kb, total_kb, free_kb },
+            "REMOXFS v2 [Mini-ZFS/{s}] /{s}  txg={d} snaps={d} heals={d} ARC={d}% ({d}/{d} KB used, {d} KB free):\n",
+            .{ @tagName(fs.backing), prefix, fs.sb.txg, fs.sb.snap_count, fs.sb.heals_count, arc_pct, used_kb, total_kb, free_kb },
         ) catch return out[0..pos];
     pos += hdr.len;
 
-    const col = std.fmt.bufPrint(out[pos..], "  NAME                     KIND     LOGICAL    DISK   ZFS-FLAGS  REV  CRC32\n", .{}) catch return out[0..pos];
+    const col = std.fmt.bufPrint(out[pos..], "  PATH                               KIND   LOGICAL     DISK   ZFS-FLAGS  REV  CRC32\n", .{}) catch return out[0..pos];
     pos += col.len;
 
+    var shown: usize = 0;
     for (fs.cat.entries) |e| {
         if (e.active == 0) continue;
+        const n = e.nameSlice();
+        if (prefix.len > 0) {
+            const exact = std.mem.eql(u8, n, prefix);
+            const under = n.len > prefix.len and std.mem.startsWith(u8, n, prefix) and n[prefix.len] == '/';
+            if (!exact and !under) continue;
+        }
         const fstr: []const u8 = if ((e.flags & (FLAG_LZ4 | FLAG_DITTO)) == (FLAG_LZ4 | FLAG_DITTO))
             "LZ4+2xDIT"
         else if ((e.flags & FLAG_LZ4) != 0)
@@ -979,13 +994,91 @@ pub fn formatLs(out: []u8) []const u8 {
         else if ((e.flags & FLAG_DITTO) != 0)
             "2xDITTO  "
         else
-            "RAW-v1   ";
-        const line = std.fmt.bufPrint(out[pos..], "  {s:<24} {s:<5} {d:>7}B {d:>7}B  {s}  v{d:<3} {X:0>8}\n", .{
-            e.nameSlice(), kindStr(e.kind), e.size, e.effectiveDiskSize(), fstr, e.version, e.data_crc32,
+            "RAW-EXT  ";
+        const line = std.fmt.bufPrint(out[pos..], "  /{s:<33} {s:<5} {d:>8}B {d:>8}B  {s}  v{d:<3} {X:0>8}\n", .{
+            n, kindStr(e.kind), e.size, e.effectiveDiskSize(), fstr, e.version, e.data_crc32,
         }) catch return out[0..pos];
         pos += line.len;
+        shown += 1;
+    }
+    if (shown == 0) {
+        const em = std.fmt.bufPrint(out[pos..], "  (no files matching '/{s}')\n", .{prefix}) catch return out[0..pos];
+        pos += em.len;
     }
     return out[0..pos];
+}
+
+/// Render a clean Unix FHS directory tree of the entire REMOXFS v2 volume (`ssh remox@remox.local "tree"`).
+pub fn formatTree(out: []u8) []const u8 {
+    if (!fs.mounted) return std.fmt.bufPrint(out, "REMOXFS not mounted\n", .{}) catch out[0..0];
+    var pos: usize = 0;
+    const roots = [_]struct { dir: []const u8, desc: []const u8 }{
+        .{ .dir = "boot", .desc = "Foundation EL2 & Matrix kernel manifests" },
+        .{ .dir = "bin", .desc = "Isolated EL0 (.rapp) userland binaries" },
+        .{ .dir = "etc", .desc = "System configuration (hostname, fstab, os-release)" },
+        .{ .dir = "sys", .desc = "Immutable Foundation & hardware descriptors" },
+        .{ .dir = "usr", .desc = "Read-only share/ asset packs & lib/ modules" },
+        .{ .dir = "var", .desc = "Persistent log/, crashdumps & notes/" },
+        .{ .dir = "home", .desc = "User workspaces (/home/remox)" },
+    };
+
+    const hdr = std.fmt.bufPrint(out[pos..], "/ (REMOXFS v2 Mini-ZFS, txg=#{d}, {d}/{d} files)\n", .{
+        fs.sb.txg, fs.sb.file_count, MAX_FILES,
+    }) catch return out[0..0];
+    pos += hdr.len;
+
+    for (roots) |r| {
+        const dh = std.fmt.bufPrint(out[pos..], "├── {s}/   ({s})\n", .{ r.dir, r.desc }) catch break;
+        pos += dh.len;
+        for (fs.cat.entries) |e| {
+            if (e.active == 0) continue;
+            const n = e.nameSlice();
+            if (n.len > r.dir.len + 1 and std.mem.startsWith(u8, n, r.dir) and n[r.dir.len] == '/') {
+                const sub = n[r.dir.len + 1 ..];
+                const fl = std.fmt.bufPrint(out[pos..], "│   ├── {s:<30} ({d:>7} B, v{d}, {s})\n", .{
+                    sub, e.size, e.version, kindStr(e.kind),
+                }) catch break;
+                pos += fl.len;
+            }
+        }
+    }
+    // Any legacy root-level files
+    var any_root = false;
+    for (fs.cat.entries) |e| {
+        if (e.active == 0) continue;
+        const n = e.nameSlice();
+        if (std.mem.indexOfScalar(u8, n, '/') == null) {
+            if (!any_root) {
+                any_root = true;
+                const rh = std.fmt.bufPrint(out[pos..], "└── (root files)\n", .{}) catch break;
+                pos += rh.len;
+            }
+            const fl = std.fmt.bufPrint(out[pos..], "    ├── {s:<30} ({d:>7} B, v{d}, {s})\n", .{
+                n, e.size, e.version, kindStr(e.kind),
+            }) catch break;
+            pos += fl.len;
+        }
+    }
+    return out[0..pos];
+}
+
+/// Idempotently seed the canonical Unix-solid REMOXFS v2 directory hierarchy (/etc, /boot, /sys, /home).
+pub fn seedUnixHierarchy() u32 {
+    if (!fs.mounted) return 0;
+    const seeds = [_]struct { path: []const u8, kind: FileKind, body: []const u8 }{
+        .{ .path = "etc/hostname", .kind = .cfg, .body = "remox.local\n" },
+        .{ .path = "etc/os-release", .kind = .cfg, .body = "NAME=\"REMOX OS\"\nVERSION=\"3.3.0 (The Foundation + Matrix + Sin City)\"\nARCH=\"ARMv7-A Cortex-A7 EL2 HYP + LPAE Stage-2\"\nFS=\"REMOXFS v2 Mini-ZFS\"\n" },
+        .{ .path = "etc/fstab", .kind = .cfg, .body = "# <device>      <mount>  <type>      <options>\nmmc0p1          /boot/sd fat32       rw,cow\nmmc0p2          /        remoxfs-v2  rw,cow,lz4,copies=2,arc\n" },
+        .{ .path = "sys/foundation.cfg", .kind = .cfg, .body = "el2_hyp=0x1A\nhcr=0x09 (FMO=1,VM=1)\nvtcr=0x80003040\ncnthp_hz=50\nquorum=4-core-swmr\n" },
+        .{ .path = "boot/manifest.txt", .kind = .text, .body = "REMOX Dual-Tier Boot Manifest\n  EL2 Foundation : 0x01000000..0x01200000 (Stage-2 VTTBR sealed)\n  EL1 Matrix     : 0x00008000 (LZ4 express hot-swappable)\n  Assets         : /usr/share/nexus7/assets.pak & /usr/share/nexus7/engine.js\n" },
+    };
+    var created: u32 = 0;
+    for (seeds) |s| {
+        if (findEntryIndex(s.path) == null) {
+            if (writeFile(s.path, s.body, s.kind, "init")) created += 1;
+        }
+    }
+    return created;
 }
 
 /// Claim all trailing unallocated SDXC space as a native MBR partition (type=0x52 'R') and format REMOXFS v2 Mini-ZFS on it!

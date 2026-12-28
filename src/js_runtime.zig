@@ -12,7 +12,7 @@ const smp = @import("smp.zig");
 const remoxfs = @import("remoxfs.zig");
 const log_mod = @import("log.zig");
 const multikernel = @import("multikernel.zig");
-const n7_assets = @import("n7_assets");
+const n7_assets = @import("nexus7_assets.zig");
 
 // Force inclusion of freestanding C libc symbols on ARMv7
 comptime {
@@ -133,7 +133,11 @@ export fn remox_js_gfx_blit_abgr(src: [*]const u32, src_len: u32, src_w: u32, sr
 
 pub fn bootJsNexus7(err_out: []u8) bool {
     if (!hw.IS_ARMV7) return false;
-    const src = n7_assets.JS_ENGINE_SRC;
+    const src = n7_assets.getJsEngineSrc() orelse {
+        log_mod.logFmt("QuickJS: Missing /usr/share/nexus7/engine.js on REMOXFS v2!", .{});
+        return false;
+    };
+    _ = n7_assets.ensurePakLoaded();
     const rc = remox_qjs_n7_boot(src.ptr, @intCast(src.len), err_out.ptr, @intCast(err_out.len));
     return rc == 0;
 }

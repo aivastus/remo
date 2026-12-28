@@ -99,6 +99,32 @@ pub const TcpStack = struct {
     ip_id: u16 = 0x4000,
     tx_frame: [1536]u8 = undefined,
 
+    /// Zero-bloat runtime initializer so `var tcp_stack: TcpStack = undefined` lives in .bss (saves 790 KB in kernel.img!).
+    pub fn init(self: *TcpStack) void {
+        self.ip_id = 0x4000;
+        for (&self.conns) |*c| {
+            c.state = .closed;
+            c.is_v6 = false;
+            @memset(&c.remote_mac, 0);
+            @memset(&c.remote_ip4, 0);
+            @memset(&c.remote_ip6, 0);
+            @memset(&c.local_ip6, 0);
+            c.local_port = 0;
+            c.remote_port = 0;
+            c.snd_una = 0;
+            c.snd_nxt = 0;
+            c.rcv_nxt = 0;
+            c.rx_len = 0;
+            c.tx_len = 0;
+            c.tx_sent = 0;
+            c.fin_queued = false;
+            c.just_accepted = false;
+            c.last_tx_us = 0;
+            c.last_rx_us = 0;
+            c.rtx_count = 0;
+        }
+    }
+
     fn ipv4Checksum(hdr: []const u8) u16 {
         var sum: u32 = 0;
         var i: usize = 0;

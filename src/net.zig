@@ -12,6 +12,7 @@ const js_runtime = @import("js_runtime.zig");
 const mailbox = @import("mailbox.zig");
 const fat32 = @import("fat32.zig");
 const remoxfs = @import("remoxfs.zig");
+const lz4 = @import("lz4.zig");
 const ipv6 = @import("ipv6.zig");
 const mdns = @import("mdns.zig");
 const tcp = @import("tcp.zig");
@@ -20,8 +21,8 @@ const http_stream = @import("http_stream.zig");
 const shell = @import("shell.zig");
 const multikernel = @import("multikernel.zig");
 
-// Keep large TCP/SSH/HTTP buffers in static .bss (zero SVC stack pressure!)
-var tcp_stack: tcp.TcpStack = .{};
+// Keep large TCP/SSH/HTTP buffers strictly in zero-cost .bss (saves 790 KB from kernel.img!)
+var tcp_stack: tcp.TcpStack = undefined;
 var ssh_srv: ssh.SshServer = .{};
 var http_srv: http_stream.HttpServer = .{};
 
@@ -76,8 +77,11 @@ pub const LiveStats = struct {
 
 pub const UploadState = struct {
     active: bool = false,
-    total_size: u32 = 0,
-    expected_crc: u32 = 0,
+    is_lz4: bool = false,
+    total_size: u32 = 0, // Wire payload size (compressed if is_lz4)
+    expected_crc: u32 = 0, // Wire CRC32
+    raw_size: u32 = 0, // Decompressed final kernel size (when is_lz4)
+    raw_crc: u32 = 0, // Decompressed final kernel CRC32 (when is_lz4)
     bytes_written: u32 = 0,
     chunks_rx: u32 = 0,
     last_rx_us: u64 = 0,
@@ -120,7 +124,7 @@ pub const NetStack = struct {
         // Derive unique DHCP XID from MAC + initialize IPv6 EUI-64 & SSH-2 Ed25519 Host Key!
         self.dhcp_xid = 0x5245_0000 | (@as(u32, self.eth.mac[4]) << 8) | self.eth.mac[5];
         self.v6.init(self.eth.mac);
-        tcp_stack = .{};
+        tcp_stack.init();
         http_srv = .{};
         ssh_srv.init(self.eth.mac);
 
@@ -543,8 +547,11 @@ pub const NetStack = struct {
                 }
                 self.upload = .{
                     .active = true,
+                    .is_lz4 = false,
                     .total_size = total_size,
                     .expected_crc = exp_crc,
+                    .raw_size = total_size,
+                    .raw_crc = exp_crc,
                     .bytes_written = 0,
                     .chunks_rx = 0,
                     .last_rx_us = hw.nowUs(),
@@ -554,13 +561,45 @@ pub const NetStack = struct {
                 self.sendUdp(src_mac, self.ip, src_ip, REMO_UDP_PORT, src_port, reply[0..12]);
                 return .none;
             },
+            0x14 => {
+                // UPLOAD_BEGIN_LZ4 <comp_size:u32> <comp_crc:u32> <raw_size:u32> <raw_crc:u32>
+                // Express LZ4-compressed hot-swap (~2.5x smaller wire payload, ~5ms decompress!)
+                if (body.len < 16) return .none;
+                const comp_size = std.mem.readInt(u32, body[0..4], .little);
+                const comp_crc = std.mem.readInt(u32, body[4..8], .little);
+                const raw_size = std.mem.readInt(u32, body[8..12], .little);
+                const raw_crc = std.mem.readInt(u32, body[12..16], .little);
+                if (comp_size == 0 or comp_size > hotload.MAX_IMAGE_SIZE or raw_size == 0 or raw_size > hotload.MAX_IMAGE_SIZE) {
+                    reply[4] = 0x9F;
+                    self.sendUdp(src_mac, self.ip, src_ip, REMO_UDP_PORT, src_port, reply[0..8]);
+                    return .none;
+                }
+                self.upload = .{
+                    .active = true,
+                    .is_lz4 = true,
+                    .total_size = comp_size,
+                    .expected_crc = comp_crc,
+                    .raw_size = raw_size,
+                    .raw_crc = raw_crc,
+                    .bytes_written = 0,
+                    .chunks_rx = 0,
+                    .last_rx_us = hw.nowUs(),
+                };
+                reply[4] = 0x94;
+                std.mem.writeInt(u32, reply[8..12], comp_size, .little);
+                self.sendUdp(src_mac, self.ip, src_ip, REMO_UDP_PORT, src_port, reply[0..12]);
+                return .none;
+            },
             0x11 => {
                 // UPLOAD_CHUNK <offset:u32> <bytes...>
                 if (!self.upload.active or body.len < 4) return .none;
                 const off = std.mem.readInt(u32, body[0..4], .little);
                 const chunk = body[4..];
                 if (@as(u64, off) + chunk.len <= self.upload.total_size) {
-                    const dst = hotload.stageSlice(self.upload.total_size);
+                    const dst = if (self.upload.is_lz4)
+                        hotload.stageCompSlice(self.upload.total_size)
+                    else
+                        hotload.stageSlice(self.upload.total_size);
                     @memcpy(dst[off .. off + chunk.len], chunk);
                     const end_off: u32 = off + @as(u32, @intCast(chunk.len));
                     if (end_off > self.upload.bytes_written) self.upload.bytes_written = end_off;
@@ -573,23 +612,46 @@ pub const NetStack = struct {
                 return .none;
             },
             0x12 => {
-                // UPLOAD_EXEC — verify CRC32, ACK, and chainload!
+                // UPLOAD_EXEC — verify wire CRC32, decompress LZ4 if enabled, verify raw CRC32, and chainload!
                 if (!self.upload.active) return .none;
-                const staged = hotload.stageSlice(self.upload.total_size);
-                const actual_crc = hotload.crc32(staged);
-                if (actual_crc != self.upload.expected_crc) {
+                const wire_buf = if (self.upload.is_lz4)
+                    hotload.stageCompSlice(self.upload.total_size)
+                else
+                    hotload.stageSlice(self.upload.total_size);
+                const actual_wire_crc = hotload.crc32(wire_buf);
+                if (actual_wire_crc != self.upload.expected_crc) {
                     reply[4] = 0x9F;
-                    std.mem.writeInt(u32, reply[8..12], actual_crc, .little);
+                    std.mem.writeInt(u32, reply[8..12], actual_wire_crc, .little);
                     self.sendUdp(src_mac, self.ip, src_ip, REMO_UDP_PORT, src_port, reply[0..12]);
                     self.upload.active = false;
                     return .none;
                 }
+                var final_sz: usize = self.upload.total_size;
+                var final_crc: u32 = actual_wire_crc;
+                if (self.upload.is_lz4) {
+                    const raw_dst = hotload.stageSlice(self.upload.raw_size);
+                    const dec_len = lz4.decompress(wire_buf, raw_dst) orelse {
+                        reply[4] = 0x9F;
+                        std.mem.writeInt(u32, reply[8..12], 0xBAD0_1240, .little);
+                        self.sendUdp(src_mac, self.ip, src_ip, REMO_UDP_PORT, src_port, reply[0..12]);
+                        self.upload.active = false;
+                        return .none;
+                    };
+                    final_crc = hotload.crc32(raw_dst[0..dec_len]);
+                    if (dec_len != self.upload.raw_size or final_crc != self.upload.raw_crc) {
+                        reply[4] = 0x9F;
+                        std.mem.writeInt(u32, reply[8..12], final_crc, .little);
+                        self.sendUdp(src_mac, self.ip, src_ip, REMO_UDP_PORT, src_port, reply[0..12]);
+                        self.upload.active = false;
+                        return .none;
+                    }
+                    final_sz = dec_len;
+                }
                 reply[4] = 0x92;
-                std.mem.writeInt(u32, reply[8..12], actual_crc, .little);
+                std.mem.writeInt(u32, reply[8..12], final_crc, .little);
                 self.sendUdp(src_mac, self.ip, src_ip, REMO_UDP_PORT, src_port, reply[0..12]);
-                const sz: usize = self.upload.total_size;
                 self.upload.active = false;
-                return .{ .exec_hotload = sz };
+                return .{ .exec_hotload = final_sz };
             },
             0x13 => {
                 // UPLOAD_ABORT

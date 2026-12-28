@@ -10,9 +10,11 @@ const smp = @import("smp.zig");
 const log_mod = @import("log.zig");
 
 // ============================================================================
-// 1. 32 MB Coalescing Free-List Heap Allocator (0x0800_0000 .. 0x0A00_0000)
+// 1. 32 MB Coalescing Free-List Heap Allocator (0x0C00_0000 .. 0x0E00_0000)
+//    Strictly isolated from FAT32/REMOXFS (0x0800_0000), VCHIQ (0x0900_0000),
+//    HLS (0x0A00_0000), and Persistent Asset Cache (0x0B00_0000)!
 // ============================================================================
-const JS_HEAP_BASE: usize = 0x0800_0000; // 128 MB mark (plenty of room on 1 GB Pi 2B!)
+const JS_HEAP_BASE: usize = 0x0C00_0000; // 192 MB mark (plenty of room on 1 GB Pi 2B!)
 const JS_HEAP_SIZE: usize = 32 * 1024 * 1024; // 32 MB dedicated JS heap!
 const ALIGN: usize = 16;
 

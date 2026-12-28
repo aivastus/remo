@@ -88,7 +88,7 @@ pub fn execute(cmdline: []const u8, ctx: *const ShellCtx, out: []u8) ShellResult
             "  exploit / wcet-test - Test hardware MMU Data Abort & CNTP WCET Sin City banishment!\r\n" ++
             "  cores / crashdump - Show 4-Core Multikernel status & Core 3 Debugger dump\r\n" ++
             "  crash0            - Intentionally panic Core 0 -> watch Core 3 seize control!\r\n" ++
-            "  ls / cat <f> / write <f> <txt> / rm <f> - REMOXFS v1 CoW filesystem\r\n" ++
+            "  ls [dir] / tree / fs-init / cat <f> / write <f> <txt> / rm <f> - Unix REMOXFS v2\r\n" ++
             "  fs-run <f.rapp>   - Load & launch persistent .rapp from REMOXFS v1\r\n" ++
             "  sd-info / sd-ls / sd-cat <f> - Inspect EMMC & FAT32 boot partition\r\n" ++
             "  js <expr>         - Evaluate live ES2023 JavaScript (QuickJS + fs/gfx)\r\n" ++
@@ -135,7 +135,12 @@ pub fn execute(cmdline: []const u8, ctx: *const ShellCtx, out: []u8) ShellResult
     if (std.mem.eql(u8, cmd, "hdmi")) return .{ .text = mailbox.formatDisplayRegs(out) };
     if (std.mem.eql(u8, cmd, "sd-info")) return .{ .text = remoxfs.formatInfo(out) };
     if (std.mem.eql(u8, cmd, "sd-ls")) return .{ .text = fat32.listRoot(out) };
-    if (std.mem.eql(u8, cmd, "ls") or std.mem.eql(u8, cmd, "fs-ls")) return .{ .text = remoxfs.formatLs(out) };
+    if (std.mem.eql(u8, cmd, "ls") or std.mem.eql(u8, cmd, "fs-ls")) return .{ .text = remoxfs.formatLsDir(rest, out) };
+    if (std.mem.eql(u8, cmd, "tree")) return .{ .text = remoxfs.formatTree(out) };
+    if (std.mem.eql(u8, cmd, "fs-init")) {
+        _ = remoxfs.seedUnixHierarchy();
+        return .{ .text = remoxfs.formatTree(out) };
+    }
 
     if (std.mem.eql(u8, cmd, "log")) {
         const res = log_mod.readChunk(0, out);

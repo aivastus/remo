@@ -93,7 +93,6 @@ fn addRpiKernel(b: *std.Build, spec: KernelSpec) std.Build.LazyPath {
     cfg_opts.addOption(u32, "periph_base", spec.periph_base);
 
     const engine_mod = createNexus7EngineModule(b, spec.target, spec.optimize);
-    const n7_assets_mod = createNexus7AssetsModule(b, spec.target, spec.optimize);
 
     const kernel_mod = b.createModule(.{
         .root_source_file = b.path("src/main.zig"),
@@ -102,7 +101,6 @@ fn addRpiKernel(b: *std.Build, spec: KernelSpec) std.Build.LazyPath {
         .imports = &.{
             .{ .name = "build_config", .module = cfg_opts.createModule() },
             .{ .name = "engine", .module = engine_mod },
-            .{ .name = "n7_assets", .module = n7_assets_mod },
         },
         .single_threaded = false,
         .stack_check = false,
@@ -237,84 +235,3 @@ fn createNexus7EngineModule(
     return mod;
 }
 
-fn createNexus7AssetsModule(
-    b: *std.Build,
-    target: std.Build.ResolvedTarget,
-    optimize: std.builtin.OptimizeMode,
-) *std.Build.Module {
-    const mod = b.createModule(.{
-        .root_source_file = b.path("src/nexus7_assets.zig"),
-        .target = target,
-        .optimize = optimize,
-        .single_threaded = false,
-        .stack_check = false,
-        .stack_protector = false,
-    });
-    mod.addAnonymousImport("nexus7_engine.js", .{
-        .root_source_file = b.path("assets/nexus7_engine.js"),
-    });
-    const asset_files = .{
-        .{ "nexus7.mod", "../nexus7/assets/nexus7.mod" },
-        .{ "sin_lut.bin", "../nexus7/assets/sin_lut.bin" },
-        .{ "part01_init.bin", "../nexus7/assets/part01_init.bin" },
-        .{ "part01_dlta.bin", "../nexus7/assets/part01_dlta.bin" },
-        .{ "part01_font.bin", "../nexus7/assets/part01_font.bin" },
-        .{ "part01_fade_curve.bin", "../nexus7/assets/part01_fade_curve.bin" },
-        .{ "part01_palettes.bin", "../nexus7/assets/part01_palettes.bin" },
-        .{ "part02_voxel_map.bin", "../nexus7/assets/part02_voxel_map.bin" },
-        .{ "part02_logo.bin", "../nexus7/assets/part02_logo.bin" },
-        .{ "part02_sin4k.bin", "../nexus7/assets/part02_sin4k.bin" },
-        .{ "part02_palette.bin", "../nexus7/assets/part02_palette.bin" },
-        .{ "part03_title_pixels.bin", "../nexus7/assets/part03_title_pixels.bin" },
-        .{ "part03_palette.bin", "../nexus7/assets/part03_palette.bin" },
-        .{ "part04_bg.bin", "../nexus7/assets/part04_bg.bin" },
-        .{ "part04_sphere_shade.bin", "../nexus7/assets/part04_sphere_shade.bin" },
-        .{ "part04_palette.bin", "../nexus7/assets/part04_palette.bin" },
-        .{ "part05_mesh1_verts.bin", "../nexus7/assets/part05_mesh1_verts.bin" },
-        .{ "part05_mesh1_faces.bin", "../nexus7/assets/part05_mesh1_faces.bin" },
-        .{ "part05_mesh2_verts.bin", "../nexus7/assets/part05_mesh2_verts.bin" },
-        .{ "part05_mesh2_faces.bin", "../nexus7/assets/part05_mesh2_faces.bin" },
-        .{ "part05_palette.bin", "../nexus7/assets/part05_palette.bin" },
-        .{ "part05_sprites.bin", "../nexus7/assets/part05_sprites.bin" },
-        .{ "part06_palette.bin", "../nexus7/assets/part06_palette.bin" },
-        .{ "part07_palette.bin", "../nexus7/assets/part07_palette.bin" },
-        .{ "part08_palettes.bin", "../nexus7/assets/part08_palettes.bin" },
-        .{ "part08_bg.bin", "../nexus7/assets/part08_bg.bin" },
-        .{ "part08_caption.bin", "../nexus7/assets/part08_caption.bin" },
-        .{ "part08_phaseb_font.bin", "../nexus7/assets/part08_phaseb_font.bin" },
-        .{ "part08_phaseb_widths.bin", "../nexus7/assets/part08_phaseb_widths.bin" },
-        .{ "part09_texture.bin", "../nexus7/assets/part09_texture.bin" },
-        .{ "part09_sprites.bin", "../nexus7/assets/part09_sprites.bin" },
-        .{ "part10_center.bin", "../nexus7/assets/part10_center.bin" },
-        .{ "part10_top.bin", "../nexus7/assets/part10_top.bin" },
-        .{ "part10_bot.bin", "../nexus7/assets/part10_bot.bin" },
-        .{ "part10_palettes.bin", "../nexus7/assets/part10_palettes.bin" },
-        .{ "part11a_palette.bin", "../nexus7/assets/part11a_palette.bin" },
-        .{ "part11a_data.bin", "../nexus7/assets/part11a_data.bin" },
-        .{ "part11b_texture.bin", "../nexus7/assets/part11b_texture.bin" },
-        .{ "part11b_bg.bin", "../nexus7/assets/part11b_bg.bin" },
-        .{ "part11b_palettes.bin", "../nexus7/assets/part11b_palettes.bin" },
-        .{ "part11b_sphere.bin", "../nexus7/assets/part11b_sphere.bin" },
-        .{ "part11b_uv.bin", "../nexus7/assets/part11b_uv.bin" },
-        .{ "part11b_env.bin", "../nexus7/assets/part11b_env.bin" },
-        .{ "part12_ramps.bin", "../nexus7/assets/part12_ramps.bin" },
-        .{ "part12_sprites.bin", "../nexus7/assets/part12_sprites.bin" },
-        .{ "part13_palette.bin", "../nexus7/assets/part13_palette.bin" },
-        .{ "part13_frames.bin", "../nexus7/assets/part13_frames.bin" },
-        .{ "part13_vfont.bin", "../nexus7/assets/part13_vfont.bin" },
-        .{ "part13_widths.bin", "../nexus7/assets/part13_widths.bin" },
-        .{ "part13_scrolltext.bin", "../nexus7/assets/part13_scrolltext.bin" },
-        .{ "part14_font.bin", "../nexus7/assets/part14_font.bin" },
-        .{ "part14_widths.bin", "../nexus7/assets/part14_widths.bin" },
-        .{ "part14_palette.bin", "../nexus7/assets/part14_palette.bin" },
-        .{ "part14_triangle.bin", "../nexus7/assets/part14_triangle.bin" },
-        .{ "part14_fly_ramp.bin", "../nexus7/assets/part14_fly_ramp.bin" },
-        .{ "part14_fly_verts.bin", "../nexus7/assets/part14_fly_verts.bin" },
-    };
-    inline for (asset_files) |entry| {
-        mod.addAnonymousImport(entry[0], .{
-            .root_source_file = b.path(entry[1]),
-        });
-    }
-    return mod;
-}

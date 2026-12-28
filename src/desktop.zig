@@ -819,11 +819,32 @@ pub const Desktop = struct {
             drawProp(buf, pitch, item.x0, vis_y0 + sc(15), item.label, COL_INK, 18.0, 1.75);
         }
 
-        const right_bar = std.fmt.bufPrint(&b, "remox.local    1080p SVG    4-OS    SSH-2    {d}s", .{
-            now / 1_000_000,
-        }) catch b[0..0];
-        const rx = @max(vis_x1 - measureProp(right_bar, 17.0) - sc(20), vis_x0 + sc(900));
-        drawProp(buf, pitch, rx, vis_y0 + sc(16), right_bar, COL_MUTED, 17.0, 1.55);
+        // Fixed architectural | | right-side columns — ZERO horizontal jitter as uptime ticks!
+        const col_up_w: i32 = sc(126);
+        const col_el_w: i32 = sc(114);
+        const col_ssh_w: i32 = sc(96);
+        const col_host_w: i32 = sc(148);
+        const x_up: i32 = vis_x1 - sc(16) - col_up_w;
+        const x_el: i32 = x_up - col_el_w;
+        const x_ssh: i32 = x_el - col_ssh_w;
+        const x_host: i32 = x_ssh - col_host_w;
+        const div_y: i32 = vis_y0 + sc(13);
+        const div_h: i32 = sc(22);
+
+        fillBox(buf, pitch, x_host, div_y, 1, div_h, COL_RULE);
+        drawProp(buf, pitch, x_host + sc(14), vis_y0 + sc(16), "remox.local", COL_MUTED, 16.5, 1.5);
+
+        fillBox(buf, pitch, x_ssh, div_y, 1, div_h, COL_RULE);
+        drawProp(buf, pitch, x_ssh + sc(14), vis_y0 + sc(16), "SSH-2", COL_MUTED, 16.5, 1.5);
+
+        fillBox(buf, pitch, x_el, div_y, 1, div_h, COL_RULE);
+        const el_lbl = if (hyp_el2.isStage2Active()) "EL2+S2" else if (hyp_el2.isActive()) "EL2 HYP" else "4-OS";
+        drawProp(buf, pitch, x_el + sc(14), vis_y0 + sc(16), el_lbl, if (hyp_el2.isStage2Active()) COL_SAGE else COL_MUTED, 16.5, 1.55);
+
+        fillBox(buf, pitch, x_up, div_y, 1, div_h, COL_RULE);
+        const up_s = std.fmt.bufPrint(&b, "{d: >6}s", .{now / 1_000_000}) catch "     0s";
+        drawMono(buf, pitch, x_up + sc(14), vis_y0 + sc(16), up_s, COL_INK, 16.5, 1.55);
+        fillBox(buf, pitch, vis_x1 - sc(16), div_y, 1, div_h, COL_RULE);
 
         // 3. Draw 1px #777777 Full HD windows in Z-order (back -> front!)
         for (self.z_order, 0..) |wid, zi| {
