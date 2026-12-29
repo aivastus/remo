@@ -281,6 +281,24 @@ pub fn execute(cmdline: []const u8, ctx: *const ShellCtx, out: []u8) ShellResult
         return .{ .text = foundation.formatQuorum(out) };
     }
 
+    if (std.mem.eql(u8, cmd, "tandem")) {
+        const tandem = @import("tandem.zig");
+        if (rest.len == 0 or std.mem.eql(u8, rest, "status")) {
+            return .{ .text = tandem.formatStatus(out) };
+        }
+        if (std.mem.eql(u8, rest, "fault")) {
+            return .{ .text = tandem.runLockstepTest("ada_nav", true, out) };
+        }
+        if (std.mem.eql(u8, rest, "upgrade")) {
+            return .{ .text = tandem.runHitlessRollingUpgrade(out) };
+        }
+        if (std.mem.startsWith(u8, rest, "vote")) {
+            const target = std.mem.trim(u8, rest[4..], " \t");
+            return .{ .text = tandem.runLockstepTest(if (target.len > 0) target else "ada_nav", false, out) };
+        }
+        return .{ .text = copyOut(out, "Usage: tandem [status | vote [app] | fault | upgrade]\n") };
+    }
+
     if (std.mem.eql(u8, cmd, "hyp") or std.mem.eql(u8, cmd, "el2")) {
         return .{ .text = hyp_el2.formatStatus(out) };
     }

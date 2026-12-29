@@ -59,14 +59,59 @@ pub fn build(b: *std.Build) void {
     const rtos_rapp = addRappApp(b, rpi2_target, optimize, "posix_rtos", "apps/posix_rtos.zig");
     const child_rapp = addRappApp(b, rpi2_target, optimize, "posix_child", "apps/posix_child.zig");
     const cert_rapp = addRappApp(b, rpi2_target, optimize, "rtos_cert", "apps/rtos_cert.zig");
+    const ada_hello_rapp = addAdaRappApp(b, rpi2_target, optimize, "ada_hello", "apps/ada_hello.adb", "Ada 2012 Hello");
+    const ada_nav_rapp = addAdaRappApp(b, rpi2_target, optimize, "ada_nav", "apps/ada_nav.adb", "Ada Tandem Nav");
     const stress_rapp = addRappApp(b, rpi2_target, optimize, "smp_stress", "apps/smp_stress.zig");
     const exploit_rapp = addRappApp(b, rpi2_target, optimize, "rogue_exploit", "apps/rogue_exploit.zig");
     b.getInstallStep().dependOn(&b.addInstallBinFile(hello_rapp, "posix_hello.rapp").step);
     b.getInstallStep().dependOn(&b.addInstallBinFile(rtos_rapp, "posix_rtos.rapp").step);
     b.getInstallStep().dependOn(&b.addInstallBinFile(child_rapp, "posix_child.rapp").step);
     b.getInstallStep().dependOn(&b.addInstallBinFile(cert_rapp, "rtos_cert.rapp").step);
+    b.getInstallStep().dependOn(&b.addInstallBinFile(ada_hello_rapp, "ada_hello.rapp").step);
+    b.getInstallStep().dependOn(&b.addInstallBinFile(ada_nav_rapp, "ada_nav.rapp").step);
     b.getInstallStep().dependOn(&b.addInstallBinFile(stress_rapp, "smp_stress.rapp").step);
     b.getInstallStep().dependOn(&b.addInstallBinFile(exploit_rapp, "rogue_exploit.rapp").step);
+}
+
+fn addAdaRappApp(
+    b: *std.Build,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+    name: []const u8,
+    ada_src: []const u8,
+    desc: []const u8,
+) std.Build.LazyPath {
+    const adac = b.addSystemCommand(&.{"python3"});
+    adac.addFileArg(b.path("tools/adac.py"));
+    adac.addFileArg(b.path(ada_src));
+    adac.addArg("-o");
+    const zig_out = adac.addOutputFileArg(b.fmt("{s}.zig", .{name}));
+    adac.addArgs(&.{ "--name", name, "--desc", desc });
+
+    const mod = b.createModule(.{
+        .root_source_file = zig_out,
+        .target = target,
+        .optimize = optimize,
+        .pic = true,
+        .single_threaded = false,
+        .stack_check = false,
+        .stack_protector = false,
+        .sanitize_c = .off,
+    });
+    mod.addImport("remox_posix", b.createModule(.{
+        .root_source_file = b.path("apps/remox_posix.zig"),
+        .target = target,
+        .optimize = optimize,
+        .pic = true,
+    }));
+    const elf = b.addExecutable(.{
+        .name = b.fmt("{s}.rapp.elf", .{name}),
+        .root_module = mod,
+        .linkage = .static,
+    });
+    elf.setLinkerScript(b.path("apps/rapp.ld"));
+    elf.entry = .{ .symbol_name = "_rapp_entry" };
+    return elf.addObjCopy(.{ .format = .binary }).getOutput();
 }
 
 fn addRappApp(

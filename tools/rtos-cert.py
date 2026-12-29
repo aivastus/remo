@@ -52,24 +52,31 @@ def main():
     before_log = run_cmd(REMO + ["--ip", args.ip, "log"]).stdout
     before_count = before_log.count("[RTOS-CERT] DONE")
 
-    # Install standalone split-W^X PL0 test binaries
+    # Install standalone split-W^X PL0 test binaries (POSIX + Ada 2012 + Tandem!)
     run_cmd(REMO + ["--ip", args.ip, "install", str(ROOT / "zig-out/bin/posix_child.rapp")])
     run_cmd(REMO + ["--ip", args.ip, "install", str(ROOT / "zig-out/bin/rtos_cert.rapp")])
+    run_cmd(REMO + ["--ip", args.ip, "install", str(ROOT / "zig-out/bin/ada_hello.rapp")])
+    run_cmd(REMO + ["--ip", args.ip, "install", str(ROOT / "zig-out/bin/ada_nav.rapp")])
+    run_cmd(REMO + ["--ip", args.ip, "run", "ada_hello"])
     run_cmd(REMO + ["--ip", args.ip, "run", "rtos_cert"])
 
     deadline = time.monotonic() + 15.0
     cert_lines = []
+    ada_lines = []
     while time.monotonic() < deadline:
         time.sleep(0.4)
         log = run_cmd(REMO + ["--ip", args.ip, "log"]).stdout
         if log.count("[RTOS-CERT] DONE") > before_count:
             all_cert = [ln for ln in log.splitlines() if "[RTOS-CERT]" in ln]
             cert_lines = all_cert[-4:]
+            ada_lines = [ln for ln in log.splitlines() if "[ADA-2012]" in ln][-3:]
             break
     else:
         raise SystemExit("FAIL: rtos_cert timed out waiting for completion!")
 
     print("\n--- PL0 Isolated Sandbox Results ---")
+    for ln in ada_lines:
+        print(" ", ln)
     for ln in cert_lines:
         print(" ", ln)
 
@@ -77,18 +84,35 @@ def main():
     if args.quantum > 0 and args.quantum != 10:
         run_cmd(REMO + ["--ip", args.ip, "tune", "quantum_ms", "10"])
 
-    # Run Foundation + Four Seasons + Hardware Integrity Checks
+    # Run Foundation + Four Seasons + Tandem Dual-Core Lockstep + Hardware Integrity Checks
     hyp_test = ssh_cmd(args.ip, "hyp-test")
     s2_test = ssh_cmd(args.ip, "s2-test")
     quorum = ssh_cmd(args.ip, "quorum")
+    tandem_vote = ssh_cmd(args.ip, "tandem vote")
+    tandem_fault = ssh_cmd(args.ip, "tandem fault")
+    tandem_upgrade = ssh_cmd(args.ip, "tandem upgrade")
     hw = run_cmd([sys.executable, str(ROOT / "tools/fs3.py"), "--ip", args.ip, "hardware"]).stdout
 
     hyp_ok = "ALL 7/7 REAL SILICON EL2 PROOFS PASSED!" in hyp_test
     s2_ok = "ALL 6/6 ARMv7 LPAE STAGE-2 HARDWARE WALLS VERIFIED!" in s2_test
     quorum_ok = "4/4 UNANIMOUS" in quorum
-    posix_ok = any("POSIX_OPTS=24/24" in ln for ln in cert_lines) and any("DONE status=CERTIFIED" in ln for ln in cert_lines)
+    ada_ok = any("[ADA-2012] Hello from Ada/SPARK" in ln for ln in ada_lines)
+    tandem_vote_ok = "2/2 LOCKSTEP UNANIMOUS (PASS!)" in tandem_vote
+    tandem_fault_ok = "BYZANTINE-FAULT-CAUGHT (PASS!)" in tandem_fault
+    tandem_up_ok = "2/2 VERIFIED BOTH DIRECTIONS" in tandem_upgrade
+    posix_ok = any("POSIX_OPTS=25/25" in ln for ln in cert_lines) and any("DONE status=CERTIFIED" in ln for ln in cert_lines)
+
+    print("\n--- Tandem NonStop & Ada 2012 Avionics Voting ---")
+    for txt in (tandem_vote, tandem_fault, tandem_upgrade):
+        for ln in txt.splitlines():
+            if ln.strip():
+                print(" ", ln)
 
     print("\n--- Foundation & Four Seasons Verification ---")
+    print(f"  Ada 2012 PL0 Hello        : {'PASS' if ada_ok else 'FAIL'}")
+    print(f"  Tandem 2/2 Lockstep Vote  : {'PASS' if tandem_vote_ok else 'FAIL'}")
+    print(f"  Tandem Byzantine Fault    : {'PASS' if tandem_fault_ok else 'FAIL'}")
+    print(f"  Tandem Hitless Upgrade    : {'PASS' if tandem_up_ok else 'FAIL'}")
     print(f"  EL2 HYP Proofs (hyp-test) : {'PASS (7/7)' if hyp_ok else 'FAIL'}")
     print(f"  Stage-2 Walls (s2-test)   : {'PASS (6/6)' if s2_ok else 'FAIL'}")
     print(f"  Four Seasons Quorum       : {'PASS (4/4 UNANIMOUS)' if quorum_ok else 'FAIL'}")
@@ -96,7 +120,7 @@ def main():
         if any(k in ln for k in ("Hyp=", "V3D ", "HLS AAC", "USB HID")):
             print(" ", ln)
 
-    overall = posix_ok and hyp_ok and s2_ok and quorum_ok
+    overall = posix_ok and ada_ok and tandem_vote_ok and tandem_fault_ok and tandem_up_ok and hyp_ok and s2_ok and quorum_ok
     print(f"\n=== OVERALL CERTIFICATION VERDICT: {'CERTIFIED PASS!' if overall else 'FAILED'} ===")
     if not overall:
         raise SystemExit(1)

@@ -66,6 +66,7 @@ pub const SYS_PULSE_SEND: u32 = 351;
 pub const SYS_PI_MUTEX: u32 = 352;
 pub const SYS_POSIX_SPAWN: u32 = 353;
 pub const SYS_SHM_OPEN: u32 = 354;
+pub const SYS_TANDEM_VOTE: u32 = 355;
 
 pub const O_CREAT: u32 = 0x40;
 pub const PROT_READ: u32 = 1;
@@ -311,6 +312,17 @@ pub inline fn munmap(addr: u32, len: u32) i32 {
           [a0] "{r0}" (addr),
           [a1] "{r1}" (len),
           [a2] "{r2}" (@as(u32, 0)),
+        : .{ .r3 = true, .r12 = true, .lr = true, .memory = true }
+    );
+}
+
+pub inline fn tandem_vote(seq: u32, words: []const i32) i32 {
+    return asm volatile ("svc #0"
+        : [ret] "={r0}" (-> i32),
+        : [n] "{r7}" (SYS_TANDEM_VOTE),
+          [a0] "{r0}" (seq),
+          [a1] "{r1}" (@intFromPtr(words.ptr)),
+          [a2] "{r2}" (words.len),
         : .{ .r3 = true, .r12 = true, .lr = true, .memory = true }
     );
 }

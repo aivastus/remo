@@ -214,6 +214,14 @@ fn launchWithBudget(slot: usize, arg: usize, bind: ?*const fn (u32) void, budget
 }
 
 pub fn launchWithBudgetParent(slot: usize, arg: usize, bind: ?*const fn (u32) void, budget_us: u64, parent_pid: u32) u32 {
+    return launchEx(slot, arg, bind, budget_us, parent_pid, -1, parent_pid != 0);
+}
+
+pub fn launchTandemReplica(slot: usize, arg: usize, pinned_core: i8, budget_us: u64) u32 {
+    return launchEx(slot, arg, null, budget_us, 0, pinned_core, true);
+}
+
+fn launchEx(slot: usize, arg: usize, bind: ?*const fn (u32) void, budget_us: u64, parent_pid: u32, pinned_core: i8, allow_concurrent: bool) u32 {
     const flags = app_lock.lockIrqSave();
     defer app_lock.unlockIrqRestore(flags);
     if (slot >= MAX_APPS or !apps[slot].used) return 0;
@@ -226,36 +234,37 @@ pub fn launchWithBudgetParent(slot: usize, arg: usize, bind: ?*const fn (u32) vo
     }
     const eff_budget = foundation.probationBudgetUs(name, budget_us);
     const dom: u8 = @intCast(slot + 1);
-    const pid = sched.spawnBoundEx(name, apps[slot].entry_addr, apps[slot].base_addr, dom, arg, eff_budget, img_crc, parent_pid, bind);
-    if (pid != 0) {
-        log_mod.logFmt("Spawned RAPP '{s}' as PID {d} (ppid={d}) [ARMv7 USR/Domain {d} @ 0x{X:0>8}]", .{
-            name, pid, parent_pid, dom, apps[slot].base_addr,
+    const pid = sched.spawnBoundPinned(name, apps[slot].entry_addr, apps[slot].base_addr, dom, arg, eff_budget, img_crc, parent_pid, pinned_core, allow_concurrent, bind);
+    if (pid != 0 and parent_pid == 0) {
+        log_mod.logFmt("Spawned RAPP '{s}' as PID {d} (ppid={d} cpu={d}) [ARMv7 USR/Domain {d} @ 0x{X:0>8}]", .{
+            name, pid, parent_pid, pinned_core, dom, apps[slot].base_addr,
         });
     }
     return pid;
 }
 
-/// POSIX `posix_spawn` backend: resolves an installed RAM app by name or loads a `.rapp` from REMOXFS v3,
-/// enforces Sin City banlist + probation budget, and launches in an isolated split-W^X Domain!
-pub fn spawnForParent(query: []const u8, arg: usize, budget_us: u64, parent_pid: u32) u32 {
-    if (!hw.IS_ARMV7 or query.len == 0) return 0;
-    // 1. Try already-installed RAM app slot first (zero SD I/O!)
+/// Resolve an installed RAM app slot by name (or load from REMOXFS v3 if not yet installed).
+pub fn ensureInstalled(query: []const u8) ?usize {
+    if (!hw.IS_ARMV7 or query.len == 0) return null;
     for (&apps, 0..) |*a, idx| {
-        if (a.used and std.mem.eql(u8, a.nameSlice(), query)) {
-            return launchWithBudgetParent(idx, arg, null, budget_us, parent_pid);
-        }
+        if (a.used and std.mem.eql(u8, a.nameSlice(), query)) return idx;
     }
-    // 2. Try loading from REMOXFS v3 (`query` or `bin/<query>.rapp`)
     const disk = stageSlice(MAX_APP_SIZE);
     var path_buf: [64]u8 = undefined;
     const rel = std.mem.trim(u8, query, "/");
     var size_opt = @import("remoxfs.zig").readFile(rel, disk);
     if (size_opt == null) {
-        const alt = std.fmt.bufPrint(&path_buf, "bin/{s}.rapp", .{rel}) catch return 0;
+        const alt = std.fmt.bufPrint(&path_buf, "bin/{s}.rapp", .{rel}) catch return null;
         size_opt = @import("remoxfs.zig").readFile(alt, disk);
     }
-    const sz = size_opt orelse return 0;
-    const slot = installFromBytes(disk[0..sz]) orelse return 0;
+    const sz = size_opt orelse return null;
+    return installFromBytes(disk[0..sz]);
+}
+
+/// POSIX `posix_spawn` backend: resolves an installed RAM app by name or loads a `.rapp` from REMOXFS v3,
+/// enforces Sin City banlist + probation budget, and launches in an isolated split-W^X Domain!
+pub fn spawnForParent(query: []const u8, arg: usize, budget_us: u64, parent_pid: u32) u32 {
+    const slot = ensureInstalled(query) orelse return 0;
     return launchWithBudgetParent(slot, arg, null, budget_us, parent_pid);
 }
 

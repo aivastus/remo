@@ -13,6 +13,11 @@ pub fn panic(_: []const u8, _: ?*std.builtin.StackTrace, _: ?usize) noreturn {
 }
 
 export fn _rapp_entry(arg: usize) linksection(".text.entry") callconv(.c) void {
+    // Fork-bomb stress mode: stay alive briefly (80 ms) so rapid parent spawn bursts hit MAX_USER_PROCS!
+    if ((arg & 0xFFFF_0000) == 0xB0AB_0000) {
+        posix.usleep(80_000);
+        posix.exit(42);
+    }
     const fd = posix.shm_open("/demo_shm", posix.O_RDWR);
     if (fd < 3) posix.exit(10);
     const raw_addr = posix.mmap_shm(fd, 4096, posix.PROT_READ | posix.PROT_WRITE);

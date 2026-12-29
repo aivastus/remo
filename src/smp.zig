@@ -142,6 +142,25 @@ pub fn initCoreTimer(cid: u32) void {
 }
 
 pub var input_period: u32 = 0;
+
+/// Program THIS core's ARM Generic Physical Timer (`CNTP_TVAL`) for an exact microsecond one-shot
+/// wakeup (`delta_us`), clamped cleanly to `[10 us .. quantum_ms]` (tickless hard-RT scheduling!).
+pub inline fn armCoreTimerUs(cid: u32, delta_us: u32) void {
+    if (!hw.IS_ARMV7) return;
+    const hz: u64 = if (timer_freq_hz != 0) timer_freq_hz else 19_200_000;
+    const req_ticks: u64 = (@as(u64, delta_us) * hz) / 1_000_000;
+    var ticks: u32 = @intCast(@min(req_ticks, @as(u64, quantum_ticks)));
+    const input_ticks = @atomicLoad(u32, &input_period, .acquire);
+    if (input_ticks != 0 and cid == 1) ticks = @min(ticks, input_ticks);
+    // Floor at ~10 us (200 ticks @ 19.2 MHz) to prevent zero-countdown IRQ storms.
+    const min_ticks: u32 = @intCast(@max((hz * 10) / 1_000_000, 128));
+    if (ticks < min_ticks) ticks = min_ticks;
+    asm volatile ("mcr p15, 0, %[t], c14, c2, 0"
+        :
+        : [t] "r" (ticks),
+        : .{ .memory = true });
+}
+
 pub inline fn rearmCoreTimer() void {
     if (!hw.IS_ARMV7) return;
     const input_ticks = @atomicLoad(u32, &input_period, .acquire);

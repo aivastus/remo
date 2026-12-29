@@ -228,6 +228,7 @@ pub const SYS_PULSE_SEND: u32 = 351;
 pub const SYS_PI_MUTEX: u32 = 352;
 pub const SYS_POSIX_SPAWN: u32 = 353;
 pub const SYS_SHM_OPEN: u32 = 354;
+pub const SYS_TANDEM_VOTE: u32 = 355;
 
 // POSIX-callable wrappers (invoke real ARM `svc #0` on ARMv7!)
 pub fn posixWrite(fd: u32, buf: []const u8) i32 {
@@ -321,9 +322,10 @@ fn core1ComputeMain(_: usize) callconv(.c) void {
         if (core1_geom_pump) |pump_fn| {
             pump_fn();
         }
-        if (@atomicLoad(u32, &@import("vchiq.zig").v3d_running, .acquire) != 0) {
-            hw.delayUs(400);
-        } else asm volatile ("wfi" ::: .{ .memory = true });
+        // Sleep via tickless one-shot CNTP timer instead of blocking Core 1 in `wfi`!
+        // Lets PL0 real-time tasks yield in ~1 us and wakes `os1-3d-geom` deterministically.
+        const period_us: u64 = if (@atomicLoad(u32, &@import("vchiq.zig").v3d_running, .acquire) != 0) 400 else 4000;
+        sleepUntilUs(1, hw.nowUs() + period_us);
     }
 }
 
@@ -341,7 +343,8 @@ fn kworkerMain(_: usize) callconv(.c) void {
         }
         // Run any queued background SD card CoW flash on Core 2 (zero freeze on Core 0 UI/mouse/network!)
         fat32.core2VaultPump(core2_audio_pump);
-        hw.delayMs(4); // 250 Hz audio DMA top-up on dedicated Core 2 -> zero music jamming!
+        // Priority-1 250 Hz tickless sleep: preempts any PL0 load/fork-bomb while freeing Core 2 for Tandem!
+        sleepUntilUs(2, hw.nowUs() + 4000);
     }
 }
 
@@ -448,11 +451,39 @@ pub fn spawnBoundWithCrc(name: []const u8, entry_addr: usize, sandbox_base: usiz
     return spawnBoundEx(name, entry_addr, sandbox_base, domain_id, arg, wcet_budget_us, image_crc32, 0, bind);
 }
 
+pub const MAX_USER_PROCS: usize = 6; // Hard fork-bomb cap: always reserves >= 3 PCB slots for system/Tandem!
+
 pub fn spawnBoundEx(name: []const u8, entry_addr: usize, sandbox_base: usize, domain_id: u8, arg: usize, wcet_budget_us: u64, image_crc32: u32, parent_pid: u32, bind: ?*const fn (u32) void) u32 {
+    return spawnBoundPinned(name, entry_addr, sandbox_base, domain_id, arg, wcet_budget_us, image_crc32, parent_pid, -1, false, bind);
+}
+
+pub fn spawnBoundPinned(
+    name: []const u8,
+    entry_addr: usize,
+    sandbox_base: usize,
+    domain_id: u8,
+    arg: usize,
+    wcet_budget_us: u64,
+    image_crc32: u32,
+    parent_pid: u32,
+    pinned_core: i8,
+    allow_concurrent: bool,
+    bind: ?*const fn (u32) void,
+) u32 {
     const flags = sched_lock.lockIrqSave();
     defer sched_lock.unlockIrqRestore(flags);
 
-    if (sandboxBusyLocked(sandbox_base)) return 0;
+    if (!allow_concurrent and sandboxBusyLocked(sandbox_base)) return 0;
+
+    // Fork-bomb immunity: enforce hard cap on active non-kernel user processes!
+    var active_user: usize = 0;
+    for (4..MAX_PROCS) |k| {
+        if (!procs[k].is_kernel and (procs[k].state == .ready or procs[k].state == .running or procs[k].state == .sleeping)) {
+            active_user += 1;
+        }
+    }
+    if (active_user >= MAX_USER_PROCS) return 0;
+
     var slot: ?usize = null;
     var i: usize = 4;
     while (i < MAX_PROCS) : (i += 1) {
@@ -474,16 +505,18 @@ pub fn spawnBoundEx(name: []const u8, entry_addr: usize, sandbox_base: usize, do
     const pid = next_pid;
     next_pid +%= 1;
 
-    // User stack sits at top of page 254 (RW+XN); page 255 holds the immutable RX exit trampoline!
+    // Per-PCB isolated 16 KiB user stack inside RW+XN pages (zero collision for Tandem / concurrent spawn!);
+    // page 255 holds the immutable RX exit trampoline!
     const user_tramp: usize = sandbox_base + 0x000F_FFE0;
-    const user_sp: usize = sandbox_base + 0x000F_EFF0;
+    const user_sp: usize = sandbox_base + 0x000F_EFF0 - ((s - 4) * 0x4000);
 
+    const init_prio: u8 = if (pinned_core >= 1) 1 else 2;
     procs[s] = .{
         .pid = pid,
         .parent_pid = parent_pid,
         .state = .ready,
-        .priority = 2,
-        .core_affinity = -1,
+        .priority = init_prio,
+        .core_affinity = pinned_core,
         .running_core = 255,
         .is_kernel = false,
         .domain_id = domain_id,
@@ -540,19 +573,25 @@ fn banishToSinCityLocked(
         }
     }
 
-    // Disarm execute permissions (RW+XN) in Stage-2 before wiping the criminal's sandbox!
+    // Disarm execute permissions (RW+XN) in Stage-2 and wipe criminal's sandbox (or stack slice if shared)!
     mmu.setDacr(mmu.DACR_KERNEL);
     var wiped: u32 = 0;
     if (sbase >= 0x0600_0000 and sbase < 0x0680_0000) {
-        const hyp_el2 = @import("hyp_el2.zig");
-        if (hyp_el2.isStage2Active()) {
-            const app_slot: u32 = @intCast((sbase - 0x0600_0000) >> 20);
-            _ = hyp_el2.setAppPermissions(app_slot, 0);
-        }
         const sptr: [*]u8 = @ptrFromInt(sbase);
-        @memset(sptr[0 .. 64 * 1024], 0);
-        @memset(sptr[1024 * 1024 - 64 * 1024 .. 1024 * 1024], 0);
-        wiped = 128 * 1024;
+        if (!sandboxBusyLocked(sbase)) {
+            const hyp_el2 = @import("hyp_el2.zig");
+            if (hyp_el2.isStage2Active()) {
+                const app_slot: u32 = @intCast((sbase - 0x0600_0000) >> 20);
+                _ = hyp_el2.setAppPermissions(app_slot, 0);
+            }
+            @memset(sptr[0 .. 64 * 1024], 0);
+            @memset(sptr[1024 * 1024 - 64 * 1024 .. 1024 * 1024], 0);
+            wiped = 128 * 1024;
+        } else if (slot >= 4) {
+            const stack_top = 0x000F_F000 - ((slot - 4) * 0x4000);
+            @memset(sptr[stack_top - 0x4000 .. stack_top], 0);
+            wiped = 16 * 1024;
+        }
     }
     hw.dsb();
 
@@ -685,9 +724,23 @@ pub fn spawn(name: []const u8, entry: ProcFn, arg: usize, priority: u8, affinity
 pub fn startSystemDaemons() void {
     if (!hw.IS_ARMV7) return;
     _ = spawn("os1-3d-geom", core1ComputeMain, 0, 2, 1, true);
-    _ = spawn("os2-audio", kworkerMain, 0, 2, 2, true);
+    // Priority 1 so 44.1 kHz HDMI audio DMA always preempts user apps & fork bombs with 0 glitch!
+    _ = spawn("os2-audio", kworkerMain, 0, 1, 2, true);
     // Dedicated OS-3 Immortal Debugger & Live Video Streamer pinned EXCLUSIVELY to Core 3!
     _ = spawn("os3-dbg-vid", multikernel.core3ImmortalDebuggerMain, 0, 0, 3, true);
+}
+
+/// Check whether a PID is still live (ready, running, or sleeping).
+pub fn isPidAlive(pid: u32) bool {
+    if (pid == 0) return false;
+    const flags = sched_lock.lockIrqSave();
+    defer sched_lock.unlockIrqRestore(flags);
+    for (1..MAX_PROCS) |i| {
+        if (procs[i].pid == pid and (procs[i].state == .ready or procs[i].state == .running or procs[i].state == .sleeping)) {
+            return true;
+        }
+    }
+    return false;
 }
 
 /// Terminate a user/background process by PID (cannot kill PID 0 or PID 1!).
@@ -839,9 +892,46 @@ fn retireSliceLocked(cid: u32, cur_slot: usize, cur_sp: usize, now_us: u64, dt_u
     }
 }
 
+/// Wake all sleeping processes whose microsecond deadline has arrived.
+fn wakeExpiredSleepersLocked(now_us: u64) void {
+    var i: usize = 4;
+    while (i < MAX_PROCS) : (i += 1) {
+        if (procs[i].state == .sleeping and pi_table.waiting_on[i] < 0 and procs[i].wake_us != 0 and now_us >= procs[i].wake_us) {
+            procs[i].wake_us = 0;
+            procs[i].state = .ready;
+        }
+    }
+}
+
+/// Program tickless one-shot `CNTP_TVAL` on worker cores (1, 2) for the earliest upcoming sleeper
+/// or throttled periodic-partition wakeup, bounded above by `quantum_ms`.
+fn rearmTicklessTimerLocked(cid: u32, now_us: u64) void {
+    if (cid != 1 and cid != 2) return;
+    const max_us: u32 = smp.quantum_ms * 1000;
+    var best_us: u32 = max_us;
+    var i: usize = 4;
+    while (i < MAX_PROCS) : (i += 1) {
+        const p = &procs[i];
+        if (p.core_affinity >= 0 and @as(u32, @intCast(p.core_affinity)) != cid) continue;
+        if (p.state == .sleeping and pi_table.waiting_on[i] < 0 and p.wake_us != 0) {
+            if (p.wake_us <= now_us) {
+                best_us = 10;
+                break;
+            }
+            const rem: u32 = @intCast(@min(p.wake_us - now_us, @as(u64, max_us)));
+            if (rem < best_us) best_us = rem;
+        } else if (p.state == .ready and p.part.enabled and p.part.isThrottled(now_us)) {
+            const win_end = p.part.window_start_us + p.part.period_us;
+            const rem: u32 = if (win_end <= now_us) 10 else @intCast(@min(win_end - now_us, @as(u64, max_us)));
+            if (rem < best_us) best_us = rem;
+        }
+    }
+    smp.armCoreTimerUs(cid, best_us);
+}
+
 /// Preemptive Timer IRQ Scheduler Entry (called from `remox_irq_entry` in start_v7.S!).
 export fn remoxIrqPreempt(cid: u32, cur_sp: usize) callconv(.c) usize {
-    // 1. Re-arm THIS core's ARM Generic Physical Timer using Xkernel live quantum!
+    // 1. Re-arm THIS core's ARM Generic Physical Timer (refined to tickless one-shot below for Cores 1/2!)
     smp.rearmCoreTimer();
 
     if (cid >= 4 or !initialized) return cur_sp;
@@ -886,15 +976,8 @@ export fn remoxIrqPreempt(cid: u32, cur_sp: usize) callconv(.c) usize {
             }
         }
     }
-    if (cid == 0 or cid == 1) {
-        var i: usize = 4;
-        while (i < MAX_PROCS) : (i += 1) {
-            if (cid == 1 and procs[i].core_affinity != 1) continue;
-            if (procs[i].state == .sleeping and pi_table.waiting_on[i] < 0 and procs[i].wake_us != 0 and now_us >= procs[i].wake_us) {
-                procs[i].wake_us = 0;
-                procs[i].state = .ready;
-            }
-        }
+    if (cid <= 2) {
+        wakeExpiredSleepersLocked(now_us);
     }
 
     const cs = &core_stats[cid];
@@ -923,6 +1006,7 @@ export fn remoxIrqPreempt(cid: u32, cur_sp: usize) callconv(.c) usize {
         recordTraceLocked(now_us, cid, 0, from_pid, procs[next_slot].pid);
     }
     applyProcDacr(next_slot);
+    rearmTicklessTimerLocked(cid, hw.nowUs());
     return procs[next_slot].sp;
 }
 
@@ -933,6 +1017,8 @@ export fn remoxYieldSwitch(cid: u32, cur_sp: usize) callconv(.c) usize {
     const now_us = hw.nowUs();
     sched_lock.lock();
     defer sched_lock.unlock();
+
+    if (cid <= 2) wakeExpiredSleepersLocked(now_us);
 
     const dt_us = accountBlinkLocked(cid, now_us);
 
@@ -951,6 +1037,7 @@ export fn remoxYieldSwitch(cid: u32, cur_sp: usize) callconv(.c) usize {
         recordTraceLocked(now_us, cid, 1, from_pid, procs[next_slot].pid);
     }
     applyProcDacr(next_slot);
+    rearmTicklessTimerLocked(cid, hw.nowUs());
     return procs[next_slot].sp;
 }
 
@@ -1537,9 +1624,24 @@ export fn remoxSvcDispatch(nr: u32, a0: u32, a1: u32, a2: u32) callconv(.c) i32 
             if ((p.caps & posix_vfs.CAP_SPAWN) == 0) return posix_vfs.EPERM;
             var name_buf: [64]u8 = undefined;
             const query = readUserCstr(p, a0, &name_buf) orelse return posix_vfs.EFAULT;
-            const child_pid = @import("app_loader.zig").spawnForParent(query, a1, a2, p.pid);
-            if (child_pid == 0) return posix_vfs.ENOENT;
+            const app_loader = @import("app_loader.zig");
+            const app_slot = app_loader.ensureInstalled(query) orelse return posix_vfs.ENOENT;
+            const child_pid = app_loader.launchWithBudgetParent(app_slot, a1, null, a2, p.pid);
+            if (child_pid == 0) return posix_vfs.EAGAIN;
             return @intCast(child_pid);
+        },
+        SYS_TANDEM_VOTE => {
+            // tandem_vote(seq, words_ptr, word_count) -> Dual-Core Lockstep Voter (Core 1 <-> Core 2)!
+            const slot = core_stats[cid].cur_slot;
+            if (slot >= MAX_PROCS) return posix_vfs.EBADF;
+            const p = &procs[slot];
+            const tandem = @import("tandem.zig");
+            if (a2 == 0 or a2 > tandem.MAX_WORDS) return posix_vfs.EINVAL;
+            if (!validateUserBuf(p, a1, a2 * @sizeOf(i32), false)) return posix_vfs.EFAULT;
+            var words: [tandem.MAX_WORDS]i32 = @splat(0);
+            const src: [*]const u8 = @ptrFromInt(a1);
+            @memcpy(std.mem.asBytes(&words)[0 .. a2 * @sizeOf(i32)], src[0 .. a2 * @sizeOf(i32)]);
+            return tandem.submitAndWait(cid, p.pid, a0, words);
         },
         SYS_WAITPID => {
             // waitpid(pid_or_neg1, status_ptr_or_0, options) — WNOHANG = 1
@@ -1574,7 +1676,7 @@ export fn remoxSvcDispatch(nr: u32, a0: u32, a1: u32, a2: u32) callconv(.c) i32 
                 sched_lock.unlockIrqRestore(fl);
                 if (!has_child) return posix_vfs.ENOENT;
                 if (nohang) return 0;
-                sleepUntilUs(cid, hw.nowUs() + 2000);
+                sleepUntilUs(cid, hw.nowUs() + 500);
             }
         },
         SYS_EXIT => {

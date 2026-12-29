@@ -252,6 +252,36 @@ export fn _rapp_entry(_: *const posix.RemoxApi) linksection(".text.entry") callc
     }
     check(&passed, &total, &fail_mask, spawn_ok);
 
+    // 25. Fork-Bomb Immunity: spam 12 rapid posix_spawn calls, verify hard EAGAIN (-11) cap,
+    //     reap all spawned children cleanly, and confirm full slot recovery afterwards!
+    const fb_shm = posix.shm_open("/demo_shm", posix.O_RDWR | posix.O_CREAT);
+    var fb_pids: [12]i32 = @splat(0);
+    var fb_spawned: u32 = 0;
+    var fb_eagain: u32 = 0;
+    var fb_k: u32 = 0;
+    while (fb_k < 12) : (fb_k += 1) {
+        const r = posix.posix_spawn("posix_child", 0xB0AB_0000 | fb_k, 500_000);
+        if (r > 0) {
+            fb_pids[fb_spawned] = r;
+            fb_spawned += 1;
+        } else if (r == -11) {
+            fb_eagain += 1;
+        }
+    }
+    var fb_reaped: u32 = 0;
+    for (0..fb_spawned) |idx| {
+        var wst: i32 = 0;
+        if (posix.waitpid(fb_pids[idx], &wst, 0) == fb_pids[idx] and wst == (42 << 8)) {
+            fb_reaped += 1;
+        }
+    }
+    // Verify clean recovery after fork bomb subsides
+    const rec_pid = posix.posix_spawn("posix_child", 999, 500_000);
+    var rec_st: i32 = 0;
+    const rec_ok = (rec_pid > 0 and posix.waitpid(rec_pid, &rec_st, 0) == rec_pid and rec_st == (42 << 8));
+    if (fb_shm >= 3) _ = posix.close(fb_shm);
+    check(&passed, &total, &fail_mask, fb_spawned >= 1 and fb_eagain >= 1 and fb_reaped == fb_spawned and rec_ok);
+
     logLine("[RTOS-CERT] POSIX_OPTS={d}/{d} fail_mask=0x{X:0>8}\n", .{ passed, total, fail_mask });
 
     // ========================================================================
