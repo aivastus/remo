@@ -2074,6 +2074,14 @@ export fn kernelMain(r0: u32, r1: u32, r2: u32, boot_cpsr: u32) callconv(.c) nor
     // MMU + L1/L2 caches are now active — full Normal memory semantics (unaligned/NEON safe!)
     if (hw.IS_ARMV7) services.arm_limit = if (board.arm_mem_base == 0) board.arm_mem_size else 0;
     const hyp_ok = hyp_el2.initFromBootCpsr(boot_cpsr);
+    if (hw.IS_ARMV7 and hyp_ok) {
+        const reinc_fn = @extern(*const fn () callconv(.c) noreturn, .{ .name = "remox_core0_reincarnate" });
+        _ = hyp_el2.latchResurrectEntry(@intFromPtr(reinc_fn));
+        var boot_attest: @import("foundation_abi.zig").AttestReq align(64) = .{
+            .nonce = .{ 0x5245_4D4F, 0x585F_464E, boot_cpsr, 0x0000_0002, 0xA5A5_5A5A, 0x1337_C0DE, 0xDEAD_BEEF, 0xCAFE_BABE },
+        };
+        _ = hyp_el2.callHvcVaultAttest(&boot_attest);
+    }
     const hls_resumed = hls.initFromHandoff();
     log_mod.logFmt("=== REMOX v3.1 - THE FOUNDATION (EL2 HYP={s}, HLS_CONT={s} seq={d}) ===", .{
         if (hyp_ok) "ACTIVE" else "SVC-ONLY",

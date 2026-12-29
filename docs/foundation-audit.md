@@ -43,9 +43,12 @@ The `hardware` command reads state without changing the configured clock or star
 
 ## Protection boundary
 
-* Stage 2 makes kernel text RX, constants read-only, and regular data, stacks, framebuffer and MMIO execute-never. REX switches its 64 KiB arena between writable and executable with a broadcast translation invalidation. The legacy eight 1 MiB app slots still mix writable data and code. Domain-based access control remains in force for PL0. These slots need a split executable layout.
-* Stage 2 seals Hyp stacks and translation tables, and makes votes, Gollum, and the power-manager page read-only to the Matrix. An unexpected Stage 2 abort records the fault and stops that worker. Only the explicit diagnostic probe can skip an expected faulting instruction.
-* These are CPU protections. DMA, trusted firmware, privileged image replacement, physical SD access and the shared kernel image are outside this isolation boundary. There is no authenticated boot chain or general device isolation. Checksums detect accidental corruption.
+* **The Four Seasons (`VMID 1..4`) and strict W^X everywhere:** Each physical core runs in its own Stage-2 world (**Spring** = Core 0 / `VMID 1`, **Summer** = Core 1 / `VMID 2`, **Autumn** = Core 2 / `VMID 3`, **Winter** = Core 3 / `VMID 4`). Stage 2 makes Matrix `.text` `RX`, `.foundation_text` (`HVBAR` + PL2 handlers) **`S2AP=0, XN=1`** (invisible to EL1/EL0), constants read-only, and regular data, stacks, framebuffer and MMIO execute-never. REX switches its 64 KiB arena between writable and executable with a broadcast translation invalidation. The eight 1 MiB `.rapp` slots now use per-page Stage-2 split W^X via `HVC #0xF007` (starting `RW+XN`, sealing installed code + exit trampoline page 255 as `RO+RX` while keeping `.data`/`.bss`/stack `RW+XN`, and disarming execute before Sin City wipes). Domain-based access control remains in force for PL0.
+* **Four Seasons MMIO ownership fences:** `PM_WDOG` (`0x3F10_0000`) is read-only to all four seasons; `RNG` (`0x3F10_4000`), `HVS` (`0x3F40_0000..0x3F40_5FFF`), `PV2` (`0x3F80_7000`), and `V3D` (`0x3FC0_0000`) are owned by Spring (`Core 0`) and fenced read-only to Summer, Autumn, and Winter; `USB` (`0x3F98_0000..0x3F99_FFFF`) is shared by Spring and Summer and fenced read-only to Autumn and Winter.
+* **Zero-cooperation PL2 Core 0 resurrection:** Core 0 latches `remox_core0_reincarnate` once at boot (`HVC #0xF009`). When 3-of-4 PL2 ballots accept a Matrix 0 restart, Core 0's next un-maskable 50 Hz `CNTHP` FIQ rewrites `ELR_hyp`/`SPSR_hyp` directly in PL2, rescuing Core 0 even from `cpsid aif`.
+* **Sealed Key Vault & TOCTOU-free measured service `RX` gate:** PL2 seeds a 256-bit attestation root key inside `S2AP=0` vault memory using BCM HW RNG (with `CNTPCT`/MIDR fallback on QEMU), serves challenge-response HMAC-SHA256 attestations via `HVC #0xF008` without exposing the key, and hashes `.rms` service `.text`+`.rodata` while sealed `RO+XN` before granting `RO+RX` (recorded in the Stage-2 RO `VaultManifest`).
+* Stage 2 seals Hyp stacks and translation tables, and makes votes, `VaultManifest`, Gollum, and the power-manager page read-only to the Matrix. An unexpected Stage 2 abort records the fault and stops that worker. Only the explicit diagnostic probe can skip an expected faulting instruction.
+* These are CPU protections. DMA, trusted firmware, privileged image replacement, physical SD access and the shared kernel image are outside this isolation boundary. There is no authenticated boot chain or general IOMMU device isolation on BCM2836. Checksums detect accidental corruption.
 * The BCM hardware RNG supplies SSH cookies, ephemeral keys and the initial Ed25519 host seed. A failed RNG check disables SSH or rejects the handshake. The seed occupies a private metadata sector on v3, outside ordinary files and snapshots. Its checksum protects against corruption. The card still holds it in plaintext. Without v3, a temporary identity lasts for one boot. Verify the SHA256 fingerprint locally when transitioning from a legacy kernel.
 * SSH client authentication and authenticated REMO-NET commands remain open work. The development shell accepts LAN clients and the UDP control channel can change the running system. Host key rotation alone does not restrict clients. Keep the board off untrusted networks.
 
@@ -69,8 +72,11 @@ A trial with unpaced eight-beat DMA bursts during a V3D frame capture stalled th
 ## Reproduce the checks
 
 ```sh
+zig test src/foundation_abi.zig
+zig test src/foundation_crypto.zig
 zig test src/foundation_policy.zig
-zig build
+zig test src/service_image.zig
+zig build -Dpi2-only=true
 python3 tools/check_hyp.py zig-out/bin/kernel7.elf
 python3 tools/test-hyp.py zig-out/bin/kernel7.elf
 ```

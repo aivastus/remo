@@ -214,3 +214,100 @@ test "a late heartbeat cannot resurrect an expired watchdog lease, even across t
     r = .{};
     try std.testing.expect(!r.update(0, .{ .target = 3, .action = .restart }, false));
 }
+
+// ============================================================================
+// The Four Seasons — Stage-2 Per-Core VMID (1..4) & Hardware MMIO Ownership
+// ============================================================================
+
+/// The Four Seasons: each physical Cortex-A7 core runs inside its own hardware
+/// Stage-2 VMID (1..4) with dedicated peripheral ownership.
+pub const Season = enum(u8) {
+    spring = 1, // Core 0: UI / HVS / V3D / Net
+    summer = 2, // Core 1: 3D Compute / USB HID & Net-RX / PL0 Apps
+    autumn = 3, // Core 2: Audio DSP / REMOXFS Storage
+    winter = 4, // Core 3: Recovery / Live Stream / Quorum Coordinator
+
+    pub fn name(self: Season) []const u8 {
+        return switch (self) {
+            .spring => "SPRING",
+            .summer => "SUMMER",
+            .autumn => "AUTUMN",
+            .winter => "WINTER",
+        };
+    }
+};
+
+/// Map physical core ID (0..3) to its Season (VMID 1..4).
+pub fn coreSeason(cid: usize) Season {
+    return switch (cid & 3) {
+        0 => .spring,
+        1 => .summer,
+        2 => .autumn,
+        else => .winter,
+    };
+}
+
+/// Each physical core receives its own distinct hardware Stage-2 VMID (1..4).
+pub fn coreVmid(cid: usize) u8 {
+    return @intFromEnum(coreSeason(cid));
+}
+
+pub const MmioPerm = enum(u2) {
+    none = 0, // Stage-2 S2AP=0b00 (inaccessible to EL1/EL0)
+    ro = 1, // Stage-2 S2AP=0b01 (read-only telemetry; writes trap to PL2!)
+    rw = 3, // Stage-2 S2AP=0b11 (sole hardware owner!)
+};
+
+/// Hardware-independent MMIO peripheral page policy for BCM2836 offsets (addr - PERIPH_BASE).
+/// - Power Manager / Watchdog (0x100000): PL2-exclusive -> RO on ALL 4 cores!
+/// - Hardware RNG (0x104000): Core 0 / PL2 only -> RO on Cores 1..3!
+/// - HVS Display Scaler (0x400000..0x405FFF): Core 0 owns scanout -> RO on Cores 1..3!
+/// - PixelValve2 (0x807000): Core 0 owns HDMI timing -> RO on Cores 1..3!
+/// - DWC2 USB / LAN9514 (0x980000..0x99FFFF): Cores 0 & 1 own USB/HID/Eth -> RO on Cores 2..3!
+/// - VideoCore IV V3D (0xC00000..0xC00FFF): Core 0 submits GPU control lists -> RO on Cores 1..3!
+pub fn mmioPagePerm(cid: usize, periph_offset: u32) MmioPerm {
+    const page = periph_offset & ~@as(u32, 0xFFF);
+    if (page == 0x0010_0000) return .ro; // PM_BASE (PM_WDOG / PM_RSTC) -> PL2-ONLY!
+    if (page == 0x0010_4000) return if (cid == 0) .rw else .ro; // Hardware RNG
+    if (page >= 0x0040_0000 and page < 0x0040_6000) return if (cid == 0) .rw else .ro; // HVS
+    if (page == 0x0080_7000) return if (cid == 0) .rw else .ro; // PixelValve2
+    if (page >= 0x0098_0000 and page < 0x009A_0000) return if (cid <= 1) .rw else .ro; // DWC2 USB
+    if (page == 0x00C0_0000) return if (cid == 0) .rw else .ro; // V3D 12-QPU GPU
+    return .rw;
+}
+
+/// Validates a PL0 `.rapp` split-W^X page partition inside a 1 MiB (256 x 4 KiB) sandbox slot.
+/// Page 255 is reserved for the immutable RX USR-mode exit trampoline.
+/// `code_pages == 0` unlocks the slot to RW+XN for installation; `1..128` seals `[0..code_pages)` as RX
+/// and `[code_pages..255)` as RW+XN.
+pub fn validAppCodePages(code_pages: u32) bool {
+    return code_pages <= 128; // <= 512 KiB max code, leaving >= 508 KiB RW+XN data/stack + 4 KiB RX trampoline
+}
+
+test "Four Seasons VMIDs and MMIO ownership fences protect watchdog, display, GPU, RNG, and USB" {
+    const t = std.testing;
+    const expected_seasons = [_]Season{ .spring, .summer, .autumn, .winter };
+    for (0..4) |c| {
+        try t.expectEqual(expected_seasons[c], coreSeason(c));
+        try t.expectEqual(@as(u8, @intCast(c + 1)), coreVmid(c));
+        // PM_WDOG is NEVER writable by any PL1 core
+        try t.expectEqual(MmioPerm.ro, mmioPagePerm(c, 0x0010_0000));
+    }
+    // Core 0 owns HVS, PV2, V3D, RNG; Cores 1..3 are fenced RO
+    try t.expectEqual(MmioPerm.rw, mmioPagePerm(0, 0x0040_0000));
+    try t.expectEqual(MmioPerm.ro, mmioPagePerm(1, 0x0040_0000));
+    try t.expectEqual(MmioPerm.ro, mmioPagePerm(2, 0x0080_7000));
+    try t.expectEqual(MmioPerm.ro, mmioPagePerm(3, 0x00C0_0000));
+    try t.expectEqual(MmioPerm.ro, mmioPagePerm(2, 0x0010_4000));
+    // USB is RW for Core 0 & Core 1 (HID/Net workers), RO for Core 2 (Audio) & Core 3 (Recovery/Stream)
+    try t.expectEqual(MmioPerm.rw, mmioPagePerm(0, 0x0098_0000));
+    try t.expectEqual(MmioPerm.rw, mmioPagePerm(1, 0x0098_0000));
+    try t.expectEqual(MmioPerm.ro, mmioPagePerm(2, 0x0098_0000));
+    try t.expectEqual(MmioPerm.ro, mmioPagePerm(3, 0x0098_0000));
+    // App W^X page count limits
+    try t.expect(validAppCodePages(0));
+    try t.expect(validAppCodePages(1));
+    try t.expect(validAppCodePages(128));
+    try t.expect(!validAppCodePages(129));
+    try t.expect(!validAppCodePages(256));
+}

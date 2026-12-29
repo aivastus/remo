@@ -202,7 +202,7 @@ sec_in_svc:
  *           #0xB007 HYP-mode Hotload, #0xB008 Secondary HYP Park)
  *   - 0x1C: Un-maskable CNTHP Hardware Hypervisor Timer FIQ (HCR.FMO=1 -> immune to SVC cpsid aif!)
  * ============================================================================ */
-.section .text
+.section .foundation_text, "ax"
 .global remox_hyp_vectors
 .balign 32
 remox_hyp_vectors:

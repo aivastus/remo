@@ -143,21 +143,36 @@ pub fn installFromBytes(data: []const u8) ?usize {
     }
     const slot = target orelse return null;
 
-    const base_addr = APP_MEM_BASE + slot * APP_SLOT_STRIDE;
+const base_addr = APP_MEM_BASE + slot * APP_SLOT_STRIDE;
     if (sched.sandboxBusy(base_addr)) return null;
+    const hyp_el2 = @import("hyp_el2.zig");
+    // Unlock slot to RW+XN before writing image & exit trampoline (strict split W^X!).
+    if (hyp_el2.isStage2Active()) {
+        if (!hyp_el2.setAppPermissions(@intCast(slot), 0)) return null;
+    }
     const dst: [*]u8 = @ptrFromInt(base_addr);
     @memcpy(dst[0..data.len], data);
     const bss_len: usize = @min(hdr.bss_size, 256 * 1024);
     if (bss_len > 0) {
         @memset(dst[data.len .. data.len + bss_len], 0);
     }
-    // Install 2-instruction USR-mode clean exit trampoline at top of sandbox (mov r7, #1; svc #0)
+    // Install 2-instruction USR-mode clean exit trampoline in dedicated page 255 (mov r7, #1; svc #0)
     const tramp_ptr: [*]u32 = @ptrFromInt(base_addr + 0x000F_FFE0);
     tramp_ptr[0] = 0xE3A0_7001; // mov r7, #SYS_EXIT (1)
     tramp_ptr[1] = 0xEF00_0000; // svc #0
     tramp_ptr[2] = 0xEAFF_FFFE; // b .
     syncCodeCaches(base_addr, data.len + bss_len);
     syncCodeCaches(base_addr + 0x000F_FFE0, 64);
+
+    // Seal [0..code_pages) + trampoline page 255 as RX, and [code_pages..255) as RW+XN in Stage-2!
+    const rx_bytes: usize = if (hdr.load_size != 0 and (hdr.load_size & 0xFFF) == 0 and hdr.load_size <= data.len)
+        hdr.load_size
+    else
+        data.len;
+    const code_pages: u32 = @intCast(@min((rx_bytes + 4095) / 4096, 128));
+    if (hyp_el2.isStage2Active()) {
+        if (!hyp_el2.setAppPermissions(@intCast(slot), @max(code_pages, 1))) return null;
+    }
 
     const prev_ver = if (apps[slot].used) apps[slot].version else 0;
     apps[slot] = .{

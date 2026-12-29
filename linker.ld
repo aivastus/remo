@@ -11,7 +11,17 @@ SECTIONS
         *(.text .text.*)
     }
 
+    /* Resident EL2 Foundation hypervisor code: Stage-2 seals these pages
+       S2AP=0b00, XN=1 so EL1 Matrix can neither read nor jump into PL2 code. */
     . = ALIGN(4096);
+    __foundation_text_start = .;
+    .foundation_text : ALIGN(4096) {
+        KEEP(*(.foundation_text))
+        *(.foundation_text.*)
+    }
+    . = ALIGN(4096);
+    __foundation_text_end = .;
+
     __image_text_end = .;
     .rodata : ALIGN(4096) {
         *(.rodata .rodata.*)

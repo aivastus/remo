@@ -18,7 +18,10 @@ SECTIONS
         *(.rodata .rodata.*)
     }
 
-    .data : ALIGN(16) {
+    /* Page-align writable data so PL2 Stage-2 can enforce strict split W^X
+       (RX code+rodata pages, RW+XN data/bss/stack pages, RX exit trampoline). */
+    . = ALIGN(4096);
+    .data : ALIGN(4096) {
         *(.data .data.*)
     }
 

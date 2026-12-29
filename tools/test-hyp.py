@@ -39,18 +39,45 @@ with tempfile.TemporaryDirectory() as tmp:
 
     if symbols["__hyp_vault_start"] != 0x01000000 or symbols["__gollum_start"] != 0x011ff000:
         raise SystemExit("Foundation warm reload addresses changed")
+    ftext_start = symbols["__foundation_text_start"]
+    ftext_end = symbols["__foundation_text_end"]
+    if ftext_end <= ftext_start or (ftext_end - ftext_start) > 32768:
+        raise SystemExit(f"Unexpected .foundation_text bounds 0x{ftext_start:x}..0x{ftext_end:x}")
     image_end = symbols["__image_ro_end"]
     boundary_blocks = [symbols["__kernel_start"] >> 21, (symbols["__image_text_end"]-1) >> 21,
                        (image_end-1) >> 21]
     data_bank = boundary_blocks.index(image_end >> 21)
+    ftext_bank = boundary_blocks.index(ftext_start >> 21)
     checks = {
         "code": (page("image", symbols["__kernel_start"]), 1, 0),
+        "foundation_code": (page("image", ftext_start, ftext_bank), 0, 1),
         "data": (page("image", image_end, data_bank), 3, 1),
         "jit": (page("jit", symbols["__jit_begin"]), 1, 0),
+        "app0_default_wx": (page("apps", 0x06000000), 3, 1),
         "gollum": (page("vault", symbols["__gollum_start"]), 1, 1),
         "watchdog": (page("peripherals", 0x3f100000), 1, 1),
+        "sec_rng_fence": (page("periph_sec_pm", 0x3f104000), 1, 1),
+        "sec_hvs_fence": (page("periph_sec_hvs", 0x3f400000), 1, 1),
+        "c1_pv2_fence": (page("periph_c1_usb", 0x3f807000), 1, 1),
+        "c1_usb_owner": (page("periph_c1_usb", 0x3f980000), 3, 1),
+        "c23_usb_fence": (page("periph_c23_usb", 0x3f980000), 1, 1),
+        "sec_v3d_fence": (page("periph_sec_v3d", 0x3fc00000), 1, 1),
         "hyp stack": (page("vault", symbols["__hyp_vault_start"]), 0, 1),
     }
+    manifest = symbols["hyp_el2.hyp_manifest"]
+    manifest_fields = [
+        ("abi_version", 8),
+        ("features", 12),
+        ("vmid0", 24),
+        ("vmid1", 28),
+        ("vmid2", 32),
+        ("vmid3", 36),
+        ("resurrect_entry", 40),
+        ("resurrect_latched", 44),
+        ("vault_key_sealed", 56),
+        ("vault_attest_count", 64),
+    ]
+    query += "".join(f"xp /1wx 0x{manifest + off:x}\n" for _, off in manifest_fields)
     query += "".join(f"xp /1gx 0x{addr:x}\n" for addr, _, _ in checks.values())
     with subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as proc:
         try:
@@ -71,9 +98,17 @@ with tempfile.TemporaryDirectory() as tmp:
     if not all(token in log for token in ("mask=0x0F", "4/4 cores ONLINE", "fib(20)=6765")) or not any(
             s in log for s in ("Entered REMO Desktop", "Matrix recovery / install sys/services/desktop.rms")):
         raise SystemExit("Hyp boot failed")
-    if len(values) != len(names) + len(checks) or values[0] != 0x1a or values[1] < 2 or values[2:4] != [4, 0] or values[4] < 2:
+    expected_len = len(names) + len(manifest_fields) + len(checks)
+    if len(values) != expected_len or values[0] != 0x1a or values[1] < 2 or values[2:4] != [4, 0] or values[4] < 2:
         raise SystemExit("PL2 progress check failed")
-    for (name, (_, ap, xn)), desc in zip(checks.items(), values[len(names):]):
+    mvals = dict(zip((k for k, _ in manifest_fields), values[len(names):len(names)+len(manifest_fields)]))
+    print("manifest:", {k: hex(v) for k, v in mvals.items()})
+    if (mvals["abi_version"] != 2 or mvals["features"] != 0xff or
+            [mvals["vmid0"], mvals["vmid1"], mvals["vmid2"], mvals["vmid3"]] != [1, 2, 3, 4] or
+            mvals["resurrect_entry"] != symbols["remox_core0_reincarnate"] or
+            mvals["resurrect_latched"] != 1 or mvals["vault_key_sealed"] != 1 or mvals["vault_attest_count"] < 1):
+        raise SystemExit(f"Foundation VaultManifest check failed: {mvals}")
+    for (name, (_, ap, xn)), desc in zip(checks.items(), values[len(names)+len(manifest_fields):]):
         if desc & 3 != 3 or (desc >> 6) & 3 != ap or (desc >> 54) & 1 != xn:
             raise SystemExit(f"Unexpected {name} descriptor 0x{desc:016x}")
         print(f"{name} S2AP={ap} XN={xn}")

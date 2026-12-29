@@ -91,13 +91,13 @@ fn refresh(role: abi.Role, slot: *Slot, quiesce: ?Quiesce) !void {
         @memset(data[image.data.len..], 0);
     }
     @import("app_loader.zig").syncCodeCaches(role.text(), text.len);
-    if (!hyp.control(switch (role) {
+    if (!hyp.controlMeasured(switch (role) {
         .quickjs => .js_execute,
         .nexus7 => .player_execute,
         .tvcal => .tvcal_execute,
         .scenes => .scenes_execute,
         .desktop => .desktop_execute,
-    })) return error.SealFailed;
+    }, @intCast(image.text.len), @intCast(image.constants.len))) return error.SealFailed;
     slot.* = .{ .active = true, .generation = volume.root.txg, .sector = file.start, .version = file.version, .code_len = image.text.len, .const_len = image.constants.len };
     log.logFmt("Matrix loaded {s} v{d} ({d} B, signature verified)", .{ role.path(), file.version, file.size });
 }

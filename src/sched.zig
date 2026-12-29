@@ -405,9 +405,9 @@ pub fn spawnBound(name: []const u8, entry_addr: usize, sandbox_base: usize, doma
     const pid = next_pid;
     next_pid +%= 1;
 
-    // User stack sits at top of its private 1 MB sandbox, right below the 16-byte exit trampoline!
+    // User stack sits at top of page 254 (RW+XN); page 255 holds the immutable RX exit trampoline!
     const user_tramp: usize = sandbox_base + 0x000F_FFE0;
-    const user_sp: usize = sandbox_base + 0x000F_FFD0;
+    const user_sp: usize = sandbox_base + 0x000F_EFF0;
 
     procs[s] = .{
         .pid = pid,
@@ -455,11 +455,15 @@ fn banishToSinCityLocked(
     p.kill_requested = false;
     p.sp = 0;
 
-    // Wipe the criminal's USR code/data (low 64 KB) + USR stack/trampoline (top 64 KB) in its isolated 1 MB MMU Domain!
-    // (Never zero the live SVC/IRQ stack we are currently executing on; p.sp = 0 seals the kernel context permanently!)
+    // Disarm execute permissions (RW+XN) in Stage-2 before wiping the criminal's sandbox!
     mmu.setDacr(mmu.DACR_KERNEL);
     var wiped: u32 = 0;
     if (sbase >= 0x0600_0000 and sbase < 0x0680_0000) {
+        const hyp_el2 = @import("hyp_el2.zig");
+        if (hyp_el2.isStage2Active()) {
+            const app_slot: u32 = @intCast((sbase - 0x0600_0000) >> 20);
+            _ = hyp_el2.setAppPermissions(app_slot, 0);
+        }
         const sptr: [*]u8 = @ptrFromInt(sbase);
         @memset(sptr[0 .. 64 * 1024], 0);
         @memset(sptr[1024 * 1024 - 64 * 1024 .. 1024 * 1024], 0);

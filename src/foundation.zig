@@ -284,6 +284,11 @@ fn completeIncident(target: ?u2, now_us: u32) policy.Incident {
     if (result == .abstain or result != policy.recommendation(q.target, failed(q.target))) return .{};
     q.action = result;
     if (result == .isolate) @atomicStore(u32, &quarantined[q.target], 1, .release);
+    if (result == .restart and q.target == 0 and hyp_el2.isActive()) {
+        // Zero-cooperation PL2 resurrection: Core 0's next un-maskable CNTHP FIQ
+        // redirects ELR_hyp/SPSR_hyp straight to the latched recovery trampoline!
+        hyp_el2.requestPl2Resurrect(q.id);
+    }
     if (result == .keep and isIsolated(q.target)) {
         @atomicStore(u32, &quarantined[q.target], 0, .release);
         const prev = @atomicLoad(u32, &resurrections[q.target], .monotonic);
@@ -437,7 +442,7 @@ pub fn formatQuorum(out: []u8) []const u8 {
             "  EL2 HYP   : {s} (HVBAR=0x{X:0>8}, HCR=0x{X:0>8}, S2_VTTBR={d}/4, HVC_VOTES={d}, FIQ={d}/{d}/{d}/{d})\n" ++
             "  SUPERVISOR mode=0x{X} ticks/s={d} CNTFRQ={d} watchdog renewals={d}\n" ++
             "  MAILBOXES : 4 x {d}B SWMR Stage-2 RO @ 0x{X:0>8} | SIN_CITY={d}\n" ++
-            "  CORE  ROLE        FRAME_SEQ   AGE_MS  CRC32C      STRIKES  STATE\n",
+            "  CORE  SEASON  ROLE        FRAME_SEQ   AGE_MS  CRC32C      STRIKES  STATE\n",
         .{
             v.label(),
             agree,
@@ -489,8 +494,8 @@ pub fn formatQuorum(out: []u8) []const u8 {
             "LOCKED-OK";
         const line = std.fmt.bufPrint(
             out[pos..],
-            "  C{d}    {s:<11} {d:>9}   {d:>5}ms  0x{X:0>8}  {d}/{d}      {s}\n",
-            .{ c, roles[c], snap.frame_seq, age_ms, snap.crc32c, st, MAX_FAULT_STRIKES, state_str },
+            "  C{d}    {s:<6}  {s:<11} {d:>9}   {d:>5}ms  0x{X:0>8}  {d}/{d}      {s}\n",
+            .{ c, policy.coreSeason(c).name(), roles[c], snap.frame_seq, age_ms, snap.crc32c, st, MAX_FAULT_STRIKES, state_str },
         ) catch break;
         pos += line.len;
     }

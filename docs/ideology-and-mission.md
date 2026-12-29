@@ -135,17 +135,17 @@ REMOX supports **real POSIX interfaces** over ARMv7 EABI `svc #0` so Zig, C, Rus
 
 ---
 
-## 4. The Demoscene Real-Time Contract
+## 4. The Four Seasons — Demoscene Real-Time Contract
 
-Every design decision in REMOX is measured against real Raspberry Pi silicon (BCM2836 Quad-Core Cortex-A7 + 12-QPU VideoCore IV + HVS + BCM DMA):
+Every design decision in REMOX is measured against real Raspberry Pi silicon (BCM2836 Quad-Core Cortex-A7 + 12-QPU VideoCore IV + HVS + BCM DMA). Each physical Cortex-A7 core runs inside its own hardware Stage-2 world (**The Four Seasons**, `VMID 1..4`):
 
-| Execution Unit | Dedicated Role in the Show | Hard Guarantee |
-| :--- | :--- | :--- |
-| **Core 0 (`OS-0`)** | Display leases, HVS scanout & VSync, desktop compositor, TCP/IPv6/SSH/mDNS | Tear-free HVS flip confirmation; never blocked by user apps |
-| **Core 1 (`OS-1`)** | High-priority USB HID cursor & Ethernet RX workers, V3D geometry prep, PL0 `.rapp` sandboxes | Sub-millisecond cursor/input feel; user sandboxes preempted & fenced |
-| **Core 2 (`OS-2`)** | Dedicated 250 Hz HDMI MAI DMA audio mixer (44.1/48 kHz) & storage I/O | Audio never starves even across live demo service swaps |
-| **Core 3 (`OS-3`)** | PL1 recovery worker & live H.264/AAC HLS streamer; PL2 representative coordinates quorum ballots | Independent observation & recovery even if Core 0 hangs |
-| **VideoCore IV (12 QPUs)** | Hardware tile binning & pixel shading (1080p60 / native 4K30) | Bounded GPU watchdog; clean fault recovery on stall |
+| Season / Unit | VMID | Dedicated Role in the Show | Hard Guarantee |
+| :--- | :---: | :--- | :--- |
+| **Spring — Core 0 (`OS-0`)** | `1` | Display leases, HVS scanout & VSync, V3D control lists, desktop compositor, TCP/IPv6/SSH/mDNS | Tear-free HVS flip confirmation; sole owner of HVS/PV2/V3D/RNG MMIO |
+| **Summer — Core 1 (`OS-1`)** | `2` | High-priority USB HID cursor & Ethernet RX workers, V3D geometry prep, PL0 `.rapp` sandboxes | Sub-millisecond cursor/input feel; user sandboxes split W^X & fenced |
+| **Autumn — Core 2 (`OS-2`)** | `3` | Dedicated 250 Hz HDMI MAI DMA audio mixer (44.1/48 kHz) & REMOXFS v3 storage I/O | Audio never starves even across live demo service swaps; USB/Display fenced RO |
+| **Winter — Core 3 (`OS-3`)** | `4` | PL1 recovery worker & live H.264/AAC HLS streamer; PL2 representative coordinates quorum ballots | Independent observation & recovery even if Spring (Core 0) hangs |
+| **VideoCore IV (12 QPUs)** | — | Hardware tile binning & pixel shading (1080p60 / native 4K30) | Bounded GPU watchdog; clean fault recovery on stall |
 
 ### Non-Negotiable Engineering Rules
 
@@ -158,9 +158,15 @@ Every design decision in REMOX is measured against real Raspberry Pi silicon (BC
 
 ## 5. Architecture Ledger: Today vs. Roadmap
 
-### Already Built & Verified on Silicon
+### Already Built & Verified on Silicon & 4-Core QEMU Hyp
 
-- **The Foundation (PL2 Hyp):** 4-core Hyp mode (`0x1A`), Stage-2 W^X sealing kernel text/rodata/vault/`PM_WDOG`, calibrated 50 Hz `CNTHP` supervisor, 3-of-4 PL2 ballots, Gollum flight recorder, hardware RNG, and automated QEMU Hyp + VFP/NEON checks ([foundation-audit.md](foundation-audit.md)).
+- **The Foundation (PL2 Hyp — ABI v2, 9.8 KiB total PL2 footprint):**
+  - **Sealed Foundation Code (`.foundation_text`):** EL2 vectors and hypervisor handlers sit in dedicated 4 KiB-aligned pages (`~6.0 KiB`) sealed **`S2AP=0, XN=1`** in Stage-2—physically unreadable and unexecutable from PL1/PL0.
+  - **The Four Seasons (`VMID 1..4`) & Hardware MMIO Fences:** Each Cortex-A7 core runs inside its own hardware Stage-2 `VTTBR` world (**Spring** `VMID 1`, **Summer** `VMID 2`, **Autumn** `VMID 3`, **Winter** `VMID 4`) with dedicated peripheral ownership (`PM_WDOG` RO on all four; `RNG`, `HVS`, `PV2`, `V3D` RO outside Spring; `USB` RO in Autumn & Winter).
+  - **Zero RWX Anywhere (Strict Split W^X for `.rapp` PL0 Sandboxes):** All 8 × 1 MiB app slots start `RW+XN`; `HVC #0xF007` seals installed code + exit trampoline page 255 as `RO+RX` while keeping `.data`/`.bss`/stack strictly `RW+XN`, and disarms execute before Sin City wipes.
+  - **Zero-Cooperation PL2 Core 0 Resurrection (`HVC #0xF009`):** Write-once latched recovery trampoline; when 3-of-4 PL2 ballots accept a Matrix 0 restart, Core 0's next un-maskable 50 Hz `CNTHP` FIQ redirects `ELR_hyp`/`SPSR_hyp` directly into recovery—even if Core 0 hung with `cpsid aif`.
+  - **Sealed Key Vault & TOCTOU-Free Measured `RX` Gate (`HVC #0xF008` / `HVC #0xF006`):** Pure-u32 GPR-only SHA-256 & HMAC-SHA256 ([foundation_crypto.zig](../src/foundation_crypto.zig)), 256-bit key sealed in `S2AP=0` vault memory (seeded from BCM HW RNG in EL2), challenge-response hardware attestation, and Stage-2 RO SHA-256 measurement of `.rms` services before flipping `.text` to `RX`.
+  - **Versioned Portable Core:** [foundation_abi.zig](../src/foundation_abi.zig), [foundation_policy.zig](../src/foundation_policy.zig), [foundation_crypto.zig](../src/foundation_crypto.zig), [gollum.zig](../src/gollum.zig), and automated 4-core QEMU + VFP/size budget checks ([foundation-audit.md](foundation-audit.md)).
 - **The Matrix & Signed Services:** 525 KB compact Pi 2 kernel, Ed25519-signed `.rms` disk services (`desktop`, `tvcal`, `scenes`, `quickjs`, `nexus7`), `N7STATE1` live frame-preserving service swaps, and LZ4 XOR kernel deltas ([matrix-services.md](matrix-services.md)).
 - **Transactional Storage:** 64-bit [REMOXFS v3](remoxfs3.md) with alternating roots, 256 KiB CRC32 records, resumable uploads, background `fs-scrub`, and `.rpg`/`.prg` packages.
 - **Native 4K & 1080p60 Hardware Graphics:** Direct 12-QPU VideoCore IV driver, tear-free HVS scanout confirmation, native `3840×2160 @ 30 Hz` desktop, `torus4k-live`, and `rgb4k` ([torus4k.md](torus4k.md)).
