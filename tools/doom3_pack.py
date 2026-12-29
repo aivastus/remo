@@ -68,7 +68,7 @@ MARS_CANDIDATES = [
     "dds/guis/assets/cpuserver/mars2.dds",
 ]
 
-# 10 Authentic Doom 3 Sound Effects from pak003.pk4 (max duration in seconds to keep pack ~2 MB)
+# 13 Authentic Doom 3 Sound Effects + Music from pak003.pk4
 SFX_SPECS = [
     ("shotgun",   ["sound/weapons/shotgun/fire/sgfire_01.wav"], 0.85),
     ("plasma",    ["sound/ed/plasma/2plasma_fire1.wav", "sound/weapons/plasmagun/plasma_use_01.wav"], 0.45),
@@ -80,6 +80,9 @@ SFX_SPECS = [
     ("pickup",    ["sound/items/air_cannister/pickup_01.ogg", "sound/items/backpack_pickup.ogg"], 0.55),
     ("step",      ["sound/ed/pinky/metalstep_test21.ogg"], 0.25),
     ("ambient",   ["sound/ambient/burning/loop_flames_01.ogg", "sound/ambient/1shot_eerie_01.wav"], 2.80),
+    ("d3theme",   ["sound/musical/d3theme.ogg"], 16.0),
+    ("menuclick", ["sound/ed/gui/menuclickup.ogg"], 0.35),
+    ("hangar_vo", ["sound/vo/marscity/sec_hangar_primary.ogg", "sound/vo/marscity/comp_announce2.ogg"], 5.5),
 ]
 
 
@@ -209,13 +212,13 @@ def tile_uv_bounds(tex_id: int):
     return u0, v0, span
 
 
-def subdivide_tri_uv(v0, v1, v2, depth=0):
-    """Subdivide large tiled wall triangles up to 2 levels so UV tiling fits cleanly inside an atlas tile."""
+def subdivide_tri_uv(v0, v1, v2, depth=0, max_depth=2):
+    """Subdivide large tiled wall triangles so UV tiling fits cleanly inside an atlas tile."""
     us = (v0[3], v1[3], v2[3])
     vs = (v0[4], v1[4], v2[4])
     du = max(us) - min(us)
     dv = max(vs) - min(vs)
-    if depth >= 2 or (du <= 1.25 and dv <= 1.25):
+    if depth >= max_depth or (du <= 1.35 and dv <= 1.35):
         return [(v0, v1, v2)]
     # Split longest edge in UV space
     e01 = abs(v0[3] - v1[3]) + abs(v0[4] - v1[4])
@@ -235,17 +238,17 @@ def subdivide_tri_uv(v0, v1, v2, depth=0):
 
     if e01 >= e12 and e01 >= e20:
         m = mid(v0, v1)
-        return subdivide_tri_uv(v0, m, v2, depth + 1) + subdivide_tri_uv(m, v1, v2, depth + 1)
+        return subdivide_tri_uv(v0, m, v2, depth + 1, max_depth) + subdivide_tri_uv(m, v1, v2, depth + 1, max_depth)
     elif e12 >= e20:
         m = mid(v1, v2)
-        return subdivide_tri_uv(v0, v1, m, depth + 1) + subdivide_tri_uv(v0, m, v2, depth + 1)
+        return subdivide_tri_uv(v0, v1, m, depth + 1, max_depth) + subdivide_tri_uv(v0, m, v2, depth + 1, max_depth)
     else:
         m = mid(v2, v0)
-        return subdivide_tri_uv(v0, v1, m, depth + 1) + subdivide_tri_uv(m, v1, v2, depth + 1)
+        return subdivide_tri_uv(v0, v1, m, depth + 1, max_depth) + subdivide_tri_uv(m, v1, v2, depth + 1, max_depth)
 
 
-def compile_proc_map(paks, map_rel: str) -> bytes:
-    """Compile authentic id Tech 4 .proc + .map into zero-copy D3MP binary blob for REMOX Pi 2B."""
+def compile_proc_map(paks, map_rel: str, max_subdiv: int = 1, merge_func_static: bool = True) -> bytes:
+    """Compile authentic id Tech 4 .proc + .map into zero-copy D3M3 binary blob (up to 64 areas) for REMOX Pi 2B."""
     _, pname, praw = read_from_paks(paks, [map_rel + ".proc"])
     _, mname, mraw = read_from_paks(paks, [map_rel + ".map"])
     if praw is None or mraw is None:
@@ -255,7 +258,7 @@ def compile_proc_map(paks, map_rel: str) -> bytes:
     mtxt = mraw.decode("latin1")
     SCALE = 0.025  # 40 id units = 1.0 meter
 
-    # 1. Parse interAreaPortals for exact 1-hop & 2-hop PVS bitmasks!
+    # 1. Parse interAreaPortals for exact 1-hop & 2-hop 64-bit PVS bitmasks!
     adj = {}
     iap_m = re.search(r"interAreaPortals\s*\{([\s\S]*?)\n\}", ptxt)
     if iap_m:
@@ -264,9 +267,12 @@ def compile_proc_map(paks, map_rel: str) -> bytes:
             adj.setdefault(a, set()).add(b)
             adj.setdefault(b, set()).add(a)
 
-    # 2a. Parse func_static / brush entity transforms from .map so we can merge all pipes, railings & arches!
+    # 2a. Parse func_static entity transforms from .map (skip func_door so doors stay open & walkable!)
     ent_xforms = {}
     for ent in re.findall(r"// entity \d+\s*\{([\s\S]*?)\n\}", mtxt):
+        cm = re.search(r"\"classname\"\s+\"([^\"]+)\"", ent)
+        if not cm or cm.group(1) != "func_static":
+            continue
         nm = re.search(r"\"name\"\s+\"([^\"]+)\"", ent)
         om = re.search(r"\"origin\"\s+\"([-\d.eE+]+)\s+([-\d.eE+]+)\s+([-\d.eE+]+)\"", ent)
         if not nm or not om:
@@ -286,7 +292,7 @@ def compile_proc_map(paks, map_rel: str) -> bytes:
                 rot = [1, 0, 0, 0, 1, 0, 0, 0, 1]
         ent_xforms[nm.group(1)] = (ox, oy, oz, rot)
 
-    # 2b. Parse _area0 .. _area31 models + transform func_static_* models into their containing _area!
+    # 2b. Parse _area0 .. _area63 models (strip shadowModel sections!) + optional func_static_* detail!
     vert_re = re.compile(
         r"\(\s*([-\d.eE+]+)\s+([-\d.eE+]+)\s+([-\d.eE+]+)\s+([-\d.eE+]+)\s+([-\d.eE+]+)\s+([-\d.eE+]+)\s+([-\d.eE+]+)\s+([-\d.eE+]+)\s*\)"
     )
@@ -295,6 +301,7 @@ def compile_proc_map(paks, map_rel: str) -> bytes:
     )
 
     def parse_model_tris(mb, xform=None):
+        mb = mb.split("\nshadowModel")[0]
         tris_out = []
         for sm in surf_re.finditer(mb):
             mat = sm.group(1)
@@ -326,7 +333,7 @@ def compile_proc_map(paks, map_rel: str) -> bytes:
                 if i0 >= len(raw_verts) or i1 >= len(raw_verts) or i2 >= len(raw_verts):
                     continue
                 va, vb, vc = raw_verts[i0], raw_verts[i1], raw_verts[i2]
-                for sa, sb, sc in subdivide_tri_uv(va, vb, vc, 0):
+                for sa, sb, sc in subdivide_tri_uv(va, vb, vc, 0, max_subdiv):
                     u_min = math.floor(min(sa[3], sb[3], sc[3]))
                     v_min = math.floor(min(sa[4], sb[4], sc[4]))
                     u_span = max(1.0, max(sa[3] - u_min, sb[3] - u_min, sc[3] - u_min))
@@ -356,7 +363,7 @@ def compile_proc_map(paks, map_rel: str) -> bytes:
         mname = mm.group(1)
         if mname.startswith("_area"):
             aid = int(mname[5:])
-            if aid >= 32:
+            if aid >= 64:
                 continue
             tlist = parse_model_tris(mb, None)
             area_geoms[aid] = tlist
@@ -368,29 +375,29 @@ def compile_proc_map(paks, map_rel: str) -> bytes:
         else:
             non_area_models.append((mname, mb))
 
-    # Merge func_static_* models (pipes, arches, catwalk railings, panels) into their containing _area!
     fs_added = 0
-    for mname, mb in non_area_models:
-        xf = ent_xforms.get(mname)
-        if xf is None:
-            continue
-        px, py, pz = xf[0] * SCALE, xf[2] * SCALE, xf[1] * SCALE
-        best_aid = None
-        best_d2 = 1e30
-        for aid, b in area_boxes.items():
-            cx = min(max(px, b[0]), b[3])
-            cy = min(max(py, b[1]), b[4])
-            cz = min(max(pz, b[2]), b[5])
-            d2 = (px - cx) ** 2 + (py - cy) ** 2 + (pz - cz) ** 2
-            if d2 < best_d2:
-                best_d2 = d2
-                best_aid = aid
-        if best_aid is not None:
-            ft = parse_model_tris(mb, xf)
-            if ft:
-                area_geoms[best_aid].extend(ft)
-                fs_added += len(ft)
-    print(f"  merged {fs_added} func_static detail tris (pipes, arches, railings) into {len(area_geoms)} areas")
+    if merge_func_static:
+        for mname, mb in non_area_models:
+            xf = ent_xforms.get(mname)
+            if xf is None:
+                continue
+            px, py, pz = xf[0] * SCALE, xf[2] * SCALE, xf[1] * SCALE
+            best_aid = None
+            best_d2 = 1e30
+            for aid, b in area_boxes.items():
+                cx = min(max(px, b[0]), b[3])
+                cy = min(max(py, b[1]), b[4])
+                cz = min(max(pz, b[2]), b[5])
+                d2 = (px - cx) ** 2 + (py - cy) ** 2 + (pz - cz) ** 2
+                if d2 < best_d2:
+                    best_d2 = d2
+                    best_aid = aid
+            if best_aid is not None:
+                ft = parse_model_tris(mb, xf)
+                if ft:
+                    area_geoms[best_aid].extend(ft)
+                    fs_added += len(ft)
+    print(f"  {map_rel}: merged {fs_added} func_static tris into {len(area_geoms)} areas")
 
     num_areas = (max(area_geoms.keys()) + 1) if area_geoms else 0
     all_verts = []
@@ -434,21 +441,22 @@ def compile_proc_map(paks, map_rel: str) -> bytes:
         if not tlist:
             mn = [0.0, 0.0, 0.0]
             mx = [0.0, 0.0, 0.0]
-        # 1-hop & 2-hop PVS bitmasks
-        n1 = {aid} | {x for x in adj.get(aid, set()) if x < 32}
+        n1 = {aid} | {x for x in adj.get(aid, set()) if x < 64}
         n2 = set(n1)
         for b in list(n1):
-            n2 |= {x for x in adj.get(b, set()) if x < 32}
+            n2 |= {x for x in adj.get(b, set()) if x < 64}
         adj_mask = 0
         for x in n1: adj_mask |= (1 << x)
         pvs_mask = 0
         for x in n2: pvs_mask |= (1 << x)
         area_recs.append((mn[0], mn[1], mn[2], mx[0], mx[1], mx[2], first_tri, len(tlist), pvs_mask, adj_mask))
 
-    # 3. Parse authentic Doom 3 lights & spawn points from .map BEFORE packing vertices so we can pre-bake all 260 lights!
+    # 3. Parse authentic Doom 3 lights & spawn points from .map BEFORE packing vertices so we can pre-bake all lights!
     lights = []
     spawns = []
     player_start = None
+    hangar_start = None
+    recep_start = None
     for ent in re.findall(r"// entity \d+\s*\{([\s\S]*?)\n\}", mtxt):
         cm = re.search(r"\"classname\"\s+\"([^\"]+)\"", ent)
         if not cm:
@@ -468,20 +476,32 @@ def compile_proc_map(paks, map_rel: str) -> bytes:
             else:
                 cr, cg, cb = 0.85, 0.90, 1.0
             lights.append((ox, oy, oz, cr * 1.35, cg * 1.35, cb * 1.35, rad))
-        elif cn in ("info_player_start", "info_player_deathmatch"):
+        elif cn in ("info_player_start", "info_player_deathmatch", "info_player_teleport"):
             am = re.search(r"\"angle\"\s+\"([-\d.eE+]+)\"", ent)
+            nm = re.search(r"\"name\"\s+\"([^\"]+)\"", ent)
+            ename = nm.group(1) if nm else ""
             ang_deg = float(am.group(1)) if am else 0.0
             yaw = math.pi * 0.5 - math.radians(ang_deg)
-            if cn == "info_player_start" and player_start is None:
+            if ename == "info_player_teleport_1":
+                hangar_start = (ox, oy, oz, yaw)
+            elif ename == "info_player_teleport_recep":
+                recep_start = (ox, oy, oz, yaw)
+            elif cn == "info_player_start" and player_start is None:
                 player_start = (ox, oy, oz, yaw)
-            else:
+            elif cn == "info_player_deathmatch":
                 spawns.append((ox, oy, oz, yaw))
 
-    if player_start is None:
+    # For mars_city1, start at the EXACT Dropship Hangar landing spot (`info_player_teleport_1`) and put Reception as spawn[0]!
+    if "mars_city1" in map_rel and hangar_start is not None:
+        if recep_start is not None:
+            spawns.insert(0, recep_start)
+        if player_start is not None:
+            spawns.append(player_start)
+        player_start = hangar_start
+    elif player_start is None:
         player_start = spawns[0] if spawns else (0.0, 0.0, 0.0, 0.0)
 
-    # Pre-bake all 260 authentic Doom 3 .map lights into per-vertex HDR RGB (0..2.0 encoded as u8 / 128)!
-    # Uses spatial grid bucketing so baking 35k vertices x 260 lights finishes in <0.5s!
+    # Pre-bake all authentic Doom 3 .map lights into per-vertex HDR RGB (0..2.0 encoded as u8 / 128)!
     CELL = 8.0
     lgrid = {}
     for lx, ly, lz, lr, lg, lb, rad in lights:
@@ -499,7 +519,6 @@ def compile_proc_map(paks, map_rel: str) -> bytes:
     baked_verts = []
     for vx, vy, vz, vu, vv, nxb, nyb, nzb in all_verts:
         nx, ny, nz = nxb / 127.0, nyb / 127.0, nzb / 127.0
-        # Moody Doom 3 Mars City / Tomiko Reactor steel hemisphere base (never pure black, rich depth!)
         hemi = 0.5 + 0.5 * ny
         ar = 0.14 + 0.10 * hemi
         ag = 0.16 + 0.12 * hemi
@@ -515,7 +534,6 @@ def compile_proc_map(paks, map_rel: str) -> bytes:
                     continue
                 inv_d = 1.0 / math.sqrt(max(d2, 0.08))
                 ndl = (dx * nx + dy * ny + dz * nz) * inv_d
-                # Soft wrapped diffuse so recessed industrial beams & pillars get moody grazing highlights!
                 wrap = max(0.0, ndl * 0.78 + 0.22)
                 atten = 1.0 - d2 * inv_r2
                 w = wrap * atten * atten * 0.62
@@ -527,10 +545,10 @@ def compile_proc_map(paks, map_rel: str) -> bytes:
         bb = min(255, int(ab * 128.0))
         baked_verts.append((vx, vy, vz, vu, vv, nxb, nyb, nzb, br, bg, bb))
 
-    # Pack D3MP v2 binary blob (28-byte MapVert with pre-baked 260-light RGB, all sections 4-byte aligned!)
+    # Pack D3M3 binary blob (48-byte MapArea with u64 PVS/adj masks, 28-byte baked MapVert)
     hdr_sz = 64
     areas_off = hdr_sz
-    verts_off = areas_off + len(area_recs) * 40
+    verts_off = areas_off + len(area_recs) * 48
     tris_off = verts_off + len(baked_verts) * 28
     lights_off = tris_off + len(all_tris) * 16
     spawns_off = lights_off + len(lights) * 28
@@ -538,7 +556,7 @@ def compile_proc_map(paks, map_rel: str) -> bytes:
     blob = bytearray()
     hdr = struct.pack(
         "<4s10I4fI",
-        b"D3M2",
+        b"D3M3",
         len(area_recs),
         len(baked_verts),
         len(all_tris),
@@ -558,7 +576,7 @@ def compile_proc_map(paks, map_rel: str) -> bytes:
     assert len(hdr) == hdr_sz
     blob.extend(hdr)
     for ar in area_recs:
-        blob.extend(struct.pack("<6f4I", *ar))
+        blob.extend(struct.pack("<6f2I2Q", *ar))
     for vt in baked_verts:
         blob.extend(struct.pack("<5f3bB4B", vt[0], vt[1], vt[2], vt[3], vt[4], vt[5], vt[6], vt[7], 0, vt[8], vt[9], vt[10], 255))
     for tr in all_tris:
@@ -569,13 +587,13 @@ def compile_proc_map(paks, map_rel: str) -> bytes:
         blob.extend(struct.pack("<4f", *sp))
 
     print(
-        f"  map {map_rel}: {len(area_recs)} areas, {len(baked_verts)} verts (260-light pre-baked!), {len(all_tris)} tris, "
-        f"{len(lights)} lights, {len(spawns)} spawns ({len(blob)/1024:.1f} KiB)"
+        f"  map {map_rel}: {len(area_recs)} areas, {len(baked_verts)} verts ({len(lights)}-light baked!), {len(all_tris)} tris, "
+        f"{len(spawns)} spawns ({len(blob)/1024:.1f} KiB)"
     )
     return bytes(blob)
 
 
-def build_pack(base_dir: Path, out_path: Path, preview_png: Path | None, map_rel: str | None):
+def build_pack(base_dir: Path, out_path: Path, preview_png: Path | None, map_rels: list[str]):
     paks = open_paks(base_dir)
     atlas_img = Image.new("RGBA", (ATLAS_W, ATLAS_H), (255, 255, 255, 255))
 
@@ -636,52 +654,60 @@ def build_pack(base_dir: Path, out_path: Path, preview_png: Path | None, map_rel
         sfx_blobs.append(pcm)
         print(f"  sfx {label:<10}: {pname} -> {name} ({len(pcm)//2} samples, {len(pcm)/1024:.1f} KiB)")
 
-    map_blob = compile_proc_map(paks, map_rel) if map_rel else b""
+    map_blobs = []
+    for mr in map_rels[:2]:
+        is_large = ("mars_city" in mr)
+        map_blobs.append(compile_proc_map(paks, mr, max_subdiv=0 if is_large else 1, merge_func_static=True))
 
-    # Assemble RMXD3P02 pack:
-    #   [0..8)   magic "RMXD3P02" (backward compatible with RMXD3P01!)
-    #   [8..12)  version = 2
-    #   [12..16) atlas_bytes = 1048576
-    #   [16..20) num_sfx = 10
-    #   [20..60) sfx_offsets[10] (u32)
-    #   [60..100) sfx_frames[10] (u32)
-    #   [100..104) map_offset (u32, 0 if none)
-    #   [104..108) map_bytes (u32)
-    #   [108..128) reserved padding (128-byte aligned header!)
-    hdr_size = 128
+    # Assemble RMXD3P03 pack (256-byte header, up to 16 SFX + 2 real .proc maps!):
+    #   [0..8)    magic "RMXD3P03"
+    #   [8..12)   version = 3
+    #   [12..16)  atlas_bytes = 1048576
+    #   [16..20)  num_sfx (up to 16)
+    #   [20..84)  sfx_offsets[16] (u32)
+    #   [84..148) sfx_frames[16] (u32)
+    #   [148..152) num_maps (up to 2)
+    #   [152..160) map_offsets[2] (u32)
+    #   [160..168) map_bytes[2] (u32)
+    #   [168..256) reserved padding
+    hdr_size = 256
     cur_off = hdr_size + len(tbuf)
-    offsets = []
-    frames = []
-    for blob in sfx_blobs:
+    offsets = [0] * 16
+    frames = [0] * 16
+    for i, blob in enumerate(sfx_blobs[:16]):
         pad = (-cur_off) & 3
         cur_off += pad
-        offsets.append(cur_off)
-        frames.append(len(blob) // 2)
+        offsets[i] = cur_off
+        frames[i] = len(blob) // 2
         cur_off += len(blob)
 
-    pad = (-cur_off) & 3
-    cur_off += pad
-    map_off = cur_off if map_blob else 0
-    map_len = len(map_blob)
+    map_offs = [0, 0]
+    map_lens = [0, 0]
+    for i, mb in enumerate(map_blobs[:2]):
+        pad = (-cur_off) & 3
+        cur_off += pad
+        map_offs[i] = cur_off
+        map_lens[i] = len(mb)
+        cur_off += len(mb)
 
     hdr = bytearray(hdr_size)
-    struct.pack_into("<8sIII", hdr, 0, b"RMXD3P02", 2, len(tbuf), len(sfx_blobs))
-    struct.pack_into("<10I", hdr, 20, *offsets)
-    struct.pack_into("<10I", hdr, 60, *frames)
-    struct.pack_into("<II", hdr, 100, map_off, map_len)
+    struct.pack_into("<8sIII", hdr, 0, b"RMXD3P03", 3, len(tbuf), len(sfx_blobs))
+    struct.pack_into("<16I", hdr, 20, *offsets)
+    struct.pack_into("<16I", hdr, 84, *frames)
+    struct.pack_into("<I2I2I", hdr, 148, len(map_blobs), map_offs[0], map_offs[1], map_lens[0], map_lens[1])
 
     out_bytes = bytearray()
     out_bytes.extend(hdr)
     out_bytes.extend(tbuf)
-    for blob in sfx_blobs:
+    for blob in sfx_blobs[:16]:
         while len(out_bytes) & 3:
             out_bytes.append(0)
         out_bytes.extend(blob)
-    if map_blob:
+    for i, mb in enumerate(map_blobs[:2]):
         while len(out_bytes) & 3:
             out_bytes.append(0)
-        assert len(out_bytes) == map_off
-        out_bytes.extend(map_blob)
+        assert len(out_bytes) == map_offs[i]
+        out_bytes.extend(mb)
 
     out_path.write_bytes(out_bytes)
     print(f"Wrote {out_path} ({len(out_bytes):,} bytes = {len(out_bytes)/1024/1024:.2f} MiB)")
@@ -693,10 +719,11 @@ def main():
     ap.add_argument("--out", type=Path, required=True, help="Output doom3.d3p path")
     ap.add_argument("--rpg", type=Path, default=None, help="Also pack & verify native REMOX Package (e.g. doom3-data.rpg)")
     ap.add_argument("--preview", type=Path, default=None, help="Optional PNG preview of the 512x512 atlas")
-    ap.add_argument("--map", default="maps/game/mp/d3dm1", help="Real Doom 3 .proc/.map path inside pak000.pk4 (empty to disable)")
+    ap.add_argument("--maps", default="maps/game/mars_city1,maps/game/mp/d3dm1", help="Comma-separated .proc/.map paths inside pak000.pk4")
     ap.add_argument("--install-ip", default=None, help="Upload doom3-data.rpg (or doom3.d3p) directly to REMOX Pi over REMO-NET v3")
     args = ap.parse_args()
-    build_pack(args.src, args.out, args.preview, args.map or None)
+    map_rels = [m.strip() for m in args.maps.split(",") if m.strip()]
+    build_pack(args.src, args.out, args.preview, map_rels)
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     if args.rpg:
         import rpg as rmod
@@ -707,9 +734,9 @@ def main():
                 f"package=doom3-data.rpg\n"
                 f"format=RMXRPG01\n"
                 f"payload=doom3.d3p\n"
-                f"map={args.map or 'none'}\n"
+                f"maps={','.join(map_rels)}\n"
                 f"atlas=512x512_vc4_tformat_bgra8888\n"
-                f"sfx=10x_22050hz_s16le\n"
+                f"sfx={len(SFX_SPECS)}x_22050hz_s16le\n"
             )
             items = rmod.sources(stage, [], [])
             rmod.pack(items, args.rpg, min(8, os.cpu_count() or 1))

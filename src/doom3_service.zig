@@ -169,11 +169,16 @@ var g_spark_cd: f32 = 0.6;
 var g_rng: u32 = 0x1D4F_D003;
 var g_using_real_assets: bool = false;
 var g_has_proc_map: bool = false;
+var g_in_menu: bool = false;
+var g_menu_sel: u8 = 0; // 0=Mars City Hangar (real opening!), 1=Mars City Reception, 2=Tomiko Reactor Combat
+var g_menu_cd: f32 = 0.0;
+var g_active_chapter: u8 = 0;
+var g_intro_banner_t: f32 = 0.0;
 var g_cur_area: u32 = 0;
 var g_feet_y: f32 = 0.0;
 var g_vel_y: f32 = 0.0;
 
-// Zero-copy real id Tech 4 .proc/.map binary structures (loaded directly from WBWA RAM 0x2300_0000!)
+// Zero-copy real id Tech 4 .proc/.map binary structures (D3M3: up to 64 areas via u64 PVS/adj masks!)
 const MapArea = extern struct {
     min_x: f32,
     min_y: f32,
@@ -183,8 +188,8 @@ const MapArea = extern struct {
     max_z: f32,
     first_tri: u32,
     num_tris: u32,
-    pvs_mask: u32,
-    adj_mask: u32,
+    pvs_mask: u64,
+    adj_mask: u64,
 };
 const MapVert = extern struct {
     x: f32,
@@ -226,13 +231,24 @@ const MapSpawn = extern struct {
     yaw: f32,
 };
 comptime {
-    if (@sizeOf(MapArea) != 40) @compileError("MapArea size");
+    if (@sizeOf(MapArea) != 48) @compileError("MapArea size");
     if (@sizeOf(MapVert) != 28) @compileError("MapVert size");
     if (@sizeOf(MapTri) != 16) @compileError("MapTri size");
     if (@sizeOf(MapLight) != 28) @compileError("MapLight size");
     if (@sizeOf(MapSpawn) != 16) @compileError("MapSpawn size");
 }
 
+const LoadedMap = struct {
+    valid: bool = false,
+    areas: []align(1) const MapArea = &.{},
+    verts: []align(1) const MapVert = &.{},
+    tris: []align(1) const MapTri = &.{},
+    lights: []align(1) const MapLight = &.{},
+    spawns: []align(1) const MapSpawn = &.{},
+    spawn_pos: Vec3 = .{ .x = 0, .y = 0, .z = 0 },
+    spawn_yaw: f32 = 0.0,
+};
+var g_maps: [2]LoadedMap = .{ .{}, .{} };
 var g_map_areas: []align(1) const MapArea = &.{};
 var g_map_verts: []align(1) const MapVert = &.{};
 var g_map_tris: []align(1) const MapTri = &.{};
@@ -274,7 +290,7 @@ fn spawnSparks(pos: Vec3, col: Rgb, count: usize, speed: f32, size: f32) void {
 //   - 8-Voice Polyphonic Real Doom 3 PCM Mixer (22.05 kHz -> 44.1 kHz linear interp!)
 //   - Automatic Fallback to Procedural Industrial Horror SFX when doom3.d3p absent
 // ============================================================================
-const MAX_SFX_CLIPS = 10;
+const MAX_SFX_CLIPS = 16;
 const MAX_VOICES = 8;
 
 const PcmClip = struct {
@@ -350,6 +366,8 @@ const SfxState = struct {
                     6 => 0.78, // imp death roar
                     7 => 0.65, // pickup
                     8 => 0.24, // metal footstep
+                    11 => 0.65, // UAC menu click
+                    12 => 0.90, // Mars City Hangar security officer welcome voice!
                     else => 0.50,
                 };
                 var slot: usize = self.voice_rr;
@@ -409,18 +427,24 @@ const SfxState = struct {
                 var mix: f32 = 0.0;
 
                 if (self.has_real_pcm) {
-                    // Authentic Doom 3 looping ambient soundscape (slot 9: loop_flames_01.ogg)
-                    const amb = self.clips[9];
+                    // On Title Menu: loop iconic Doom 3 Main Theme (slot 10: d3theme.ogg); in-game: ambient soundscape (slot 9)!
+                    const bg_idx: usize = if (g_in_menu and self.clips[10].ptr != null and self.clips[10].frames > 2) 10 else 9;
+                    const bg_gain: f32 = if (bg_idx == 10) 0.54 else 0.14;
+                    const amb = self.clips[bg_idx];
                     if (amb.ptr) |ap| {
                         if (amb.frames > 2) {
                             const idx = self.amb_pos_q16 >> 16;
-                            const nxt = if (idx + 1 < amb.frames) idx + 1 else 0;
-                            const frac = @as(f32, @floatFromInt(self.amb_pos_q16 & 0xFFFF)) * (1.0 / 65536.0);
-                            const s0 = readS16LE(ap, idx);
-                            const s1 = readS16LE(ap, nxt);
-                            mix += (s0 + (s1 - s0) * frac) * 0.16;
-                            self.amb_pos_q16 +%= 32768; // 22050 Hz -> 44100 Hz
-                            if ((self.amb_pos_q16 >> 16) >= amb.frames) self.amb_pos_q16 = 0;
+                            if (idx >= amb.frames) {
+                                self.amb_pos_q16 = 0;
+                            } else {
+                                const nxt = if (idx + 1 < amb.frames) idx + 1 else 0;
+                                const frac = @as(f32, @floatFromInt(self.amb_pos_q16 & 0xFFFF)) * (1.0 / 65536.0);
+                                const s0 = readS16LE(ap, idx);
+                                const s1 = readS16LE(ap, nxt);
+                                mix += (s0 + (s1 - s0) * frac) * bg_gain;
+                                self.amb_pos_q16 +%= 32768; // 22050 Hz -> 44100 Hz
+                                if ((self.amb_pos_q16 >> 16) >= amb.frames) self.amb_pos_q16 = 0;
+                            }
                         }
                     }
                     // 8-Voice Polyphonic Real Doom 3 SFX Mixer
@@ -676,6 +700,50 @@ fn buildMarsHellWorld() void {
     }
 }
 
+fn bindMapSlot(slot_idx: usize) bool {
+    if (slot_idx >= g_maps.len or !g_maps[slot_idx].valid) return false;
+    const m = g_maps[slot_idx];
+    g_map_areas = m.areas;
+    g_map_verts = m.verts;
+    g_map_tris = m.tris;
+    g_map_lights = m.lights;
+    g_map_spawns = m.spawns;
+    g_map_spawn_pos = m.spawn_pos;
+    g_map_spawn_yaw = m.spawn_yaw;
+    g_has_proc_map = true;
+    return true;
+}
+
+fn startChapter(chapter: u8) void {
+    g_active_chapter = chapter;
+    g_in_menu = false;
+    g_sfx.amb_pos_q16 = 0;
+    g_intro_banner_t = 6.5;
+    if (chapter == 2 and g_maps[1].valid) {
+        _ = bindMapSlot(1); // Tomiko Reactor (d3dm1.proc)
+    } else if (g_maps[0].valid) {
+        _ = bindMapSlot(0); // Mars City 1 (mars_city1.proc)
+    } else if (g_maps[1].valid) {
+        _ = bindMapSlot(1);
+    }
+    resetGameplay();
+    // Chapter 1: Mars City Reception spawn (`spawns[0]` = info_player_teleport_recep!)
+    if (chapter == 1 and g_has_proc_map and g_map_spawns.len > 0) {
+        const sp = g_map_spawns[0];
+        g_px = sp.x;
+        g_feet_y = sp.y;
+        g_pz = sp.z;
+        g_yaw = sp.yaw;
+        g_cur_area = findAreaAt(g_px, g_feet_y + 0.8, g_pz);
+        if (findFloorY(g_cur_area, g_px, g_feet_y + 0.8, g_pz)) |fy| g_feet_y = fy;
+        g_py = g_feet_y + 1.55;
+    }
+    // Authentic Mars City Hangar Security Officer welcome voice when stepping off the shuttle!
+    if (chapter == 0) {
+        g_sfx.trigger(12);
+    }
+}
+
 fn resetGameplay() void {
     g_px = 0.0;
     g_feet_y = 0.0;
@@ -700,7 +768,7 @@ fn resetGameplay() void {
     g_shake_t = 0;
     g_kills = 0;
     g_victory = false;
-    g_boss_alive = true;
+    g_boss_alive = false;
     g_boss_hp = 450.0;
     g_boss_max_hp = 450.0;
     g_world_time = 0;
@@ -720,8 +788,14 @@ fn resetGameplay() void {
         if (findFloorY(g_cur_area, g_px, g_feet_y + 0.8, g_pz)) |fy| g_feet_y = fy;
         g_py = g_feet_y + 1.55;
 
-        // Populate authentic Doom 3 arena spawns with demons, explosive barrels & pickups!
-        // Skip spawning right on top of the player (<5.5m) so you enter with a crisp dramatic sightline!
+        // In Mars City 1 (Opening Arrival: chapters 0 & 1), keep the eerie authentic UAC Mars City atmosphere (no demons before invasion!)
+        if (g_active_chapter < 2 and g_maps[0].valid) {
+            g_total_enemies = 0;
+            g_boss_alive = false;
+            return;
+        }
+
+        // Combat Arena (Tomiko Reactor d3dm1.proc): populate authentic spawns with demons, barrels & pickups!
         const sp_n = @min(g_map_spawns.len, MAX_ENEMIES);
         var spawned: u32 = 0;
         for (0..sp_n) |i| {
@@ -762,6 +836,7 @@ fn resetGameplay() void {
             spawned += 1;
         }
         g_total_enemies = spawned;
+        g_boss_alive = (spawned > 0);
         return;
     }
 
@@ -894,6 +969,7 @@ const TlSnap = struct {
     lights: [MAX_LIGHTS]DynLight = undefined,
     num_lights: usize = 0,
     cur_area: u32 = 0,
+    in_menu: bool = false,
     enemies: [MAX_ENEMIES]Enemy = undefined,
     barrels: [MAX_BARRELS]Barrel = undefined,
     particles: [MAX_PARTICLES]Particle = undefined,
@@ -1131,7 +1207,7 @@ fn findFloorY(area_idx: u32, x: f32, max_y: f32, z: f32) ?f32 {
     var best_y: f32 = -1e9;
     var hit = false;
     for (g_map_areas, 0..) |a, ai| {
-        if ((mask & (@as(u32, 1) << @intCast(ai))) == 0) continue;
+        if ((mask & (@as(u64, 1) << @intCast(ai))) == 0) continue;
         if (x < a.min_x - 0.5 or x > a.max_x + 0.5 or z < a.min_z - 0.5 or z > a.max_z + 0.5) continue;
         const tris = g_map_tris[a.first_tri .. a.first_tri + a.num_tris];
         for (tris) |tr| {
@@ -1163,7 +1239,7 @@ fn canStandProc(area_idx: u32, x: f32, feet_y: f32, z: f32) bool {
     const y_lo = feet_y + 0.42;
     const y_hi = feet_y + 1.55;
     for (g_map_areas, 0..) |a, ai| {
-        if ((mask & (@as(u32, 1) << @intCast(ai))) == 0) continue;
+        if ((mask & (@as(u64, 1) << @intCast(ai))) == 0) continue;
         if (x < a.min_x - 1.0 or x > a.max_x + 1.0 or z < a.min_z - 1.0 or z > a.max_z + 1.0) continue;
         const tris = g_map_tris[a.first_tri .. a.first_tri + a.num_tris];
         for (tris) |tr| {
@@ -1243,62 +1319,147 @@ inline fn shadeProcVertex(cam: *const CamCtx, lights: []const DynLight, p: Vec3,
     };
 }
 
-fn emitProcMap(cam: *CamCtx, lights: []const DynLight, cur_area: u32) void {
-    if (g_map_areas.len == 0) return;
-    const pvs_mask = g_map_areas[@min(cur_area, @as(u32, @intCast(g_map_areas.len - 1)))].pvs_mask;
+fn emitProcArea(cam: *CamCtx, lights: []const DynLight, a: MapArea) void {
     const inv127: f32 = 1.0 / 127.0;
     const inv128: f32 = 1.0 / 128.0;
     const inv255: f32 = 1.0 / 255.0;
+    const ac = Vec3{ .x = (a.min_x + a.max_x) * 0.5, .y = (a.min_y + a.max_y) * 0.5, .z = (a.min_z + a.max_z) * 0.5 };
+    const hx = (a.max_x - a.min_x) * 0.5;
+    const hy = (a.max_y - a.min_y) * 0.5;
+    const hz = (a.max_z - a.min_z) * 0.5;
+    const arad = @sqrt(hx * hx + hy * hy + hz * hz) + 1.0;
+    const arel = ac.sub(cam.pos);
+    const az = arel.dot(cam.fwd);
+    if (az + arad < 0.2 or az - arad > 64.0) return;
+    const ax = arel.dot(cam.right);
+    if (@abs(ax) > @max(az + arad, 0.0) * 1.25 + arad) return;
 
+    const tris = g_map_tris[a.first_tri .. a.first_tri + a.num_tris];
+    for (tris) |tr| {
+        if (cam.tri_cnt >= cam.max_tris) return;
+        const mv0 = g_map_verts[tr.v0];
+        const mv1 = g_map_verts[tr.v1];
+        const mv2 = g_map_verts[tr.v2];
+
+        const p0 = Vec3{ .x = mv0.x, .y = mv0.y, .z = mv0.z };
+        const n0 = Vec3{ .x = @as(f32, @floatFromInt(mv0.nx)) * inv127, .y = @as(f32, @floatFromInt(mv0.ny)) * inv127, .z = @as(f32, @floatFromInt(mv0.nz)) * inv127 };
+        if (cam.pos.sub(p0).dot(n0) <= -0.05) continue;
+
+        const vp0 = worldToView(cam, p0);
+        const p1 = Vec3{ .x = mv1.x, .y = mv1.y, .z = mv1.z };
+        const p2 = Vec3{ .x = mv2.x, .y = mv2.y, .z = mv2.z };
+        const vp1 = worldToView(cam, p1);
+        const vp2 = worldToView(cam, p2);
+        if (vp0.z < 0.35 and vp1.z < 0.35 and vp2.z < 0.35) continue;
+        if (vp0.z > 62.0 and vp1.z > 62.0 and vp2.z > 62.0) continue;
+
+        const n1 = Vec3{ .x = @as(f32, @floatFromInt(mv1.nx)) * inv127, .y = @as(f32, @floatFromInt(mv1.ny)) * inv127, .z = @as(f32, @floatFromInt(mv1.nz)) * inv127 };
+        const n2 = Vec3{ .x = @as(f32, @floatFromInt(mv2.nx)) * inv127, .y = @as(f32, @floatFromInt(mv2.ny)) * inv127, .z = @as(f32, @floatFromInt(mv2.nz)) * inv127 };
+        const em = @as(f32, @floatFromInt(tr.emissive)) * inv255;
+        const sp = @as(f32, @floatFromInt(tr.spec)) * inv255;
+
+        const b0: Rgb = .{ .r = @as(f32, @floatFromInt(mv0.lr)) * inv128, .g = @as(f32, @floatFromInt(mv0.lg)) * inv128, .b = @as(f32, @floatFromInt(mv0.lb)) * inv128 };
+        const b1: Rgb = .{ .r = @as(f32, @floatFromInt(mv1.lr)) * inv128, .g = @as(f32, @floatFromInt(mv1.lg)) * inv128, .b = @as(f32, @floatFromInt(mv1.lb)) * inv128 };
+        const b2: Rgb = .{ .r = @as(f32, @floatFromInt(mv2.lr)) * inv128, .g = @as(f32, @floatFromInt(mv2.lg)) * inv128, .b = @as(f32, @floatFromInt(mv2.lb)) * inv128 };
+        const c0 = shadeProcVertex(cam, lights, p0, n0, b0, sp, em);
+        const c1 = shadeProcVertex(cam, lights, p1, n1, b1, sp, em);
+        const c2 = shadeProcVertex(cam, lights, p2, n2, b2, sp, em);
+        emitClippedTri(
+            cam,
+            .{ .v = vp0, .r = c0.r, .g = c0.g, .b = c0.b, .u = mv0.u, .tv = mv0.v },
+            .{ .v = vp1, .r = c1.r, .g = c1.g, .b = c1.b, .u = mv1.u, .tv = mv1.v },
+            .{ .v = vp2, .r = c2.r, .g = c2.g, .b = c2.b, .u = mv2.u, .tv = mv2.v },
+        );
+    }
+}
+
+fn emitProcMap(cam: *CamCtx, lights: []const DynLight, cur_area: u32) void {
+    if (g_map_areas.len == 0) return;
+    const ca = g_map_areas[@min(cur_area, @as(u32, @intCast(g_map_areas.len - 1)))];
+    // Pass 1: Current room + directly portal-connected rooms (1-hop adj_mask) always render 100%!
     for (g_map_areas, 0..) |a, ai| {
-        if (a.num_tris == 0 or (pvs_mask & (@as(u32, 1) << @intCast(ai))) == 0) continue;
-        const ac = Vec3{ .x = (a.min_x + a.max_x) * 0.5, .y = (a.min_y + a.max_y) * 0.5, .z = (a.min_z + a.max_z) * 0.5 };
-        const hx = (a.max_x - a.min_x) * 0.5;
-        const hy = (a.max_y - a.min_y) * 0.5;
-        const hz = (a.max_z - a.min_z) * 0.5;
-        const arad = @sqrt(hx * hx + hy * hy + hz * hz) + 1.0;
-        const arel = ac.sub(cam.pos);
-        const az = arel.dot(cam.fwd);
-        if (az + arad < 0.2 or az - arad > 64.0) continue;
-        const ax = arel.dot(cam.right);
-        if (@abs(ax) > @max(az + arad, 0.0) * 1.25 + arad) continue;
+        if (a.num_tris == 0 or (ca.adj_mask & (@as(u64, 1) << @intCast(ai))) == 0) continue;
+        emitProcArea(cam, lights, a);
+    }
+    // Pass 2: 2-hop PVS rooms if vertex budget has headroom (keeps 60-120 FPS even in giant Mars City Hangar!)
+    const extra_mask = ca.pvs_mask & ~ca.adj_mask;
+    for (g_map_areas, 0..) |a, ai| {
+        if (cam.tri_cnt >= 5600) return;
+        if (a.num_tris == 0 or (extra_mask & (@as(u64, 1) << @intCast(ai))) == 0) continue;
+        emitProcArea(cam, lights, a);
+    }
+}
 
-        const tris = g_map_tris[a.first_tri .. a.first_tri + a.num_tris];
-        for (tris) |tr| {
-            if (cam.tri_cnt >= cam.max_tris) return;
-            const mv0 = g_map_verts[tr.v0];
-            const mv1 = g_map_verts[tr.v1];
-            const mv2 = g_map_verts[tr.v2];
+/// Iconic Doom 3 Title Screen 3D Scene: Rotating Red Planet Mars + UAC Orbital Ring in OLED Space!
+fn emitTitleMarsScene(cam: *CamCtx, t: f32) void {
+    const uv = tex.tileUv(.hell_stone);
+    const u_span = uv.u1 - uv.u0;
+    const v_span = uv.v1 - uv.v0;
+    const center = Vec3{ .x = 1.15, .y = 0.0, .z = 4.6 };
+    const radius: f32 = 1.68;
+    const sun = (Vec3{ .x = 0.72, .y = 0.28, .z = -0.64 }).norm();
+    const spin = t * 0.22;
+    const rings: usize = 16;
+    const segs: usize = 28;
 
-            const p0 = Vec3{ .x = mv0.x, .y = mv0.y, .z = mv0.z };
-            const n0 = Vec3{ .x = @as(f32, @floatFromInt(mv0.nx)) * inv127, .y = @as(f32, @floatFromInt(mv0.ny)) * inv127, .z = @as(f32, @floatFromInt(mv0.nz)) * inv127 };
-            if (cam.pos.sub(p0).dot(n0) <= -0.05) continue;
+    for (0..rings) |ri| {
+        const lat0 = (@as(f32, @floatFromInt(ri)) / @as(f32, rings) - 0.5) * std.math.pi;
+        const lat1 = (@as(f32, @floatFromInt(ri + 1)) / @as(f32, rings) - 0.5) * std.math.pi;
+        const y0 = @sin(lat0);
+        const r0 = @cos(lat0);
+        const y1 = @sin(lat1);
+        const r1 = @cos(lat1);
+        const tv0 = uv.v0 + (@as(f32, @floatFromInt(ri)) / @as(f32, rings)) * v_span;
+        const tv1 = uv.v0 + (@as(f32, @floatFromInt(ri + 1)) / @as(f32, rings)) * v_span;
 
-            const vp0 = worldToView(cam, p0);
-            const p1 = Vec3{ .x = mv1.x, .y = mv1.y, .z = mv1.z };
-            const p2 = Vec3{ .x = mv2.x, .y = mv2.y, .z = mv2.z };
-            const vp1 = worldToView(cam, p1);
-            const vp2 = worldToView(cam, p2);
-            if (vp0.z < 0.35 and vp1.z < 0.35 and vp2.z < 0.35) continue;
-            if (vp0.z > 62.0 and vp1.z > 62.0 and vp2.z > 62.0) continue;
+        for (0..segs) |si| {
+            const lon0 = (@as(f32, @floatFromInt(si)) / @as(f32, segs)) * 6.283185 + spin;
+            const lon1 = (@as(f32, @floatFromInt(si + 1)) / @as(f32, segs)) * 6.283185 + spin;
+            const n00 = Vec3{ .x = r0 * @cos(lon0), .y = y0, .z = r0 * @sin(lon0) };
+            const n10 = Vec3{ .x = r0 * @cos(lon1), .y = y0, .z = r0 * @sin(lon1) };
+            const n11 = Vec3{ .x = r1 * @cos(lon1), .y = y1, .z = r1 * @sin(lon1) };
+            const n01 = Vec3{ .x = r1 * @cos(lon0), .y = y1, .z = r1 * @sin(lon0) };
+            // Backface cull away-facing hemisphere of Mars!
+            const mid = n00.add(n11);
+            if (mid.z > 0.25) continue;
 
-            const n1 = Vec3{ .x = @as(f32, @floatFromInt(mv1.nx)) * inv127, .y = @as(f32, @floatFromInt(mv1.ny)) * inv127, .z = @as(f32, @floatFromInt(mv1.nz)) * inv127 };
-            const n2 = Vec3{ .x = @as(f32, @floatFromInt(mv2.nx)) * inv127, .y = @as(f32, @floatFromInt(mv2.ny)) * inv127, .z = @as(f32, @floatFromInt(mv2.nz)) * inv127 };
-            const em = @as(f32, @floatFromInt(tr.emissive)) * inv255;
-            const sp = @as(f32, @floatFromInt(tr.spec)) * inv255;
+            const tu0 = uv.u0 + (@as(f32, @floatFromInt(si)) / @as(f32, segs)) * u_span;
+            const tu1 = uv.u0 + (@as(f32, @floatFromInt(si + 1)) / @as(f32, segs)) * u_span;
 
-            const b0: Rgb = .{ .r = @as(f32, @floatFromInt(mv0.lr)) * inv128, .g = @as(f32, @floatFromInt(mv0.lg)) * inv128, .b = @as(f32, @floatFromInt(mv0.lb)) * inv128 };
-            const b1: Rgb = .{ .r = @as(f32, @floatFromInt(mv1.lr)) * inv128, .g = @as(f32, @floatFromInt(mv1.lg)) * inv128, .b = @as(f32, @floatFromInt(mv1.lb)) * inv128 };
-            const b2: Rgb = .{ .r = @as(f32, @floatFromInt(mv2.lr)) * inv128, .g = @as(f32, @floatFromInt(mv2.lg)) * inv128, .b = @as(f32, @floatFromInt(mv2.lb)) * inv128 };
-            const c0 = shadeProcVertex(cam, lights, p0, n0, b0, sp, em);
-            const c1 = shadeProcVertex(cam, lights, p1, n1, b1, sp, em);
-            const c2 = shadeProcVertex(cam, lights, p2, n2, b2, sp, em);
-            emitClippedTri(
-                cam,
-                .{ .v = vp0, .r = c0.r, .g = c0.g, .b = c0.b, .u = mv0.u, .tv = mv0.v },
-                .{ .v = vp1, .r = c1.r, .g = c1.g, .b = c1.b, .u = mv1.u, .tv = mv1.v },
-                .{ .v = vp2, .r = c2.r, .g = c2.g, .b = c2.b, .u = mv2.u, .tv = mv2.v },
-            );
+            const ns = [4]Vec3{ n00, n10, n11, n01 };
+            const uvs = [4][2]f32{ .{ tu0, tv0 }, .{ tu1, tv0 }, .{ tu1, tv1 }, .{ tu0, tv1 } };
+            var lv: [4]LitVert = undefined;
+            for (0..4) |k| {
+                const n = ns[k];
+                const p = center.add(n.scale(radius));
+                const ndl = @max(0.0, n.dot(sun));
+                // Atmospheric crimson terminator rim glow (signature Doom 3 title look!)
+                const rim_f = std.math.clamp(1.0 + n.z, 0.0, 1.0);
+                const rim = rim_f * rim_f * rim_f * 0.65;
+                const rr = std.math.clamp(0.06 + ndl * 1.45 + rim * 1.15, 0.0, 1.0);
+                const rg = std.math.clamp(0.02 + ndl * 0.62 + rim * 0.32, 0.0, 1.0);
+                const rb = std.math.clamp(0.015 + ndl * 0.28 + rim * 0.12, 0.0, 1.0);
+                lv[k] = .{ .v = p, .r = rr, .g = rg, .b = rb, .u = uvs[k][0], .tv = uvs[k][1] };
+            }
+            emitProjectedTri(cam, lv[0], lv[1], lv[2]);
+            emitProjectedTri(cam, lv[0], lv[2], lv[3]);
+        }
+    }
+
+    // Subtle glowing UAC orbital telemetry ring around Mars!
+    const ruv = tex.tileUv(.white_emissive);
+    const orad: f32 = 2.15;
+    const oseg: usize = 36;
+    for (0..oseg) |i| {
+        const a0 = (@as(f32, @floatFromInt(i)) / @as(f32, oseg)) * 6.283185 - t * 0.15;
+        const a1 = (@as(f32, @floatFromInt(i + 1)) / @as(f32, oseg)) * 6.283185 - t * 0.15;
+        const p0 = Vec3{ .x = center.x + @cos(a0) * orad, .y = center.y + @sin(a0) * 0.42, .z = center.z + @sin(a0) * orad };
+        const p1 = Vec3{ .x = center.x + @cos(a1) * orad, .y = center.y + @sin(a1) * 0.42, .z = center.z + @sin(a1) * orad };
+        const p2 = Vec3{ .x = p1.x, .y = p1.y + 0.032, .z = p1.z };
+        const p3 = Vec3{ .x = p0.x, .y = p0.y + 0.032, .z = p0.z };
+        if (p0.z > 0.5 and p1.z > 0.5) {
+            emitProjectedTri(cam, .{ .v = p0, .r = 0.85, .g = 0.22, .b = 0.08, .u = ruv.u0, .tv = ruv.v0 }, .{ .v = p1, .r = 0.85, .g = 0.22, .b = 0.08, .u = ruv.u1, .tv = ruv.v0 }, .{ .v = p2, .r = 0.95, .g = 0.35, .b = 0.12, .u = ruv.u1, .tv = ruv.v1 });
+            emitProjectedTri(cam, .{ .v = p0, .r = 0.85, .g = 0.22, .b = 0.08, .u = ruv.u0, .tv = ruv.v0 }, .{ .v = p2, .r = 0.95, .g = 0.35, .b = 0.12, .u = ruv.u1, .tv = ruv.v1 }, .{ .v = p3, .r = 0.95, .g = 0.35, .b = 0.12, .u = ruv.u0, .tv = ruv.v1 });
         }
     }
 }
@@ -1919,12 +2080,50 @@ inline fn readF32LE(p: [*]const u8, off: usize) f32 {
     return @bitCast(readU32LE(p, off));
 }
 
+fn parseD3M3Map(raw: [*]const u8, pack_len: u32, map_off: u32, map_len: u32) LoadedMap {
+    if (map_off == 0 or map_len < 64 or map_off + map_len > pack_len) return .{};
+    const mp = raw + map_off;
+    if (!std.mem.eql(u8, mp[0..4], "D3M3")) return .{};
+    const n_areas = readU32LE(mp, 4);
+    const n_verts = readU32LE(mp, 8);
+    const n_tris = readU32LE(mp, 12);
+    const n_lights = readU32LE(mp, 16);
+    const n_spawns = readU32LE(mp, 20);
+    const a_off = readU32LE(mp, 24);
+    const v_off = readU32LE(mp, 28);
+    const t_off = readU32LE(mp, 32);
+    const l_off = readU32LE(mp, 36);
+    const s_off = readU32LE(mp, 40);
+    if (n_areas == 0 or n_areas > 64 or
+        a_off + n_areas * @sizeOf(MapArea) > map_len or
+        v_off + n_verts * @sizeOf(MapVert) > map_len or
+        t_off + n_tris * @sizeOf(MapTri) > map_len or
+        l_off + n_lights * @sizeOf(MapLight) > map_len or
+        s_off + n_spawns * @sizeOf(MapSpawn) > map_len) return .{};
+    const ap: [*]align(1) const MapArea = @ptrCast(mp + a_off);
+    const vp: [*]align(1) const MapVert = @ptrCast(mp + v_off);
+    const tp: [*]align(1) const MapTri = @ptrCast(mp + t_off);
+    const lp: [*]align(1) const MapLight = @ptrCast(mp + l_off);
+    const sp: [*]align(1) const MapSpawn = @ptrCast(mp + s_off);
+    return .{
+        .valid = true,
+        .areas = ap[0..n_areas],
+        .verts = vp[0..n_verts],
+        .tris = tp[0..n_tris],
+        .lights = lp[0..n_lights],
+        .spawns = sp[0..n_spawns],
+        .spawn_yaw = readF32LE(mp, 44),
+        .spawn_pos = .{ .x = readF32LE(mp, 48), .y = readF32LE(mp, 52), .z = readF32LE(mp, 56) },
+    };
+}
+
 fn loadRealAssetPack(use_tformat: bool) bool {
     g_sfx.has_real_pcm = false;
     g_sfx.voices = @splat(.{});
     g_sfx.clips = @splat(.{});
     g_sfx.amb_pos_q16 = 0;
     g_has_proc_map = false;
+    g_maps = .{ .{}, .{} };
     g_map_areas = &.{};
     g_map_verts = &.{};
     g_map_tris = &.{};
@@ -1933,27 +2132,27 @@ fn loadRealAssetPack(use_tformat: bool) bool {
 
     var pack_len: u32 = 0;
     const raw = host.asset_pack(&pack_len) orelse return false;
-    if (!use_tformat or pack_len < 128 + 512 * 512 * 4) return false;
+    if (!use_tformat or pack_len < 256 + 512 * 512 * 4) return false;
+    const is_v3 = std.mem.eql(u8, raw[0..8], "RMXD3P03");
     const is_v1 = std.mem.eql(u8, raw[0..8], "RMXD3P01");
-    const is_v2 = std.mem.eql(u8, raw[0..8], "RMXD3P02");
-    if (!is_v1 and !is_v2) return false;
+    if (!is_v3 and !is_v1) return false;
     const atlas_bytes = readU32LE(raw, 12);
     const num_sfx = readU32LE(raw, 16);
     if (atlas_bytes != 512 * 512 * 4) return false;
 
-    // Copy pre-swizzled 512x512 VideoCore IV T-Format BGRA8888 Atlas straight into GPU memory (~2ms!)
+    const hdr_sz: usize = if (is_v3) 256 else 128;
     const dst = host.tex_atlas();
-    const src_u32: [*]align(1) const u32 = @ptrCast(raw + 128);
+    const src_u32: [*]align(1) const u32 = @ptrCast(raw + hdr_sz);
     for (0..(512 * 512)) |i| {
         dst[i] = src_u32[i];
     }
 
-    // Bind authentic id Software Doom 3 22.05 kHz PCM sound clips!
     const clips_n = @min(num_sfx, MAX_SFX_CLIPS);
+    const frm_base: usize = if (is_v3) 84 else 60;
     var loaded_clips: u32 = 0;
     for (0..clips_n) |ci| {
         const off = readU32LE(raw, 20 + ci * 4);
-        const frames = readU32LE(raw, 60 + ci * 4);
+        const frames = readU32LE(raw, frm_base + ci * 4);
         const bytes = frames * 2;
         if (frames > 2 and off + bytes <= pack_len) {
             g_sfx.clips[ci] = .{ .ptr = raw + off, .frames = frames };
@@ -1962,52 +2161,26 @@ fn loadRealAssetPack(use_tformat: bool) bool {
     }
     g_sfx.has_real_pcm = (loaded_clips > 0);
 
-    // Zero-copy bind authentic id Tech 4 .proc/.map section (RMXD3P02) if present!
-    if (is_v2) {
-        const map_off = readU32LE(raw, 100);
-        const map_len = readU32LE(raw, 104);
-        if (map_off > 0 and map_len >= 64 and map_off + map_len <= pack_len) {
-            const mp = raw + map_off;
-            if (std.mem.eql(u8, mp[0..4], "D3M2")) {
-                const n_areas = readU32LE(mp, 4);
-                const n_verts = readU32LE(mp, 8);
-                const n_tris = readU32LE(mp, 12);
-                const n_lights = readU32LE(mp, 16);
-                const n_spawns = readU32LE(mp, 20);
-                const a_off = readU32LE(mp, 24);
-                const v_off = readU32LE(mp, 28);
-                const t_off = readU32LE(mp, 32);
-                const l_off = readU32LE(mp, 36);
-                const s_off = readU32LE(mp, 40);
-                if (n_areas > 0 and n_areas <= 32 and
-                    a_off + n_areas * @sizeOf(MapArea) <= map_len and
-                    v_off + n_verts * @sizeOf(MapVert) <= map_len and
-                    t_off + n_tris * @sizeOf(MapTri) <= map_len and
-                    l_off + n_lights * @sizeOf(MapLight) <= map_len and
-                    s_off + n_spawns * @sizeOf(MapSpawn) <= map_len)
-                {
-                    const ap: [*]align(1) const MapArea = @ptrCast(mp + a_off);
-                    const vp: [*]align(1) const MapVert = @ptrCast(mp + v_off);
-                    const tp: [*]align(1) const MapTri = @ptrCast(mp + t_off);
-                    const lp: [*]align(1) const MapLight = @ptrCast(mp + l_off);
-                    const sp: [*]align(1) const MapSpawn = @ptrCast(mp + s_off);
-                    g_map_areas = ap[0..n_areas];
-                    g_map_verts = vp[0..n_verts];
-                    g_map_tris = tp[0..n_tris];
-                    g_map_lights = lp[0..n_lights];
-                    g_map_spawns = sp[0..n_spawns];
-                    g_map_spawn_yaw = readF32LE(mp, 44);
-                    g_map_spawn_pos = .{ .x = readF32LE(mp, 48), .y = readF32LE(mp, 52), .z = readF32LE(mp, 56) };
-                    g_has_proc_map = true;
-                }
-            }
+    var loaded_maps: u32 = 0;
+    if (is_v3) {
+        const nm = @min(readU32LE(raw, 148), 2);
+        for (0..nm) |mi| {
+            const moff = readU32LE(raw, 152 + mi * 4);
+            const mlen = readU32LE(raw, 160 + mi * 4);
+            g_maps[mi] = parseD3M3Map(raw, pack_len, moff, mlen);
+            if (g_maps[mi].valid) loaded_maps += 1;
+        }
+        if (g_maps[0].valid) {
+            _ = bindMapSlot(0);
+        } else if (g_maps[1].valid) {
+            _ = bindMapSlot(1);
         }
     }
 
     var msg_buf: [160]u8 = undefined;
-    const msg = if (g_has_proc_map)
-        std.fmt.bufPrint(&msg_buf, "[DOOM3] REAL Doom 3 .proc MAP ACTIVE: {d} areas, {d} tris, {d} lights, {d} SFX!\r\n", .{
-            g_map_areas.len, g_map_tris.len, g_map_lights.len, loaded_clips,
+    const msg = if (loaded_maps > 0)
+        std.fmt.bufPrint(&msg_buf, "[DOOM3] REAL Doom 3 Campaign Pack ACTIVE: {d} .proc maps ({d}+{d} tris), {d} SFX + d3theme!\r\n", .{
+            loaded_maps, g_maps[0].tris.len, g_maps[1].tris.len, loaded_clips,
         }) catch ""
     else
         std.fmt.bufPrint(&msg_buf, "[DOOM3] REAL id Software Doom 3 Pack ACTIVE: 18 T-Format textures + {d} PCM SFX!\r\n", .{loaded_clips}) catch "";
@@ -2028,6 +2201,12 @@ fn svcInit(callbacks: *const abi.Doom3Host, w: u32, h: u32, native_4k: u32, use_
     if (!g_using_real_assets) {
         tex.generateAtlas(host.tex_atlas(), use_tformat != 0);
     }
+    // Start cleanly on the Authentic Doom 3 Main Menu (3D Spinning Mars + d3theme.ogg)!
+    g_in_menu = true;
+    g_menu_sel = 0;
+    g_menu_cd = 0.25;
+    g_active_chapter = 0;
+    g_intro_banner_t = 0.0;
     resetGameplay();
     return if (g_has_proc_map) @intCast(g_map_tris.len) else @intCast(g_num_quads);
 }
@@ -2046,8 +2225,59 @@ fn svcStepAndSnap(
 ) callconv(.c) u32 {
     const bench_mode = (bench_mode_u != 0);
     if (bench_mode) {
+        if (g_in_menu) {
+            g_in_menu = false;
+            if (g_maps[1].valid) {
+                g_active_chapter = 2;
+                _ = bindMapSlot(1);
+                resetGameplay();
+            }
+        }
+    } else if (g_in_menu) {
+        g_world_time += dt;
+        if (g_menu_cd > 0.0) g_menu_cd = @max(0.0, g_menu_cd - dt);
+        if (g_menu_cd <= 0.0) {
+            if (move_f > 0.4 or weapon_req == 11) {
+                g_menu_sel = (g_menu_sel + 2) % 3;
+                g_menu_cd = 0.22;
+                g_sfx.trigger(11);
+            } else if (move_f < -0.4 or weapon_req == 10) {
+                g_menu_sel = (g_menu_sel + 1) % 3;
+                g_menu_cd = 0.22;
+                g_sfx.trigger(11);
+            } else if (weapon_req >= 0 and weapon_req <= 2) {
+                g_sfx.trigger(11);
+                startChapter(@intCast(weapon_req));
+            } else if (fire != 0 or (action_flags & 2) != 0 or (action_flags & 8) != 0) {
+                g_sfx.trigger(11);
+                startChapter(g_menu_sel);
+            }
+        }
+        g_tl_snap.in_menu = g_in_menu;
+        g_tl_snap.world_time = g_world_time;
+        g_tl_snap.cam = .{
+            .vdst = host.vtx_buf(buf_idx),
+            .max_tris = host.max_tris(),
+            .pos = .{ .x = 0, .y = 0, .z = 0 },
+            .right = .{ .x = 1, .y = 0, .z = 0 },
+            .up = .{ .x = 0, .y = 1, .z = 0 },
+            .fwd = .{ .x = 0, .y = 0, .z = 1 },
+            .focal = @as(f32, @floatFromInt(g_h)) * 0.86,
+            .half_w = if (g_native_4k) 0.0 else @as(f32, @floatFromInt(g_w)) * 0.5,
+            .half_h = if (g_native_4k) 0.0 else @as(f32, @floatFromInt(g_h)) * 0.5,
+            .min_x = if (g_native_4k) -2040.0 else -200.0,
+            .max_x = if (g_native_4k) 2040.0 else @as(f32, @floatFromInt(g_w)) + 200.0,
+            .min_y = if (g_native_4k) -1280.0 else -200.0,
+            .max_y = if (g_native_4k) 1280.0 else @as(f32, @floatFromInt(g_h)) + 200.0,
+        };
+        return 100 | (1 << 13);
+    }
+
+    if (g_intro_banner_t > 0.0) g_intro_banner_t = @max(0.0, g_intro_banner_t - dt);
+
+    if (bench_mode) {
         if (g_has_proc_map and g_map_spawns.len >= 2) {
-            // Smooth cinematic flythrough across real Tomiko Reactor (d3dm1.proc) spawns!
+            // Smooth cinematic flythrough across real Doom 3 spawns!
             const seg_f = g_world_time * 0.45;
             const seg_i: usize = @intFromFloat(@floor(seg_f));
             const frac = seg_f - @floor(seg_f);
@@ -2073,7 +2303,13 @@ fn svcStepAndSnap(
             firePlayerWeapon(sf);
         }
     } else {
-        if ((action_flags & 4) != 0) resetGameplay(); // R / OPTIONS = Instant Restart!
+        if ((action_flags & 4) != 0) {
+            // R / OPTIONS -> Return to Doom 3 Main Menu!
+            g_in_menu = true;
+            g_menu_cd = 0.25;
+            g_sfx.amb_pos_q16 = 0;
+            g_sfx.trigger(11);
+        }
         if ((action_flags & 1) != 0) g_flashlight_on = !g_flashlight_on;
         if (weapon_req >= 0 and weapon_req <= 2) {
             g_weapon = @intCast(weapon_req);
@@ -2132,6 +2368,7 @@ fn svcStepAndSnap(
 
     stepSimulation(dt, fwd, bench_mode);
 
+    g_tl_snap.in_menu = false;
     g_tl_snap.cam = .{
         .vdst = host.vtx_buf(buf_idx),
         .max_tris = host.max_tris(),
@@ -2168,6 +2405,10 @@ fn svcStepAndSnap(
 
 fn svcBuildFrame() callconv(.c) u32 {
     g_tl_snap.cam.tri_cnt = 0;
+    if (g_tl_snap.in_menu) {
+        emitTitleMarsScene(&g_tl_snap.cam, g_tl_snap.world_time);
+        return g_tl_snap.cam.tri_cnt;
+    }
     const lights = g_tl_snap.lights[0..g_tl_snap.num_lights];
     if (g_has_proc_map) {
         emitProcMap(&g_tl_snap.cam, lights, g_tl_snap.cur_area);
@@ -2185,26 +2426,76 @@ fn svcDrawHud(fb: [*]u32, w: u32, h: u32, fps_x10: u32, cpu_us: u32, gpu_us: u32
     const sc: u32 = if (w >= 3000) 4 else 2;
     const top_h: u32 = 13 * sc;
 
+    if (g_in_menu) {
+        // Authentic Doom 3 Main Menu overlay beside the 12-QPU 3D Rotating Red Planet Mars!
+        drawRect(fb, w, w, h, 0, 0, w, top_h, 0xFF0A_0505);
+        var hdr_buf: [128]u8 = undefined;
+        const hdr_str = std.fmt.bufPrint(&hdr_buf, "UNION AEROSPACE CORPORATION // MARS CITY  |  {d}x{d}->4K  |  {d}.{d} FPS  |  12-QPU", .{
+            w, h, fps_x10 / 10, fps_x10 % 10,
+        }) catch "";
+        host.draw_text(vfb, w, w, h, 24, 2 * sc, hdr_str.ptr, @intCast(hdr_str.len), 0xFFFF_5038, sc);
+
+        const lx: u32 = w / 16;
+        const ty: u32 = h / 5;
+        const title_sc: u32 = sc * 4;
+        host.draw_text(vfb, w, w, h, lx, ty, "DOOM 3", 6, 0xFFFF_3018, title_sc);
+        host.draw_text(vfb, w, w, h, lx + 4, ty + 11 * title_sc, "REMOX BARE-METAL A7/12-QPU ENGINE  [doom3-data.rpg]", 51, 0xFFB0_C8D8, sc);
+        drawRect(fb, w, w, h, lx, ty + 13 * title_sc, w / 2 - lx, 3, 0xFFFF_3818);
+
+        const items = [3][]const u8{
+            "NEW GAME   -  MARS CITY HANGAR (ARRIVAL)",
+            "CHAPTER 1  -  MARS CITY RECEPTION LOBBY",
+            "COMBAT     -  TOMIKO REACTOR (d3dm1)",
+        };
+        const subs = [3][]const u8{
+            "maps/game/mars_city1.proc  |  56 areas, 466 baked lights",
+            "maps/game/mars_city1.proc  |  UAC Mars City Main Concourse",
+            "maps/game/mp/d3dm1.proc    |  Imps, Z-Sec, Pinky & Hellknight",
+        };
+        const my0: u32 = ty + 16 * title_sc;
+        const step_y: u32 = 34 * sc;
+        for (items, 0..) |label, idx| {
+            const y = my0 + @as(u32, @intCast(idx)) * step_y;
+            const sel = (g_menu_sel == idx);
+            if (sel) {
+                drawRect(fb, w, w, h, lx - 14, y - 6, w / 2 - lx + 16, 26 * sc, 0xFF28_0B08);
+                drawRect(fb, w, w, h, lx - 14, y - 6, 6, 26 * sc, 0xFFFF_3818);
+            }
+            const col: u32 = if (sel) 0xFFFF_F0E0 else 0xFF90_9AA4;
+            const pfx: []const u8 = if (sel) "> " else "  ";
+            host.draw_text(vfb, w, w, h, lx, y, pfx.ptr, 2, 0xFFFF_3818, sc);
+            host.draw_text(vfb, w, w, h, lx + 16 * sc, y, label.ptr, @intCast(label.len), col, sc);
+            host.draw_text(vfb, w, w, h, lx + 16 * sc, y + 11 * sc, subs[idx].ptr, @intCast(subs[idx].len), if (sel) 0xFFFF_8860 else 0xFF58_6470, if (sc > 1) sc - 1 else 1);
+        }
+
+        const bot_y: u32 = h - 22 * sc;
+        drawRect(fb, w, w, h, 0, bot_y - 6, w, 22 * sc + 6, 0xFF0A_0505);
+        const hint = "W/S OR L-STICK: SELECT   |   ENTER / SPACE / CLICK / CROSS / R2: LAUNCH   |   1/2/3: QUICK START   |   2x ESC/PS: EXIT";
+        host.draw_text(vfb, w, w, h, 24, bot_y + 2 * sc, hint, hint.len, 0xFFD0_DCE8, if (sc > 1) sc - 1 else 1);
+        return;
+    }
+
     drawRect(fb, w, w, h, 0, 0, w, top_h, 0xFF08_0E16);
     var top_buf: [128]u8 = undefined;
+    const map_tag: []const u8 = if (g_has_proc_map)
+        (if (g_active_chapter == 0) "DOOM 3 [MARS CITY HANGAR]" else if (g_active_chapter == 1) "DOOM 3 [MARS CITY RECEPTION]" else "DOOM 3 [TOMIKO REACTOR]")
+    else if (g_using_real_assets)
+        "DOOM 3 [REAL PK4]"
+    else
+        "REMOX MARS HELL .rms";
     const top_str = if (g_victory)
-        "MARS BASE SECURED - CYBER-HELLKNIGHT SLAIN!  [R / OPTIONS = PLAY AGAIN]"
-    else if (g_boss_alive and g_pz > 52.0)
-        std.fmt.bufPrint(&top_buf, "BOSS: CYBER-HELLKNIGHT  HP {d}/{d}  |  {d}.{d} FPS", .{ @as(u32, @intFromFloat(@max(g_boss_hp, 0))), @as(u32, @intFromFloat(g_boss_max_hp)), fps_x10 / 10, fps_x10 % 10 }) catch ""
+        "MARS BASE SECURED - CYBER-HELLKNIGHT SLAIN!  [R / OPTIONS = MENU]"
+    else if (g_boss_alive and g_active_chapter == 2)
+        std.fmt.bufPrint(&top_buf, "{s} | {d}x{d}->4K | {d}.{d} FPS | 12-QPU {d}us | TRIS {d}", .{
+            map_tag, w, h, fps_x10 / 10, fps_x10 % 10, gpu_us, tris,
+        }) catch ""
     else
         std.fmt.bufPrint(&top_buf, "{s} | {d}x{d}->4K | {d}.{d} FPS | 12-QPU {d}us | TRIS {d}", .{
-            if (g_has_proc_map) "DOOM 3 [d3dm1.proc]" else if (g_using_real_assets) "DOOM 3 [REAL PK4]" else "REMOX MARS HELL .rms",
-            w, h, fps_x10 / 10, fps_x10 % 10, gpu_us, tris,
+            map_tag, w, h, fps_x10 / 10, fps_x10 % 10, gpu_us, tris,
         }) catch "";
-    const top_col: u32 = if (g_victory) 0xFF30_FFA0 else if (g_boss_alive and g_pz > 52.0) 0xFFFF_3828 else 0xFF58_E8FF;
+    const top_col: u32 = if (g_victory) 0xFF30_FFA0 else 0xFF58_E8FF;
     host.draw_text(vfb, w, w, h, 16, 2 * sc, top_str.ptr, @intCast(top_str.len), top_col, sc);
     _ = cpu_us;
-
-    // Boss HP red progress line under top bar in Hell Breach!
-    if (g_boss_alive and g_pz > 52.0) {
-        const bw: u32 = @intFromFloat(std.math.clamp(g_boss_hp / g_boss_max_hp, 0.0, 1.0) * @as(f32, @floatFromInt(w)));
-        drawRect(fb, w, w, h, 0, top_h, bw, 5, 0xFFFF_2818);
-    }
 
     // Dynamic Crosshair (crimson on hit, amber when locked onto a demon, cyan with flashlight!)
     const ch_col: u32 = if (g_hit_marker_t > 0.0) 0xFFFF_2020 else if (g_target_locked) 0xFFFF_B020 else if (g_flashlight_on) 0xFF40_F0FF else 0xFFD0_D8E0;
@@ -2213,7 +2504,7 @@ fn svcDrawHud(fb: [*]u32, w: u32, h: u32, fps_x10: u32, cpu_us: u32, gpu_us: u32
     drawRect(fb, w, w, h, cx - 1, cy - 11, 2, 7, ch_col);
     drawRect(fb, w, w, h, cx - 1, cy + 5, 2, 7, ch_col);
 
-    // Bottom-left UAC Health Bar + Kills Progress
+    // Bottom-left UAC Health Bar + Objective / Kills Progress
     const bar_w: u32 = w / 6;
     const bar_h: u32 = @max(14, h / 55);
     const bx: u32 = 28;
@@ -2222,8 +2513,11 @@ fn svcDrawHud(fb: [*]u32, w: u32, h: u32, fps_x10: u32, cpu_us: u32, gpu_us: u32
     const hp_fill: u32 = @intFromFloat(std.math.clamp(g_hp * 0.01, 0.0, 1.0) * @as(f32, @floatFromInt(bar_w)));
     const hp_col: u32 = if (g_hp >= 65.0) 0xFF18_E6A0 else if (g_hp >= 30.0) 0xFFFF_A018 else 0xFFFF_2020;
     if (hp_fill > 0) drawRect(fb, w, w, h, bx, by, hp_fill, bar_h, hp_col);
-    var hp_buf: [48]u8 = undefined;
-    const hp_str = std.fmt.bufPrint(&hp_buf, "HP {d}  KILLS {d}/{d}", .{ @as(u32, @intFromFloat(g_hp)), g_kills, g_total_enemies }) catch "";
+    var hp_buf: [64]u8 = undefined;
+    const hp_str = if (g_total_enemies == 0)
+        std.fmt.bufPrint(&hp_buf, "HP {d}  MARS CITY [R/OPT=MENU]", .{@as(u32, @intFromFloat(g_hp))}) catch ""
+    else
+        std.fmt.bufPrint(&hp_buf, "HP {d}  KILLS {d}/{d}", .{ @as(u32, @intFromFloat(g_hp)), g_kills, g_total_enemies }) catch "";
     host.draw_text(vfb, w, w, h, bx, by - 13 * sc, hp_str.ptr, @intCast(hp_str.len), hp_col, sc);
 
     // Bottom-right Weapon & Mode Indicator

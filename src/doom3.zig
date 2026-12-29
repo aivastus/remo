@@ -315,7 +315,8 @@ pub fn run(stats: *net_mod.LiveStats, net_stack: *net_mod.NetStack) u8 {
                     last_esc_us = now;
                 }
                 if (k == 0x09 and !hid.key_repeat) action_flags |= 1; // F = Flashlight
-                if (k == 0x15 and !hid.key_repeat) action_flags |= 4; // R = Quick Restart
+                if (k == 0x15 and !hid.key_repeat) action_flags |= 4; // R = Menu / Restart
+                if (k == 0x28 and !hid.key_repeat) action_flags |= 8; // ENTER = Confirm Menu!
                 if (k == 0x1E) weapon_req = 0; // 1 = Shotgun
                 if (k == 0x1F) weapon_req = 1; // 2 = Plasma Rifle
                 if (k == 0x20) weapon_req = 2; // 3 = BFG-9000
@@ -486,13 +487,20 @@ pub fn run(stats: *net_mod.LiveStats, net_stack: *net_mod.NetStack) u8 {
             const bot_rows: u32 = 44 * sc;
             const row_bytes: usize = @as(usize, w) * 4;
             const cy = h >> 1;
-            invCacheRange(page_arm, @as(usize, top_h) * row_bytes);
-            invCacheRange(page_arm + @as(usize, h - bot_rows) * row_bytes, @as(usize, bot_rows) * row_bytes);
-            invCacheRange(page_arm + @as(usize, cy - 16) * row_bytes, 32 * row_bytes);
-            svc.draw_hud(@ptrFromInt(page_arm), w, h, live_fps_x10, cpu_us, v3d.info.last_bin_us + v3d.info.last_ren_us, render_tris);
-            cleanInvCacheRange(page_arm, @as(usize, top_h) * row_bytes);
-            cleanInvCacheRange(page_arm + @as(usize, h - bot_rows) * row_bytes, @as(usize, bot_rows) * row_bytes);
-            cleanInvCacheRange(page_arm + @as(usize, cy - 16) * row_bytes, 32 * row_bytes);
+            const in_menu = (feedback_bits & (1 << 13)) != 0;
+            if (in_menu) {
+                invCacheRange(page_arm, @as(usize, h) * row_bytes);
+                svc.draw_hud(@ptrFromInt(page_arm), w, h, live_fps_x10, cpu_us, v3d.info.last_bin_us + v3d.info.last_ren_us, render_tris);
+                cleanInvCacheRange(page_arm, @as(usize, h) * row_bytes);
+            } else {
+                invCacheRange(page_arm, @as(usize, top_h) * row_bytes);
+                invCacheRange(page_arm + @as(usize, h - bot_rows) * row_bytes, @as(usize, bot_rows) * row_bytes);
+                invCacheRange(page_arm + @as(usize, cy - 16) * row_bytes, 32 * row_bytes);
+                svc.draw_hud(@ptrFromInt(page_arm), w, h, live_fps_x10, cpu_us, v3d.info.last_bin_us + v3d.info.last_ren_us, render_tris);
+                cleanInvCacheRange(page_arm, @as(usize, top_h) * row_bytes);
+                cleanInvCacheRange(page_arm + @as(usize, h - bot_rows) * row_bytes, @as(usize, bot_rows) * row_bytes);
+                cleanInvCacheRange(page_arm + @as(usize, cy - 16) * row_bytes, 32 * row_bytes);
+            }
 
             uhd_second = draw_second;
             if (native_4k) {
