@@ -751,10 +751,9 @@ pub fn run(stats: *net_mod.LiveStats, net_stack: *net_mod.NetStack) u8 {
             if (!native_4k) _ = mailbox.setUhdPlaneScaled(uhd.base, w, h, w * 4);
             continue;
         }
-        const in_menu_now = (feedback_bits & (1 << 13)) != 0;
+        const in_menu_fb = (feedback_bits & (1 << 13)) != 0;
 
         if (!bench_mode and net_stack.eth.gamepad.present and (now -% last_fb_us) >= 45_000) {
-            const in_menu_fb = (feedback_bits & (1 << 13)) != 0;
             const hp_i = feedback_bits & 0xFF;
             const wep = (feedback_bits >> 8) & 3;
             const muzzle = !in_menu_fb and (feedback_bits & (1 << 10)) != 0;
@@ -789,12 +788,14 @@ pub fn run(stats: *net_mod.LiveStats, net_stack: *net_mod.NetStack) u8 {
             }
         }
 
-        // 2. Render frame: Real looping `introloop.RoQ` Mars video in Main Menu, or 12-QPU VideoCore IV 3D in-game!
+        // 2. Render frame: Real looping `introloop.RoQ` UAC holographic globe during Opening Briefing,
+        //    or 12-QPU VideoCore IV 3D (Red Planet Mars on Main Menu / Photoreal D3M5 in-game)!
         const draw_second = if (bench_mode) uhd_second else !uhd_second;
         const page_arm: usize = if (draw_second) uhd.back else uhd.base;
         const page_bus: u32 = hw.toBusUncached(page_arm);
         var batch_cnt: u32 = 0;
-        const used_roq_bg = in_menu_now and menu_roq.active and !native_4k and menu_roq.stepAndBlit(@ptrFromInt(page_arm), w, h);
+        const in_briefing = (feedback_bits & (1 << 24)) != 0;
+        const used_roq_bg = in_briefing and menu_roq.active and !native_4k and menu_roq.stepAndBlit(@ptrFromInt(page_arm), w, h);
         const ok = if (used_roq_bg)
             true
         else if (native_4k)
@@ -830,25 +831,26 @@ pub fn run(stats: *net_mod.LiveStats, net_stack: *net_mod.NetStack) u8 {
             }
             const sc: u32 = if (w >= 3000) 4 else 2;
             const top_h: u32 = 13 * sc + 6;
-            const bot_rows: u32 = 44 * sc;
+            const bot_rows: u32 = 56 * sc;
             const row_bytes: usize = @as(usize, w) * 4;
             const cy = h >> 1;
             const in_menu = (feedback_bits & (1 << 13)) != 0;
+            const hud_full_overlay = (feedback_bits & (1 << 25)) != 0;
             const hud_t0 = hw.nowUs();
             if (cam_mode and req_cam_nohud) {
                 // Pixel-pure 3D render with zero HUD overlay for exact NVIDIA FLIP evaluation!
-            } else if (in_menu) {
+            } else if (in_menu or hud_full_overlay) {
                 if (!used_roq_bg) invCacheRange(page_arm, @as(usize, h) * row_bytes);
                 svc.draw_hud(@ptrFromInt(page_arm), w, h, live_fps_x10, cpu_us, v3d.info.last_bin_us + v3d.info.last_ren_us, render_tris);
                 cleanInvCacheRange(page_arm, @as(usize, h) * row_bytes);
             } else {
                 invCacheRange(page_arm, @as(usize, top_h) * row_bytes);
                 invCacheRange(page_arm + @as(usize, h - bot_rows) * row_bytes, @as(usize, bot_rows) * row_bytes);
-                invCacheRange(page_arm + @as(usize, cy - 16) * row_bytes, 32 * row_bytes);
+                invCacheRange(page_arm + @as(usize, cy - 24) * row_bytes, 48 * row_bytes);
                 svc.draw_hud(@ptrFromInt(page_arm), w, h, live_fps_x10, cpu_us, v3d.info.last_bin_us + v3d.info.last_ren_us, render_tris);
                 cleanInvCacheRange(page_arm, @as(usize, top_h) * row_bytes);
                 cleanInvCacheRange(page_arm + @as(usize, h - bot_rows) * row_bytes, @as(usize, bot_rows) * row_bytes);
-                cleanInvCacheRange(page_arm + @as(usize, cy - 16) * row_bytes, 32 * row_bytes);
+                cleanInvCacheRange(page_arm + @as(usize, cy - 24) * row_bytes, 48 * row_bytes);
             }
             const hud_us: u32 = @truncate(hw.nowUs() -% hud_t0);
 

@@ -637,6 +637,8 @@ def compile_hq_d3m5(paks, mat_db, map_rel: str, max_edge: float = 0.65, max_subd
             adj.setdefault(b, set()).add(a)
 
     # 2. Parse func_static, func_door, func_plat, barrels, medkits (both inline .proc & external .lwo!)
+    # On mars_city1 (playable arrival campaign), omit closed func_door leaves so airlocks are walkable!
+    use_doors = include_doors and ("mars_city1" not in map_rel.lower())
     ent_xforms = {}
     lwo_ents = []  # (model_path, ox, oy, oz, rot)
     DEFAULT_LWO_MODELS = {
@@ -649,7 +651,7 @@ def compile_hq_d3m5(paks, mat_db, map_rel: str, max_edge: float = 0.65, max_subd
         if not cm:
             continue
         cls = cm.group(1)
-        is_proc_ent = (cls == "func_static" or (include_doors and cls in ("func_door", "func_plat")))
+        is_proc_ent = (cls == "func_static" or (use_doors and cls in ("func_door", "func_plat")))
         def_lwo = DEFAULT_LWO_MODELS.get(cls)
         if not is_proc_ent and def_lwo is None:
             continue
@@ -960,12 +962,47 @@ def compile_hq_d3m5(paks, mat_db, map_rel: str, max_edge: float = 0.65, max_subd
             is_sq = ("square" in tex_l)
             hq_lights.append((lox, loy, loz, ex_p, ey_p, ez_p, rx, ry, rz, cr, cg, cb, nosh, is_amb, is_sq, rot_m))
             out_lights.append((ex_p, ey_p, ez_p, cr, cg, cb, max(rx, ry, rz)))
-        elif cls in ("info_player_start", "info_player_deathmatch"):
+        elif cls in ("info_player_start", "info_player_deathmatch", "info_player_teleport"):
+            nm = re.search(r"\"name\"\s+\"([^\"]+)\"", ent)
+            ename = nm.group(1) if nm else ""
             am = re.search(r"\"angle\"\s+\"([-\d.eE+]+)\"", ent)
             ang_deg = float(am.group(1)) if am else 0.0
             yaw = (math.pi * 0.5) - math.radians(ang_deg)
-            spawns.append((ox * SCALE, oz * SCALE, oy * SCALE, yaw))
-            entities_out.append((ox * SCALE, oz * SCALE, oy * SCALE, yaw, 30, 0, 0.0))
+            pos_t = (ox * SCALE, oz * SCALE, oy * SCALE, yaw)
+            if cls == "info_player_teleport":
+                # In mars_city1, info_player_teleport_1 is the EXACT playable Hangar arrival spawn!
+                if ename == "info_player_teleport_1":
+                    spawns.insert(0, pos_t)
+                    entities_out.append((ox * SCALE, oz * SCALE, oy * SCALE, yaw, 30, 0, 0.0))
+            else:
+                spawns.append(pos_t)
+                entities_out.append((ox * SCALE, oz * SCALE, oy * SCALE, yaw, 30, 0, 0.0))
+        elif cls.startswith("monster_"):
+            am = re.search(r"\"angle\"\s+\"([-\d.eE+]+)\"", ent)
+            yaw = (math.pi * 0.5) - math.radians(float(am.group(1)) if am else 0.0)
+            cl = cls.lower()
+            if "imp" in cl or "maggot" in cl or "trite" in cl or "tick" in cl:
+                ek, hp = 1, 120.0
+            elif "pinky" in cl or "revenant" in cl or "archvile" in cl:
+                ek, hp = 2, 220.0
+            elif "hellknight" in cl or "mancubus" in cl or "cyberdemon" in cl or "guardian" in cl or "sabaoth" in cl or "vagary" in cl:
+                ek, hp = 3, 450.0
+            else:
+                ek, hp = 0, 90.0
+            entities_out.append((ox * SCALE, oz * SCALE, oy * SCALE, yaw, ek, 0, hp))
+        elif cls.startswith("marscity_security") or cls.startswith("char_sentry") or cls.startswith("char_labcoat"):
+            am = re.search(r"\"angle\"\s+\"([-\d.eE+]+)\"", ent)
+            yaw = (math.pi * 0.5) - math.radians(float(am.group(1)) if am else 0.0)
+            # kind = 35 -> Friendly UAC NPC (e.g. Officer R. Cooper in Mars City Hangar!)
+            nm = re.search(r"\"name\"\s+\"([^\"]+)\"", ent)
+            sub = 1 if (nm and nm.group(1) == "marscity_security_goggles_pda_2") else 0
+            entities_out.append((ox * SCALE, oz * SCALE, oy * SCALE, yaw, 35, sub, 100.0))
+        elif "barrel" in cls.lower():
+            entities_out.append((ox * SCALE, oz * SCALE, oy * SCALE, 0.0, 10, 0, 25.0))
+        elif cls.startswith("item_medkit") or cls.startswith("item_armor"):
+            entities_out.append((ox * SCALE, oz * SCALE, oy * SCALE, 0.0, 20, 0, 25.0))
+        elif cls.startswith("ammo_"):
+            entities_out.append((ox * SCALE, oz * SCALE, oy * SCALE, 0.0, 21, 0, 30.0))
 
     sx, sy, sz, syaw = spawns[0] if spawns else (0.0, 0.0, 0.0, 0.0)
 

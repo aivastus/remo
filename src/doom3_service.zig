@@ -110,6 +110,13 @@ const Pickup = struct {
     pos: Vec3 = .{ .x = 0, .y = 0, .z = 0 },
 };
 
+const Npc = struct {
+    active: bool = false,
+    pos: Vec3 = .{ .x = 0, .y = 0, .z = 0 },
+    yaw: f32 = 0,
+    is_cooper: bool = false,
+};
+
 const Box2D = struct { min_x: f32, max_x: f32, min_z: f32, max_z: f32 };
 
 const MAX_QUADS = 2600;
@@ -119,6 +126,7 @@ const MAX_BARRELS = 10;
 const MAX_PARTICLES = 64;
 const MAX_PROJS = 28;
 const MAX_PICKUPS = 12;
+const MAX_NPCS = 8;
 const MAX_LIGHTS = 12;
 
 var g_quads: [MAX_QUADS]WorldQuad = undefined;
@@ -130,6 +138,7 @@ var g_barrels: [MAX_BARRELS]Barrel = undefined;
 var g_particles: [MAX_PARTICLES]Particle = undefined;
 var g_projs: [MAX_PROJS]Projectile = undefined;
 var g_pickups: [MAX_PICKUPS]Pickup = undefined;
+var g_npcs: [MAX_NPCS]Npc = @splat(.{});
 var g_lights: [MAX_LIGHTS]DynLight = undefined;
 var g_num_lights: usize = 0;
 
@@ -187,6 +196,14 @@ var g_opt_crosshair: bool = true;
 var g_opt_start_light: bool = true;
 var g_active_level: u8 = 0;
 var g_intro_banner_t: f32 = 0.0;
+var g_briefing_active: bool = false;
+var g_briefing_t: f32 = 0.0;
+var g_holstered: bool = false;
+var g_interact_npc: bool = false;
+var g_cooper_talked: bool = false;
+var g_cooper_sub_t: f32 = 0.0;
+var g_prev_fire_btn: bool = false;
+var g_show_telemetry: bool = false;
 var g_cur_area: u32 = 0;
 var g_feet_y: f32 = 0.0;
 var g_vel_y: f32 = 0.0;
@@ -860,10 +877,6 @@ fn startLevel(level_idx: u8) void {
     }
 
     resetGameplay();
-    // Authentic Mars City Hangar Security Officer welcome voice on Level 0 (Arrival)!
-    if (lid == 0) {
-        g_sfx.trigger(12);
-    }
 }
 
 fn resetGameplay() void {
@@ -878,7 +891,12 @@ fn resetGameplay() void {
     g_ammo_shells = 32;
     g_ammo_cells = 160;
     g_weapon = 1;
-    g_flashlight_on = true;
+    g_flashlight_on = if (g_active_level == 0) false else g_opt_start_light;
+    g_holstered = false;
+    g_interact_npc = false;
+    g_cooper_talked = false;
+    g_cooper_sub_t = 0.0;
+    g_prev_fire_btn = false;
     g_fire_cd = 0;
     g_recoil = 0;
     g_muzzle_t = 0;
@@ -900,6 +918,7 @@ fn resetGameplay() void {
     for (&g_enemies) |*e| e.alive = false;
     for (&g_barrels) |*b| b.active = false;
     for (&g_pickups) |*pk| pk.active = false;
+    for (&g_npcs) |*np| np.active = false;
 
     if (g_has_proc_map and g_map_areas.len > 0) {
         g_px = g_map_spawn_pos.x;
@@ -910,10 +929,11 @@ fn resetGameplay() void {
         if (findFloorY(g_cur_area, g_px, g_feet_y + 0.8, g_pz)) |fy| g_feet_y = fy;
         g_py = g_feet_y + 1.55;
 
-        // Populate REAL .map monsters, explosive barrels & pickups closest to the player!
+        // Populate REAL .map monsters, friendly UAC NPCs (Officer R. Cooper!), explosive barrels & pickups!
         var e_cnt: usize = 0;
         var b_cnt: usize = 0;
         var p_cnt: usize = 0;
+        var n_cnt: usize = 0;
         for (g_map_ents) |ent| {
             const dpx = ent.x - g_px;
             const dpz = ent.z - g_pz;
@@ -945,6 +965,16 @@ fn resetGameplay() void {
                     g_boss_max_hp = hp;
                 }
                 e_cnt += 1;
+            } else if (ent.kind == 35 and n_cnt < MAX_NPCS) {
+                const ea = findAreaAt(ent.x, ent.y + 0.8, ent.z);
+                const ey = findFloorY(ea, ent.x, ent.y + 0.8, ent.z) orelse ent.y;
+                g_npcs[n_cnt] = .{
+                    .active = true,
+                    .pos = .{ .x = ent.x, .y = ey, .z = ent.z },
+                    .yaw = ent.yaw,
+                    .is_cooper = (ent.subtype == 1),
+                };
+                n_cnt += 1;
             } else if (ent.kind == 10 and b_cnt < MAX_BARRELS) {
                 const ea = findAreaAt(ent.x, ent.y + 0.8, ent.z);
                 const ey = findFloorY(ea, ent.x, ent.y + 0.8, ent.z) orelse ent.y;
@@ -991,6 +1021,17 @@ fn resetGameplay() void {
             }
         }
         g_total_enemies = @intCast(e_cnt);
+        // Authentic Mars City 1 Hangar Arrival: weapon starts holstered in the peaceful UAC Hangar,
+        // and face slightly toward Officer R. Cooper + UAC 4109 crates & orange Airlock Door!
+        g_holstered = (g_active_level == 0 and e_cnt == 0);
+        if (g_active_level == 0) {
+            for (g_npcs) |np| {
+                if (np.active and np.is_cooper) {
+                    g_yaw = std.math.atan2(np.pos.x - g_px, np.pos.z - g_pz) + 0.14;
+                    break;
+                }
+            }
+        }
         return;
     }
 
@@ -1131,6 +1172,8 @@ const TlSnap = struct {
     particles: [MAX_PARTICLES]Particle = undefined,
     projs: [MAX_PROJS]Projectile = undefined,
     pickups: [MAX_PICKUPS]Pickup = undefined,
+    npcs: [MAX_NPCS]Npc = @splat(.{}),
+    holstered: bool = false,
     weapon: u8 = 1,
     ammo_frac: f32 = 1.0,
     walk_bob: f32 = 0,
@@ -1466,6 +1509,14 @@ inline fn shadeProcVertex(cam: *const CamCtx, lights: []const DynLight, p: Vec3,
     }
 
     if (g_is_d3m5) {
+        if (g_active_level == 0 and !g_cam_nohud) {
+            // Subtle warm Hangar exposure lift for cavernous Mars City 1 arrival (preserves pure FLIP mode!)
+            return .{
+                .r = std.math.clamp(lr * 1.75 + 0.055, 0.0, 1.0),
+                .g = std.math.clamp(lg * 1.70 + 0.050, 0.0, 1.0),
+                .b = std.math.clamp(lb * 1.65 + 0.048, 0.0, 1.0),
+            };
+        }
         // Exact Doom 3 linear-clamped shading (matches dhewm3 OpenGL r_gamma=1.0 with zero fake Reinhard lift!)
         return .{
             .r = std.math.clamp(lr, 0.0, 1.0),
@@ -1741,17 +1792,17 @@ fn emitMd5Weapon(cam: *CamCtx, model_idx: usize, bob_x: f32, bob_y: f32, kick: f
     return true;
 }
 
-/// Iconic Doom 3 Title Screen 3D Scene: Rotating Red Planet Mars + UAC Orbital Ring in OLED Space!
+/// Iconic Doom 3 Title Screen 3D Scene: Centered Red Planet Mars in Starry Space (exact match to Classic Doom 3!)
 fn emitTitleMarsScene(cam: *CamCtx, t: f32) void {
     const uv = tex.tileUv(.hell_stone);
     const u_span = uv.u1 - uv.u0;
     const v_span = uv.v1 - uv.v0;
-    const center = Vec3{ .x = 1.15, .y = 0.0, .z = 4.6 };
-    const radius: f32 = 1.68;
-    const sun = (Vec3{ .x = 0.72, .y = 0.28, .z = -0.64 }).norm();
-    const spin = t * 0.22;
-    const rings: usize = 16;
-    const segs: usize = 28;
+    const center = Vec3{ .x = 0.0, .y = -0.18, .z = 3.92 };
+    const radius: f32 = 1.88;
+    const sun = (Vec3{ .x = 0.06, .y = 0.88, .z = -0.47 }).norm();
+    const spin = t * 0.14;
+    const rings: usize = 20;
+    const segs: usize = 32;
 
     for (0..rings) |ri| {
         const lat0 = (@as(f32, @floatFromInt(ri)) / @as(f32, rings) - 0.5) * std.math.pi;
@@ -1770,7 +1821,6 @@ fn emitTitleMarsScene(cam: *CamCtx, t: f32) void {
             const n10 = Vec3{ .x = r0 * @cos(lon1), .y = y0, .z = r0 * @sin(lon1) };
             const n11 = Vec3{ .x = r1 * @cos(lon1), .y = y1, .z = r1 * @sin(lon1) };
             const n01 = Vec3{ .x = r1 * @cos(lon0), .y = y1, .z = r1 * @sin(lon0) };
-            // Backface cull away-facing hemisphere of Mars!
             const mid = n00.add(n11);
             if (mid.z > 0.25) continue;
 
@@ -1784,33 +1834,16 @@ fn emitTitleMarsScene(cam: *CamCtx, t: f32) void {
                 const n = ns[k];
                 const p = center.add(n.scale(radius));
                 const ndl = @max(0.0, n.dot(sun));
-                // Atmospheric crimson terminator rim glow (signature Doom 3 title look!)
+                const top_glow = @max(0.0, n.y) * @max(0.0, n.y) * 0.55;
                 const rim_f = std.math.clamp(1.0 + n.z, 0.0, 1.0);
-                const rim = rim_f * rim_f * rim_f * 0.65;
-                const rr = std.math.clamp(0.06 + ndl * 1.45 + rim * 1.15, 0.0, 1.0);
-                const rg = std.math.clamp(0.02 + ndl * 0.62 + rim * 0.32, 0.0, 1.0);
-                const rb = std.math.clamp(0.015 + ndl * 0.28 + rim * 0.12, 0.0, 1.0);
+                const rim = rim_f * rim_f * @max(0.0, n.y + 0.35) * 0.42;
+                const rr = std.math.clamp(0.03 + ndl * 1.42 + top_glow * 0.95 + rim * 0.90, 0.0, 1.0);
+                const rg = std.math.clamp(0.012 + ndl * 0.72 + top_glow * 0.62 + rim * 0.45, 0.0, 1.0);
+                const rb = std.math.clamp(0.008 + ndl * 0.40 + top_glow * 0.36 + rim * 0.22, 0.0, 1.0);
                 lv[k] = .{ .v = p, .r = rr, .g = rg, .b = rb, .u = uvs[k][0], .tv = uvs[k][1] };
             }
             emitProjectedTri(cam, lv[0], lv[1], lv[2]);
             emitProjectedTri(cam, lv[0], lv[2], lv[3]);
-        }
-    }
-
-    // Subtle glowing UAC orbital telemetry ring around Mars!
-    const ruv = tex.tileUv(.white_emissive);
-    const orad: f32 = 2.15;
-    const oseg: usize = 36;
-    for (0..oseg) |i| {
-        const a0 = (@as(f32, @floatFromInt(i)) / @as(f32, oseg)) * 6.283185 - t * 0.15;
-        const a1 = (@as(f32, @floatFromInt(i + 1)) / @as(f32, oseg)) * 6.283185 - t * 0.15;
-        const p0 = Vec3{ .x = center.x + @cos(a0) * orad, .y = center.y + @sin(a0) * 0.42, .z = center.z + @sin(a0) * orad };
-        const p1 = Vec3{ .x = center.x + @cos(a1) * orad, .y = center.y + @sin(a1) * 0.42, .z = center.z + @sin(a1) * orad };
-        const p2 = Vec3{ .x = p1.x, .y = p1.y + 0.032, .z = p1.z };
-        const p3 = Vec3{ .x = p0.x, .y = p0.y + 0.032, .z = p0.z };
-        if (p0.z > 0.5 and p1.z > 0.5) {
-            emitProjectedTri(cam, .{ .v = p0, .r = 0.85, .g = 0.22, .b = 0.08, .u = ruv.u0, .tv = ruv.v0 }, .{ .v = p1, .r = 0.85, .g = 0.22, .b = 0.08, .u = ruv.u1, .tv = ruv.v0 }, .{ .v = p2, .r = 0.95, .g = 0.35, .b = 0.12, .u = ruv.u1, .tv = ruv.v1 });
-            emitProjectedTri(cam, .{ .v = p0, .r = 0.85, .g = 0.22, .b = 0.08, .u = ruv.u0, .tv = ruv.v0 }, .{ .v = p2, .r = 0.95, .g = 0.35, .b = 0.12, .u = ruv.u1, .tv = ruv.v1 }, .{ .v = p3, .r = 0.95, .g = 0.35, .b = 0.12, .u = ruv.u0, .tv = ruv.v1 });
         }
     }
 }
@@ -2047,8 +2080,24 @@ fn emitEnemiesAndPropsSlice(snap: *const TlSnap, cam: *CamCtx, parity: u2, xv_bu
         }
     }
 
+    // 7b. Friendly UAC NPCs (Officer R. Cooper in Mars City Hangar!) using real id Software `.md5mesh`!
+    if (parity == 0 or parity == 1) {
+        for (snap.npcs) |np| {
+            if (!np.active) continue;
+            const fake_e = Enemy{
+                .alive = true,
+                .kind = .trooper,
+                .pos = np.pos,
+                .yaw = np.yaw,
+                .anim_t = 0.0,
+            };
+            const sec_tint: Rgb = .{ .r = 0.54, .g = 0.58, .b = 0.64 };
+            _ = emitMd5Monster(cam, lights, 0, fake_e, sec_tint, xv_buf);
+        }
+    }
+
     // 8. Real id Software Doom 3 `.md5mesh` 1st-Person Viewmodel Weapons (emitted on Core 1 only!)
-    if (parity == 2) return;
+    if (parity == 2 or snap.holstered) return;
     const bob_x = @sin(snap.walk_bob) * 0.018;
     const bob_y = @abs(@cos(snap.walk_bob)) * 0.016;
     const kick = snap.recoil * 0.09;
@@ -2179,6 +2228,27 @@ fn stepSimulation(dt: f32, fwd: Vec3, bench_mode: bool) void {
     if (g_hit_marker_t > 0) g_hit_marker_t = @max(0.0, g_hit_marker_t - dt);
     if (g_boom_t > 0) g_boom_t = @max(0.0, g_boom_t - dt);
     if (g_shake_t > 0) g_shake_t = @max(0.0, g_shake_t - dt);
+    if (g_cooper_sub_t > 0) g_cooper_sub_t = @max(0.0, g_cooper_sub_t - dt);
+
+    // Friendly UAC NPC Interaction Detection (Officer R. Cooper in Mars City Hangar!)
+    g_interact_npc = false;
+    for (&g_npcs) |*np| {
+        if (!np.active) continue;
+        const to_n = Vec3{ .x = np.pos.x - g_px, .y = (np.pos.y + 1.35) - g_py, .z = np.pos.z - g_pz };
+        const d2 = to_n.lenSq();
+        if (d2 < 26.0) {
+            const inv_d = 1.0 / @sqrt(@max(d2, 0.01));
+            if (to_n.scale(inv_d).dot(fwd) > 0.80) {
+                g_interact_npc = true;
+                // Officer R. Cooper turns subtly toward the arriving marine!
+                const want_yaw = std.math.atan2(g_px - np.pos.x, g_pz - np.pos.z);
+                var yd = want_yaw - np.yaw;
+                while (yd > std.math.pi) yd -= 6.283185;
+                while (yd < -std.math.pi) yd += 6.283185;
+                np.yaw += std.math.clamp(yd, -2.5 * dt, 2.5 * dt);
+            }
+        }
+    }
 
     // Periodic sparking broken overhead conduit in Sector 0 (classic Doom 3 atmosphere!)
     g_spark_cd -= dt;
@@ -2658,6 +2728,9 @@ fn svcInit(callbacks: *const abi.Doom3Host, w: u32, h: u32, native_4k: u32, use_
     g_menu_intro_req = false;
     g_active_level = 0;
     g_intro_banner_t = 0.0;
+    g_briefing_active = false;
+    g_briefing_t = 0.0;
+    g_show_telemetry = false;
     resetGameplay();
     return @intCast(g_num_quads);
 }
@@ -2684,8 +2757,8 @@ fn menuBottomBarRects(w: u32, h: u32) [8]MenuRect {
     const btn_w = @divTrunc(m.bw * 292, 1000);
     const gap = @divTrunc(m.bw * 16, 1000);
     const row_x0 = m.bx0 + @divTrunc(m.bw * 44, 1000);
-    const sub_w = @divTrunc(m.bw * 142, 1000);
-    const sub_x0 = m.bx0 + m.bw - sub_w * 4 - @divTrunc(m.bw * 24, 1000);
+    const sub_w = @divTrunc(m.bw * 156, 1000);
+    const sub_x0 = m.bx0 + m.bw - sub_w * 4 - @divTrunc(m.bw * 20, 1000);
     return .{
         .{ .x = row_x0 + 0 * (btn_w + gap), .y = top_y, .w = btn_w, .h = top_h }, // 0: NEW GAME
         .{ .x = row_x0 + 1 * (btn_w + gap), .y = top_y, .w = btn_w, .h = top_h }, // 1: LOAD GAME
@@ -2710,10 +2783,10 @@ fn menuModalRect(w: u32, h: u32) MenuRect {
     };
 }
 
-fn launchFromMenu(level_idx: u8) void {
+fn finishLaunchFromMenu(level_idx: u8) void {
     g_menu_tab = 0;
+    g_briefing_active = false;
     startLevel(level_idx);
-    g_flashlight_on = g_opt_start_light;
     // Apply selected Doom 3 difficulty (Recruit 0.7x, Marine 1.0x, Veteran 1.35x, Nightmare 1.8x HP)!
     const hp_mul: f32 = switch (g_menu_diff) {
         0 => 0.70,
@@ -2726,6 +2799,18 @@ fn launchFromMenu(level_idx: u8) void {
         e.max_hp *= hp_mul;
         e.hp = e.max_hp;
     }
+}
+
+fn launchFromMenu(level_idx: u8, with_briefing: bool) void {
+    g_menu_tab = 0;
+    if (with_briefing and level_idx == 0) {
+        // Play Authentic Doom 3 UAC Corporate Briefing & Traffic Control Arrival Sequence -> Mars City Hangar!
+        g_briefing_active = true;
+        g_briefing_t = 0.0;
+        g_in_menu = true;
+        return;
+    }
+    finishLaunchFromMenu(level_idx);
 }
 
 fn activateBottomBar(idx: u8) void {
@@ -2773,11 +2858,28 @@ fn svcStepAndSnap(
     const playbench_mode = (mode_code == 2 or mode_code == 3);
     const cam_mode = (mode_code == 4);
     const req_lvl: u8 = @intCast((bench_mode_u >> 8) & 0x1F);
+    g_show_telemetry = (bench_mode or playbench_mode);
     if (cam_mode) {
         g_in_menu = false;
+        g_briefing_active = false;
     } else if (bench_mode or playbench_mode) {
         if (g_in_menu) {
+            g_briefing_active = false;
             startLevel(if (playbench_mode) req_lvl else 2);
+        }
+    } else if (g_briefing_active) {
+        // Authentic Doom 3 New Game Opening Briefing (`introloop.RoQ` holographic globe + Traffic Control -> Mars City Hangar!)
+        g_world_time += dt;
+        g_briefing_t += dt;
+        const skip_btn = ((action_flags & (8 | 32 | 64)) != 0);
+        if (g_briefing_t >= 11.2 or (g_briefing_t >= 0.45 and skip_btn)) {
+            g_sfx.trigger(11);
+            finishLaunchFromMenu(0);
+        } else {
+            g_tl_snap.in_menu = true;
+            g_tl_snap.world_time = g_world_time;
+            g_tl_snap.cam.tri_cnt = 0;
+            return 100 | (1 << 13) | (1 << 24);
         }
     } else if (g_in_menu) {
         g_world_time += dt;
@@ -2875,7 +2977,7 @@ fn svcStepAndSnap(
                     } else if (rel_y >= 305) {
                         if (rel_x < @divTrunc(modal.w * 65, 100)) {
                             g_sfx.trigger(11);
-                            launchFromMenu(g_menu_level);
+                            launchFromMenu(g_menu_level, true);
                         } else {
                             g_menu_tab = 0;
                             g_sfx.trigger(11);
@@ -2888,7 +2990,7 @@ fn svcStepAndSnap(
                         if (lid < 28) {
                             g_menu_level = lid;
                             g_sfx.trigger(11);
-                            launchFromMenu(lid);
+                            launchFromMenu(lid, false);
                         }
                     } else if (rel_y >= 320) {
                         if (rel_x < @divTrunc(modal.w, 3)) {
@@ -2903,10 +3005,10 @@ fn svcStepAndSnap(
                 } else if (g_menu_tab == 3) {
                     if (rel_y >= 80 and rel_y < 185) {
                         g_sfx.trigger(11);
-                        launchFromMenu(27);
+                        launchFromMenu(27, false);
                     } else if (rel_y >= 195 and rel_y < 300) {
                         g_sfx.trigger(11);
-                        launchFromMenu(2);
+                        launchFromMenu(2, false);
                     } else if (rel_y >= 310) {
                         g_menu_tab = 0;
                         g_sfx.trigger(11);
@@ -2974,7 +3076,7 @@ fn svcStepAndSnap(
             } else if (g_menu_tab == 1) {
                 if (enter_edge) {
                     g_sfx.trigger(11);
-                    launchFromMenu(g_menu_level);
+                    launchFromMenu(g_menu_level, true);
                 } else if (g_menu_cd <= 0.0) {
                     if (move_f > 0.4) {
                         g_menu_diff = (g_menu_diff + 3) % 4;
@@ -2997,7 +3099,7 @@ fn svcStepAndSnap(
             } else if (g_menu_tab == 2) {
                 if (enter_edge) {
                     g_sfx.trigger(11);
-                    launchFromMenu(g_menu_level);
+                    launchFromMenu(g_menu_level, false);
                 } else if (g_menu_cd <= 0.0) {
                     if (move_f > 0.4) {
                         g_menu_level = (g_menu_level + 27) % 28;
@@ -3024,7 +3126,7 @@ fn svcStepAndSnap(
             } else if (g_menu_tab == 3) {
                 if (enter_edge) {
                     g_sfx.trigger(11);
-                    launchFromMenu(if (g_menu_sub_sel == 0) 27 else 2);
+                    launchFromMenu(if (g_menu_sub_sel == 0) 27 else 2, false);
                 } else if (g_menu_cd <= 0.0 and (move_f > 0.4 or move_f < -0.4)) {
                     g_menu_sub_sel ^= 1;
                     g_menu_cd = 0.17;
@@ -3069,6 +3171,7 @@ fn svcStepAndSnap(
 
         const exit_bit: u32 = if (g_menu_exit_req) (1 << 14) else 0;
         const intro_bit: u32 = if (g_menu_intro_req) (1 << 15) else 0;
+        const brief_bit: u32 = if (g_briefing_active) (1 << 24) else 0;
         g_menu_exit_req = false;
         g_menu_intro_req = false;
 
@@ -3089,7 +3192,7 @@ fn svcStepAndSnap(
             .min_y = if (g_native_4k) -1280.0 else -200.0,
             .max_y = if (g_native_4k) 1280.0 else @as(f32, @floatFromInt(g_h)) + 200.0,
         };
-        return 100 | (1 << 13) | exit_bit | intro_bit;
+        return 100 | (1 << 13) | exit_bit | intro_bit | brief_bit;
     }
 
     if (g_intro_banner_t > 0.0) g_intro_banner_t = @max(0.0, g_intro_banner_t - dt);
@@ -3222,10 +3325,13 @@ fn svcStepAndSnap(
         if ((action_flags & 1) != 0) g_flashlight_on = !g_flashlight_on;
         if (weapon_req >= 0 and weapon_req <= 2) {
             g_weapon = @intCast(weapon_req);
+            g_holstered = false;
         } else if (weapon_req == 10) {
             g_weapon = (g_weapon + 1) % 3;
+            g_holstered = false;
         } else if (weapon_req == 11) {
             g_weapon = (g_weapon + 2) % 3;
+            g_holstered = false;
         }
         const sens_mul: f32 = if (g_opt_sens == 0) 0.70 else if (g_opt_sens == 2) 1.45 else 1.0;
         g_yaw += dyaw * sens_mul;
@@ -3259,7 +3365,15 @@ fn svcStepAndSnap(
                 g_sfx.trigger(8);
             }
         }
-        if (fire != 0) firePlayerWeapon(.{ .x = sy * @cos(g_pitch), .y = @sin(g_pitch), .z = cy * @cos(g_pitch) });
+        const fire_rising = ((fire != 0) and !g_prev_fire_btn) or ((action_flags & (8 | 64)) != 0);
+        g_prev_fire_btn = (fire != 0);
+        if (g_interact_npc and fire_rising) {
+            g_cooper_talked = true;
+            g_cooper_sub_t = 7.5;
+            g_sfx.trigger(12); // Play Officer R. Cooper Hangar welcome voice!
+        } else if (fire != 0 and !g_holstered) {
+            firePlayerWeapon(.{ .x = sy * @cos(g_pitch), .y = @sin(g_pitch), .z = cy * @cos(g_pitch) });
+        }
     }
 
     // Subtle camera screen shake on explosions/shotgun/hits!
@@ -3280,6 +3394,18 @@ fn svcStepAndSnap(
         stepSimulation(dt, fwd, bench_mode);
     } else {
         g_num_lights = 0; // Pure ray-traced baked Doom 3 lighting in cam_mode!
+        g_interact_npc = false;
+        if (!g_cam_nohud) {
+            for (g_npcs) |np| {
+                if (!np.active) continue;
+                const to_n = Vec3{ .x = np.pos.x - g_px, .y = (np.pos.y + 1.35) - g_py, .z = np.pos.z - g_pz };
+                const d2 = to_n.lenSq();
+                if (d2 < 26.0 and to_n.scale(1.0 / @sqrt(@max(d2, 0.01))).dot(fwd) > 0.80) {
+                    g_interact_npc = true;
+                    break;
+                }
+            }
+        }
     }
 
     g_tl_snap.in_menu = false;
@@ -3306,6 +3432,8 @@ fn svcStepAndSnap(
     g_tl_snap.particles = g_particles;
     g_tl_snap.projs = g_projs;
     g_tl_snap.pickups = g_pickups;
+    g_tl_snap.npcs = g_npcs;
+    g_tl_snap.holstered = g_holstered;
     g_tl_snap.weapon = g_weapon;
     g_tl_snap.ammo_frac = std.math.clamp(@as(f32, @floatFromInt(g_ammo_cells)) * (1.0 / 160.0), 0.1, 1.0);
     g_tl_snap.walk_bob = g_walk_bob;
@@ -3314,7 +3442,8 @@ fn svcStepAndSnap(
     g_tl_snap.world_time = g_world_time;
 
     const hp_u: u32 = @intFromFloat(std.math.clamp(g_hp, 0.0, 100.0));
-    return hp_u | (@as(u32, g_weapon) << 8) | (@as(u32, @intFromBool(g_muzzle_t > 0.0)) << 10) | (@as(u32, @intFromBool(g_damage_flash > 0.1)) << 11) | (@as(u32, @intFromBool(g_boom_t > 0.15)) << 12) | (@as(u32, @min(g_kills, 255)) << 16);
+    const hud_overlay_bit: u32 = if (g_interact_npc or g_cooper_sub_t > 0.0) (1 << 25) else 0;
+    return hp_u | (@as(u32, g_weapon) << 8) | (@as(u32, @intFromBool(g_muzzle_t > 0.0)) << 10) | (@as(u32, @intFromBool(g_damage_flash > 0.1)) << 11) | (@as(u32, @intFromBool(g_boom_t > 0.15)) << 12) | (@as(u32, @min(g_kills, 255)) << 16) | hud_overlay_bit;
 }
 
 fn svcBuildFrame() callconv(.c) u32 {
@@ -3657,6 +3786,22 @@ fn drawAuthenticDoom3MainMenu(fb: [*]u32, w: u32, h: u32) void {
     const m = menuBoxMetrics(w, h);
     const f_sc: u32 = if (w >= 3000) 2 else 1;
 
+    // 0. Crisp starry black space behind the 3D Red Planet Mars (only on pure black pixels!)
+    var si: u32 = 0;
+    while (si < 420) : (si += 1) {
+        const h1 = (si *% 2654435761) ^ 0x9E3779B9;
+        const h2 = (h1 *% 2246822519) ^ (h1 >> 13);
+        const sx: u32 = @intCast(m.bx0 + @as(i32, @intCast(h1 % @as(u32, @intCast(m.bw)))));
+        const sy: u32 = h2 % h;
+        if (sx < w and sy < h) {
+            const p = fb + sy * w + sx;
+            if ((p[0] & 0x00FF_FFFF) == 0) {
+                const br: u32 = 95 + ((h2 >> 16) & 0x7F);
+                p[0] = 0xFF00_0000 | (br << 16) | (br << 8) | @min(br + 18, 255);
+            }
+        }
+    }
+
     // 1. Subtle technical UAC grid lines over the 4:3 rotating Mars frame (matching dhewm3 mainmenu.gui!)
     const grid_step: i32 = @max(24, @divTrunc(m.bw, 22));
     var gx = m.bx0 + grid_step;
@@ -3853,6 +3998,149 @@ fn drawAuthenticDoom3MainMenu(fb: [*]u32, w: u32, h: u32) void {
     drawMenuCursor(fb, w, w, h, @intFromFloat(g_menu_cur_x), @intFromFloat(g_menu_cur_y));
 }
 
+/// Authentic Doom 3 New Game Opening Sequence (UAC Corporate Briefing + Traffic Monitoring Station -> Mars City Hangar!)
+fn drawOpeningBriefing(fb: [*]u32, w: u32, h: u32) void {
+    const m = menuBoxMetrics(w, h);
+    const f_sc: u32 = if (w >= 3000) 2 else 1;
+    const t = g_briefing_t;
+
+    if (t < 6.2) {
+        // Phase 1 (0..6.2s): Holographic `introloop.RoQ` globe + letterbox bars + glowing cyan typewriter text!
+        const bar_h = @divTrunc(m.bh * 17, 100);
+        drawRect(fb, w, w, h, 0, 0, w, @intCast(bar_h), 0xFF00_0000);
+        drawRect(fb, w, w, h, 0, @intCast(m.bh - bar_h), w, @intCast(bar_h), 0xFF00_0000);
+        drawAlphaRect(fb, w, w, h, m.bx0, bar_h, m.bw, 2, 32, 84, 110, 140);
+        drawAlphaRect(fb, w, w, h, m.bx0, m.bh - bar_h - 2, m.bw, 2, 32, 84, 110, 140);
+
+        const text_x: u32 = @intCast(m.bx0 + @divTrunc(m.bw * 11, 100));
+        const text_y: u32 = @intCast(@divTrunc(m.bh * 43, 100));
+        if (t < 3.2) {
+            const l1 = "The Union Aerospace Corporation is the largest";
+            const l2 = "corporate entity in existence.";
+            const chars: usize = @intFromFloat(std.math.clamp((t - 0.25) * 32.0, 0.0, @as(f32, @floatFromInt(l1.len + l2.len))));
+            const n1 = @min(chars, l1.len);
+            const n2 = if (chars > l1.len) @min(chars - l1.len, l2.len) else 0;
+            if (n1 > 0) drawDoom3Text(fb, w, w, h, text_x, text_y, l1[0..n1], 0xFF48_F4FF, false, f_sc);
+            if (n2 > 0) drawDoom3Text(fb, w, w, h, text_x, text_y + 30 * f_sc, l2[0..n2], 0xFF48_F4FF, false, f_sc);
+            if ((@as(u32, @intFromFloat(t * 6.0)) & 1) == 0) {
+                const cur_str = if (n2 > 0) l2[0..n2] else l1[0..n1];
+                const cur_y = if (n2 > 0) text_y + 30 * f_sc else text_y;
+                const cx = text_x + measureDoom3Text(cur_str, false, f_sc) + 4;
+                drawAlphaRect(fb, w, w, h, @intCast(cx), @intCast(cur_y + 2), @intCast(10 * f_sc), @intCast(18 * f_sc), 120, 248, 255, 220);
+            }
+        } else {
+            const l1 = "Originally focused on weapons and defense contracts,";
+            const l2 = "new ventures have expanded into biological research,";
+            const l3 = "space exploration, and other scientific endeavors.";
+            const chars: usize = @intFromFloat(std.math.clamp((t - 3.25) * 52.0, 0.0, @as(f32, @floatFromInt(l1.len + l2.len + l3.len))));
+            const n1 = @min(chars, l1.len);
+            const n2 = if (chars > l1.len) @min(chars - l1.len, l2.len) else 0;
+            const n3 = if (chars > l1.len + l2.len) @min(chars - l1.len - l2.len, l3.len) else 0;
+            if (n1 > 0) drawDoom3Text(fb, w, w, h, text_x, text_y - 16 * f_sc, l1[0..n1], 0xFF48_F4FF, false, f_sc);
+            if (n2 > 0) drawDoom3Text(fb, w, w, h, text_x, text_y + 14 * f_sc, l2[0..n2], 0xFF48_F4FF, false, f_sc);
+            if (n3 > 0) drawDoom3Text(fb, w, w, h, text_x, text_y + 44 * f_sc, l3[0..n3], 0xFF48_F4FF, false, f_sc);
+        }
+    } else {
+        // Phase 2 (6.2..11.2s): Authentic Doom 3 Traffic Monitoring Station (`DATA NODE 21 - MCS UPLINK`!)
+        drawRect(fb, w, w, h, 0, 0, w, h, 0xFF04_070A);
+        const fx = m.bx0 + @divTrunc(m.bw * 6, 100);
+        const fy = @divTrunc(m.bh * 8, 100);
+        const fw = @divTrunc(m.bw * 88, 100);
+        const fh = @divTrunc(m.bh * 84, 100);
+        drawAlphaRect(fb, w, w, h, fx, fy, fw, fh, 18, 26, 32, 240);
+        drawAlphaRect(fb, w, w, h, fx, fy, fw, 2, 110, 130, 145, 220);
+        drawAlphaRect(fb, w, w, h, fx, fy + fh - 2, fw, 2, 110, 130, 145, 220);
+        drawAlphaRect(fb, w, w, h, fx, fy, 2, fh, 110, 130, 145, 220);
+        drawAlphaRect(fb, w, w, h, fx + fw - 2, fy, 2, fh, 110, 130, 145, 220);
+
+        const f_sc_i: i32 = @intCast(f_sc);
+        drawDoom3Text(fb, w, w, h, @intCast(fx + @divTrunc(fw * 22, 100)), @intCast(fy + 14), "TRAFFIC MONITORING STATION", 0xFFD8_E4EC, false, f_sc);
+        drawDoom3Text(fb, w, w, h, @intCast(fx + @divTrunc(fw * 40, 100)), @intCast(fy + 38 * f_sc_i), "DATA NODE 21 - MCS UPLINK", 0xFFFF_A224, false, f_sc);
+
+        // Radar screen box
+        const rx = fx + 24;
+        const ry = fy + 74;
+        const rw = fw - 48;
+        const rh = fh - 160;
+        drawRect(fb, w, w, h, @intCast(rx), @intCast(ry), @intCast(rw), @intCast(rh), 0xFF04_0608);
+        // Starry radar grid
+        var gx = rx + 64;
+        while (gx < rx + rw) : (gx += 64) drawAlphaRect(fb, w, w, h, gx, ry, 1, rh, 62, 78, 92, 95);
+        var gy = ry + 56;
+        while (gy < ry + rh) : (gy += 56) drawAlphaRect(fb, w, w, h, rx, gy, rw, 1, 62, 78, 92, 95);
+        drawAlphaRect(fb, w, w, h, rx, ry, rw, 2, 100, 120, 134, 210);
+        drawAlphaRect(fb, w, w, h, rx, ry + rh - 2, rw, 2, 100, 120, 134, 210);
+
+        if (t < 8.4) {
+            // Sub-stage 2A: INCOMING TRANSPORT DETECTED / SCANNING SECTORS 18-96
+            if ((@as(u32, @intFromFloat(t * 5.0)) & 1) == 0) {
+                drawDoom3Text(fb, w, w, h, @intCast(rx + @divTrunc(rw * 22, 100)), @intCast(ry + @divTrunc(rh * 55, 100)), "INCOMING TRANSPORT DETECTED", 0xFFFF_2418, false, f_sc);
+            }
+            drawDoom3Text(fb, w, w, h, @intCast(rx + @divTrunc(rw * 52, 100)), @intCast(ry + @divTrunc(rh * 67, 100)), "SCANNING", 0xFF98_A8B6, false, f_sc);
+            const tx = rx + @divTrunc(rw * 76, 100);
+            const ty = ry + @divTrunc(rh * 72, 100);
+            drawAlphaRect(fb, w, w, h, tx - 26, ty - 26, 52, 4, 220, 232, 240, 235);
+            drawAlphaRect(fb, w, w, h, tx - 26, ty + 22, 52, 4, 220, 232, 240, 235);
+            drawAlphaRect(fb, w, w, h, tx - 26, ty - 26, 4, 52, 220, 232, 240, 235);
+            drawAlphaRect(fb, w, w, h, tx + 22, ty - 26, 4, 52, 220, 232, 240, 235);
+            drawRect(fb, w, w, h, @intCast(tx - 8), @intCast(ty - 6), 16, 12, 0xFFFF_1818);
+            drawDoom3Text(fb, w, w, h, @intCast(fx + 44), @intCast(fy + fh - 58), "SCANNING SECTORS 18-96", 0xFFC0_D0DC, false, f_sc);
+        } else {
+            // Sub-stage 2B: REENTRY UNDERWAY / TRANSPORT 4409 / CALLSIGN DARKSTAR
+            // Martian planet limb in upper-left of radar!
+            const mcx = rx + @divTrunc(rw * 25, 100);
+            const mcy = ry + @divTrunc(rh * 10, 100);
+            const mrad = @divTrunc(rh * 46, 100);
+            var py = ry + 2;
+            while (py < ry + rh - 2) : (py += 1) {
+                const dy = py - mcy;
+                if (dy * dy >= mrad * mrad) continue;
+                const row = fb + @as(u32, @intCast(py)) * w;
+                var px = rx + 2;
+                const pxe = @min(rx + rw - 2, mcx + mrad);
+                while (px < pxe) : (px += 1) {
+                    const dx = px - mcx;
+                    const d2 = dx * dx + dy * dy;
+                    if (d2 < mrad * mrad) {
+                        const edge = (d2 > (mrad - 4) * (mrad - 4));
+                        row[@intCast(px)] = if (edge) 0xFFFF_6424 else 0xFFA8_3218;
+                    }
+                }
+            }
+            // Dropship reticle tracking atmospheric entry
+            const prog = std.math.clamp((t - 8.4) * 0.35, 0.0, 1.0);
+            const tx = rx + @divTrunc(rw * 46, 100) + @as(i32, @intFromFloat(prog * 24.0));
+            const ty = ry + @divTrunc(rh * 34, 100) + @as(i32, @intFromFloat(prog * 18.0));
+            drawAlphaRect(fb, w, w, h, tx - 22, ty - 22, 44, 3, 240, 244, 248, 240);
+            drawAlphaRect(fb, w, w, h, tx - 22, ty + 19, 44, 3, 240, 244, 248, 240);
+            drawAlphaRect(fb, w, w, h, tx - 22, ty - 22, 3, 44, 240, 244, 248, 240);
+            drawAlphaRect(fb, w, w, h, tx + 19, ty - 22, 3, 44, 240, 244, 248, 240);
+            drawRect(fb, w, w, h, @intCast(tx - 3), @intCast(ty - 3), 6, 6, 0xFFFF_3018);
+
+            drawDoom3Text(fb, w, w, h, @intCast(rx + @divTrunc(rw * 58, 100)), @intCast(ry + @divTrunc(rh * 34, 100)), "REENTRY UNDERWAY", 0xFFE8_F0F8, false, f_sc);
+            drawDoom3Text(fb, w, w, h, @intCast(rx + @divTrunc(rw * 58, 100)), @intCast(ry + @divTrunc(rh * 46, 100)), "ATMOSPHERIC REENTRY", 0xFF58_F0FF, false, f_sc);
+            drawDoom3Text(fb, w, w, h, @intCast(rx + @divTrunc(rw * 58, 100)), @intCast(ry + @divTrunc(rh * 53, 100)), "GROUND TRACKING CAM", 0xFF58_F0FF, false, f_sc);
+            // Glowing live thermal entry feed box
+            const camx = rx + @divTrunc(rw * 58, 100);
+            const camy = ry + @divTrunc(rh * 60, 100);
+            const camw = @divTrunc(rw * 36, 100);
+            const camh = @divTrunc(rh * 28, 100);
+            drawAlphaRect(fb, w, w, h, camx, camy, camw, camh, 195, 72, 22, 230);
+            drawAlphaRect(fb, w, w, h, camx + 18, camy + 18, camw - 36, camh - 36, 235, 132, 36, 200);
+            drawDoom3Text(fb, w, w, h, @intCast(camx + 8), @intCast(camy + 6), "LIVE STREAM", 0xFFFF_F0D8, false, f_sc);
+
+            // Bottom telemetry bar
+            drawDoom3Text(fb, w, w, h, @intCast(fx + @divTrunc(fw * 16, 100)), @intCast(fy + fh - 68), "DROPSHIP ID VERIFIED", 0xFFB0_C4D4, false, f_sc);
+            drawDoom3Text(fb, w, w, h, @intCast(fx + @divTrunc(fw * 18, 100)), @intCast(fy + fh - 42), "TRANSPORT 4409", 0xFFFF_FFFF, false, f_sc);
+            drawDoom3Text(fb, w, w, h, @intCast(fx + @divTrunc(fw * 60, 100)), @intCast(fy + fh - 68), "CALLSIGN", 0xFFB0_C4D4, false, f_sc);
+            drawDoom3Text(fb, w, w, h, @intCast(fx + @divTrunc(fw * 60, 100)), @intCast(fy + fh - 42), "DARKSTAR", 0xFFFF_FFFF, false, f_sc);
+        }
+    }
+
+    // Subtle skip hint
+    drawDoom3Text(fb, w, w, h, @intCast(m.bx0 + m.bw - 320), @intCast(m.bh - 30), "[ENTER / SPACE / X = SKIP]", 0xFF70_8C9E, false, f_sc);
+}
+
 fn svcDrawHud(fb: [*]u32, w: u32, h: u32, fps_x10: u32, cpu_us: u32, gpu_us: u32, tris: u32) callconv(.c) void {
     const cx = w >> 1;
     const cy = h >> 1;
@@ -3861,65 +4149,139 @@ fn svcDrawHud(fb: [*]u32, w: u32, h: u32, fps_x10: u32, cpu_us: u32, gpu_us: u32
     const top_h: u32 = 13 * sc;
 
     if (g_in_menu) {
-        drawAuthenticDoom3MainMenu(fb, w, h);
+        if (g_briefing_active) {
+            drawOpeningBriefing(fb, w, h);
+        } else {
+            drawAuthenticDoom3MainMenu(fb, w, h);
+        }
         return;
     }
 
-    drawRect(fb, w, w, h, 0, 0, w, top_h, 0xFF08_0E16);
-    var top_buf: [128]u8 = undefined;
-    const map_tag: []const u8 = if (g_has_proc_map) LEVEL_NAMES[@min(g_active_level, 27)] else "REMOX MARS HELL";
-    const top_str = if (g_victory)
-        "SECTOR CLEARED!  [N = NEXT CAMPAIGN LEVEL  |  R / OPTIONS = MENU]"
-    else
-        std.fmt.bufPrint(&top_buf, "DOOM 3 [{s}] | {d}.{d} FPS | 12-QPU {d}us | TRIS {d}", .{
-            map_tag, fps_x10 / 10, fps_x10 % 10, gpu_us, tris,
-        }) catch "";
-    const top_col: u32 = if (g_victory) 0xFF30_FFA0 else 0xFF58_E8FF;
-    drawDoom3Text(fb, w, w, h, 16, 3 * f_sc, top_str, top_col, false, f_sc);
+    // Clean immersive viewport during interactive play! (Telemetry strip only in playbench/bench or Victory!)
+    if (g_victory or g_show_telemetry) {
+        drawRect(fb, w, w, h, 0, 0, w, top_h, 0xFF08_0E16);
+        var top_buf: [128]u8 = undefined;
+        const map_tag: []const u8 = if (g_has_proc_map) LEVEL_NAMES[@min(g_active_level, 27)] else "REMOX MARS HELL";
+        const top_str = if (g_victory)
+            "SECTOR CLEARED!  [N = NEXT CAMPAIGN LEVEL  |  R / OPTIONS = MENU]"
+        else
+            std.fmt.bufPrint(&top_buf, "DOOM 3 [{s}] | {d}.{d} FPS | 12-QPU {d}us | TRIS {d}", .{
+                map_tag, fps_x10 / 10, fps_x10 % 10, gpu_us, tris,
+            }) catch "";
+        const top_col: u32 = if (g_victory) 0xFF30_FFA0 else 0xFF58_E8FF;
+        drawDoom3Text(fb, w, w, h, 16, 3 * f_sc, top_str, top_col, false, f_sc);
+    }
     _ = cpu_us;
 
-    // Dynamic Crosshair (toggled live via System Options!)
-    if (g_opt_crosshair) {
-        const ch_col: u32 = if (g_hit_marker_t > 0.0) 0xFFFF_2020 else if (g_target_locked) 0xFFFF_B020 else if (g_flashlight_on) 0xFF40_F0FF else 0xFFD0_D8E0;
-        drawRect(fb, w, w, h, cx - 11, cy - 1, 7, 2, ch_col);
-        drawRect(fb, w, w, h, cx + 5, cy - 1, 7, 2, ch_col);
-        drawRect(fb, w, w, h, cx - 1, cy - 11, 2, 7, ch_col);
-        drawRect(fb, w, w, h, cx - 1, cy + 5, 2, 7, ch_col);
+    // Crosshair OR Authentic Officer R. Cooper Cyan Interact Reticle + Top-Left TIP Dialog Box!
+    if (g_interact_npc) {
+        // Cyan circular UAC talk reticle at screen center
+        const cr: i32 = @intCast(11 * f_sc);
+        drawAlphaRect(fb, w, w, h, @as(i32, @intCast(cx)) - cr, @as(i32, @intCast(cy)) - cr, cr * 2, 2, 64, 232, 200, 235);
+        drawAlphaRect(fb, w, w, h, @as(i32, @intCast(cx)) - cr, @as(i32, @intCast(cy)) + cr - 2, cr * 2, 2, 64, 232, 200, 235);
+        drawAlphaRect(fb, w, w, h, @as(i32, @intCast(cx)) - cr, @as(i32, @intCast(cy)) - cr, 2, cr * 2, 64, 232, 200, 235);
+        drawAlphaRect(fb, w, w, h, @as(i32, @intCast(cx)) + cr - 2, @as(i32, @intCast(cy)) - cr, 2, cr * 2, 64, 232, 200, 235);
+        drawRect(fb, w, w, h, cx - 2, cy - 2, 4, 4, 0xFF48_FFE0);
+        drawDoom3Text(fb, w, w, h, cx + 18 * f_sc, cy - 14 * f_sc, "R. COOPER", 0xFFD8_ECF4, false, f_sc);
+        drawDoom3Text(fb, w, w, h, cx + 18 * f_sc, cy + 4 * f_sc, "TALK", 0xFF98_C8D8, false, f_sc);
+
+        // Authentic Classic Doom 3 Top-Left Translucent `TIP` Dialog Box (exact match to native dhewm3!)
+        if (!g_cooper_talked) {
+            const tx: i32 = @intCast(w / 28);
+            const ty: i32 = @intCast(h / 5);
+            const tw: i32 = @intCast((w * 50) / 100);
+            const th: i32 = @intCast((h * 25) / 100);
+            drawAlphaRect(fb, w, w, h, tx, ty, tw, th, 8, 12, 16, 212);
+            drawAlphaRect(fb, w, w, h, tx, ty, tw, 2, 118, 134, 146, 210);
+            drawAlphaRect(fb, w, w, h, tx, ty + th - 2, tw, 2, 118, 134, 146, 210);
+            drawAlphaRect(fb, w, w, h, tx, ty, 2, th, 118, 134, 146, 210);
+            drawAlphaRect(fb, w, w, h, tx + tw - 2, ty, 2, th, 118, 134, 146, 210);
+            const f_sc_i: i32 = @intCast(f_sc);
+            drawAlphaRect(fb, w, w, h, tx + 8, ty + 26 * f_sc_i, tw - 16, 1, 96, 114, 126, 180);
+            drawDoom3Text(fb, w, w, h, @intCast(tx + 14), @intCast(ty + 6), "TIP", 0xFFFF_A424, false, f_sc);
+            drawDoom3Text(fb, w, w, h, @intCast(tx + 14), @intCast(ty + 36 * f_sc_i), "When you approach a character that may", 0xFFA8_D0DE, false, f_sc);
+            drawDoom3Text(fb, w, w, h, @intCast(tx + 14), @intCast(ty + 60 * f_sc_i), "have something to say, the cursor changes", 0xFFA8_D0DE, false, f_sc);
+            drawDoom3Text(fb, w, w, h, @intCast(tx + 14), @intCast(ty + 84 * f_sc_i), "and their name appears. Use the [FIRE]", 0xFFA8_D0DE, false, f_sc);
+            drawDoom3Text(fb, w, w, h, @intCast(tx + 14), @intCast(ty + 108 * f_sc_i), "button to interact with the character.", 0xFFA8_D0DE, false, f_sc);
+        }
+    } else if (g_opt_crosshair) {
+        if (g_holstered) {
+            // Subtle neutral UAC circular reticle in peaceful Mars City Hangar (exact match to native dhewm3!)
+            drawAlphaRect(fb, w, w, h, @as(i32, @intCast(cx)) - 7, @as(i32, @intCast(cy)) - 7, 14, 1, 130, 152, 168, 165);
+            drawAlphaRect(fb, w, w, h, @as(i32, @intCast(cx)) - 7, @as(i32, @intCast(cy)) + 6, 14, 1, 130, 152, 168, 165);
+            drawAlphaRect(fb, w, w, h, @as(i32, @intCast(cx)) - 7, @as(i32, @intCast(cy)) - 7, 1, 14, 130, 152, 168, 165);
+            drawAlphaRect(fb, w, w, h, @as(i32, @intCast(cx)) + 6, @as(i32, @intCast(cy)) - 7, 1, 14, 130, 152, 168, 165);
+            drawRect(fb, w, w, h, cx - 1, cy - 1, 2, 2, 0xFF90_A8B8);
+        } else {
+            const ch_col: u32 = if (g_hit_marker_t > 0.0) 0xFFFF_2020 else if (g_target_locked) 0xFFFF_B020 else if (g_flashlight_on) 0xFF40_F0FF else 0xFFD0_D8E0;
+            drawRect(fb, w, w, h, cx - 11, cy - 1, 7, 2, ch_col);
+            drawRect(fb, w, w, h, cx + 5, cy - 1, 7, 2, ch_col);
+            drawRect(fb, w, w, h, cx - 1, cy - 11, 2, 7, ch_col);
+            drawRect(fb, w, w, h, cx - 1, cy + 5, 2, 7, ch_col);
+        }
     }
 
-    // Bottom-left UAC Health Bar + Objective / Kills Progress (Real Doom 3 Bank Gothic font!)
-    const bar_w: u32 = w / 6;
-    const bar_h: u32 = @max(14, h / 55);
-    const bx: u32 = 28;
-    const by: u32 = h - bar_h - 24;
-    drawRect(fb, w, w, h, bx - 2, by - 2, bar_w + 4, bar_h + 4, 0xFF1A_222C);
-    const hp_fill: u32 = @intFromFloat(std.math.clamp(g_hp * 0.01, 0.0, 1.0) * @as(f32, @floatFromInt(bar_w)));
-    const hp_col: u32 = if (g_hp >= 65.0) 0xFF18_E6A0 else if (g_hp >= 30.0) 0xFFFF_A018 else 0xFFFF_2020;
-    if (hp_fill > 0) drawRect(fb, w, w, h, bx, by, hp_fill, bar_h, hp_col);
-    var hp_buf: [64]u8 = undefined;
-    const hp_str = if (g_total_enemies == 0)
-        std.fmt.bufPrint(&hp_buf, "HP {d}  MARS CITY [R/OPT=MENU]", .{@as(u32, @intFromFloat(g_hp))}) catch ""
-    else
-        std.fmt.bufPrint(&hp_buf, "HP {d}  KILLS {d}/{d}", .{ @as(u32, @intFromFloat(g_hp)), g_kills, g_total_enemies }) catch "";
-    drawDoom3Text(fb, w, w, h, bx, by - 26 * f_sc, hp_str, hp_col, false, f_sc);
+    // Officer R. Cooper Hangar Radio Subtitle Bar
+    if (g_cooper_sub_t > 0.0) {
+        const sub = "R. COOPER: Welcome to Mars City, marine. Head through the airlock to Reception.";
+        const sw = measureDoom3Text(sub, false, f_sc);
+        const sx: i32 = @divTrunc(@as(i32, @intCast(w)) - @as(i32, @intCast(sw)), 2);
+        const sy: i32 = @as(i32, @intCast(h)) - @as(i32, @intCast(92 * f_sc));
+        drawAlphaRect(fb, w, w, h, sx - 16, sy - 6, @as(i32, @intCast(sw)) + 32, @intCast(28 * f_sc), 8, 14, 20, 218);
+        drawDoom3Text(fb, w, w, h, @intCast(@max(sx, 8)), @intCast(sy), sub, 0xFFD8_F4FF, false, f_sc);
+    }
 
-    // Bottom-right Weapon & Mode Indicator (Real Doom 3 Bank Gothic font!)
-    const w_name: []const u8 = if (g_weapon == 0) "SHOTGUN" else if (g_weapon == 1) "PLASMA RIFLE" else "BFG-9000";
-    var wp_buf: [48]u8 = undefined;
-    const wp_str = std.fmt.bufPrint(&wp_buf, "{s} [{s}]", .{ w_name, if (g_flashlight_on) "LIGHT" else "DARK" }) catch "";
-    const label_w = measureDoom3Text(wp_str, false, f_sc);
-    const box_w: u32 = @max(bar_w, label_w);
-    const wx = w - box_w - 28;
-    drawRect(fb, w, w, h, wx - 2, by - 2, box_w + 4, bar_h + 4, 0xFF1A_222C);
-    const w_col: u32 = if (g_weapon == 0) 0xFFFF_8020 else if (g_weapon == 1) 0xFF20_D8FF else 0xFF30_FF50;
-    drawRect(fb, w, w, h, wx, by, box_w, bar_h, w_col);
-    drawDoom3Text(fb, w, w, h, wx, by - 26 * f_sc, wp_str, w_col, false, f_sc);
+    // Authentic Minimal Classic Doom 3 Bottom-Left Cyan-Steel HUD (`[0 | 100]` + Stamina + `MARS CITY HANGAR`)!
+    const px0: i32 = @intCast(24 * f_sc);
+    const py0: i32 = @as(i32, @intCast(h)) - @as(i32, @intCast(54 * f_sc));
+    const pill_w: i32 = @intCast(212 * f_sc);
+    const pill_h: i32 = @intCast(30 * f_sc);
+    drawSlantedUacButton(fb, w, w, h, .{ .x = px0, .y = py0, .w = pill_w, .h = pill_h }, false, -10);
+    // Orange armor badge (`0`) + Cyan health readout (`100`)
+    drawAlphaRect(fb, w, w, h, px0 + @as(i32, @intCast(14 * f_sc)), py0 + @as(i32, @intCast(9 * f_sc)), @intCast(12 * f_sc), @intCast(12 * f_sc), 220, 150, 48, 220);
+    drawDoom3Text(fb, w, w, h, @intCast(px0 + @as(i32, @intCast(36 * f_sc))), @intCast(py0 + @as(i32, @intCast(6 * f_sc))), "0", 0xFFE8_B048, false, f_sc);
+    drawAlphaRect(fb, w, w, h, px0 + @as(i32, @intCast(84 * f_sc)), py0 + 4, 2, pill_h - 8, 70, 118, 134, 200);
+    var hp_num_buf: [16]u8 = undefined;
+    const hp_num = std.fmt.bufPrint(&hp_num_buf, "{d}", .{@as(u32, @intFromFloat(g_hp))}) catch "100";
+    const hp_col: u32 = if (g_hp >= 65.0) 0xFFE4_F6FF else if (g_hp >= 30.0) 0xFFFF_A018 else 0xFFFF_2020;
+    drawDoom3Text(fb, w, w, h, @intCast(px0 + @as(i32, @intCast(114 * f_sc))), @intCast(py0 + @as(i32, @intCast(6 * f_sc))), hp_num, hp_col, false, f_sc);
+    // Thin orange/cyan stamina rail under the pill
+    const st_y = py0 + pill_h + @as(i32, @intCast(5 * f_sc));
+    drawAlphaRect(fb, w, w, h, px0 - 4, st_y, pill_w - 6, @intCast(4 * f_sc), 34, 62, 74, 210);
+    drawAlphaRect(fb, w, w, h, px0 - 4, st_y, @divTrunc((pill_w - 6) * @as(i32, @intFromFloat(std.math.clamp(g_hp, 0.0, 100.0))), 100), @intCast(4 * f_sc), 196, 138, 42, 225);
+
+    // Zone Name right next to the bottom-left pill (`MARS CITY HANGAR`, matching Images 8-10!)
+    var zone_buf: [64]u8 = undefined;
+    const zone_str = if (g_active_level == 0 and g_total_enemies == 0)
+        "MARS CITY HANGAR"
+    else if (g_total_enemies > 0)
+        std.fmt.bufPrint(&zone_buf, "{s}  [{d}/{d}]", .{ LEVEL_NAMES[@min(g_active_level, 27)], g_kills, g_total_enemies }) catch ""
+    else
+        LEVEL_NAMES[@min(g_active_level, 27)];
+    drawDoom3Text(fb, w, w, h, @intCast(px0 + pill_w + @as(i32, @intCast(18 * f_sc))), @intCast(st_y - @as(i32, @intCast(10 * f_sc))), zone_str, 0xFF88_B4C4, false, f_sc);
+
+    // Bottom-right Weapon Indicator (hidden cleanly when holstered in Hangar, matching Images 8-10!)
+    if (!g_holstered) {
+        const w_name: []const u8 = if (g_weapon == 0) "SHOTGUN" else if (g_weapon == 1) "PLASMA RIFLE" else "BFG-9000";
+        var wp_buf: [48]u8 = undefined;
+        const wp_str = std.fmt.bufPrint(&wp_buf, "{s}  {s}", .{ w_name, if (g_flashlight_on) "LIGHT" else "" }) catch "";
+        const label_w = measureDoom3Text(wp_str, false, f_sc);
+        const bw: i32 = @intCast(@max(label_w + 32 * f_sc, 180 * f_sc));
+        const wx: i32 = @as(i32, @intCast(w)) - bw - @as(i32, @intCast(24 * f_sc));
+        drawSlantedUacButton(fb, w, w, h, .{ .x = wx, .y = py0, .w = bw, .h = pill_h }, false, 10);
+        const w_col: u32 = if (g_weapon == 0) 0xFFFF_A848 else if (g_weapon == 1) 0xFF68_E8FF else 0xFF60_FF78;
+        drawDoom3Text(fb, w, w, h, @intCast(wx + @as(i32, @intCast(18 * f_sc))), @intCast(py0 + @as(i32, @intCast(6 * f_sc))), wp_str, w_col, false, f_sc);
+    } else {
+        // Subtle cyan bottom-right UAC rail accent matching Images 8-10
+        drawAlphaRect(fb, w, w, h, @as(i32, @intCast(w)) - @as(i32, @intCast(210 * f_sc)), st_y, @intCast(180 * f_sc), @intCast(4 * f_sc), 34, 68, 82, 175);
+        drawAlphaRect(fb, w, w, h, @as(i32, @intCast(w)) - @as(i32, @intCast(196 * f_sc)), st_y, @intCast(14 * f_sc), @intCast(4 * f_sc), 64, 212, 224, 230);
+    }
 
     if (g_damage_flash > 0.05) {
-        drawRect(fb, w, w, h, 0, top_h, w, 4, 0xFFFF_1818);
+        drawRect(fb, w, w, h, 0, 0, w, 5, 0xFFFF_1818);
         drawRect(fb, w, w, h, 0, h - 6, w, 6, 0xFFFF_1818);
     } else if (g_pickup_flash > 0.05) {
-        drawRect(fb, w, w, h, 0, top_h, w, 4, 0xFF20_FFA0);
+        drawRect(fb, w, w, h, 0, 0, w, 5, 0xFF20_FFA0);
         drawRect(fb, w, w, h, 0, h - 6, w, 6, 0xFF20_FFA0);
     }
 }
