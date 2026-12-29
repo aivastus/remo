@@ -130,6 +130,42 @@ var user_pcm_r: [USER_PCM_FRAMES]i16 align(32) = @splat(0);
 var user_pcm_wr: u32 align(32) = 0;
 var user_pcm_rd: u32 align(32) = 0;
 pub var user_pcm_writes: u32 = 0;
+pub var user_pcm_underruns: u32 = 0;
+pub var user_pcm_overruns: u32 = 0;
+pub var user_pcm_clips: u32 = 0;
+pub var user_pcm_peak: u16 = 0;
+
+pub fn resetAudioQuality() void {
+    @atomicStore(u32, &user_pcm_underruns, 0, .release);
+    @atomicStore(u32, &user_pcm_overruns, 0, .release);
+    @atomicStore(u32, &user_pcm_clips, 0, .release);
+    @atomicStore(u16, &user_pcm_peak, 0, .release);
+}
+
+pub fn userPcmBufferedFrames() usize {
+    const wr = @atomicLoad(u32, &user_pcm_wr, .acquire);
+    const rd = @atomicLoad(u32, &user_pcm_rd, .acquire);
+    return @intCast((wr -% rd) & USER_PCM_MASK);
+}
+
+pub fn formatQuality(out: []u8) []const u8 {
+    const buf = userPcmBufferedFrames();
+    const und = @atomicLoad(u32, &user_pcm_underruns, .acquire);
+    const ovr = @atomicLoad(u32, &user_pcm_overruns, .acquire);
+    const clp = @atomicLoad(u32, &user_pcm_clips, .acquire);
+    const pk = @atomicLoad(u16, &user_pcm_peak, .acquire);
+    const ok = (und == 0 and ovr == 0 and clp == 0);
+    return std.fmt.bufPrint(out, "Audio Quality: {s} | buf={d}/{d} frames ({d}ms) | underruns={d} overruns={d} clips={d} | peak={d}/32767\n", .{
+        if (ok) "CLEAN" else "GLITCH",
+        buf,
+        USER_PCM_FRAMES,
+        (buf * 1000) / 44100,
+        und,
+        ovr,
+        clp,
+        pk,
+    }) catch out[0..0];
+}
 
 pub fn pushUserPcmBytes(bytes: []const u8) usize {
     const frames = bytes.len / 4; // 4 bytes per stereo i16 frame (L, R)
@@ -137,13 +173,23 @@ pub fn pushUserPcmBytes(bytes: []const u8) usize {
     var wr = @atomicLoad(u32, &user_pcm_wr, .monotonic);
     const rd = @atomicLoad(u32, &user_pcm_rd, .acquire);
     const free: usize = USER_PCM_FRAMES - 1 - @as(usize, @intCast((wr -% rd) & USER_PCM_MASK));
+    if (frames > free) _ = @atomicRmw(u32, &user_pcm_overruns, .Add, 1, .monotonic);
     const n = @min(frames, free);
     var i: usize = 0;
+    var local_peak: u16 = 0;
     while (i < n) : (i += 1) {
         const idx: usize = @intCast((wr +% @as(u32, @intCast(i))) & USER_PCM_MASK);
-        user_pcm_l[idx] = std.mem.readInt(i16, bytes[i * 4 ..][0..2], .little);
-        user_pcm_r[idx] = std.mem.readInt(i16, bytes[i * 4 + 2 ..][0..2], .little);
+        const l = std.mem.readInt(i16, bytes[i * 4 ..][0..2], .little);
+        const r = std.mem.readInt(i16, bytes[i * 4 + 2 ..][0..2], .little);
+        user_pcm_l[idx] = l;
+        user_pcm_r[idx] = r;
+        const al: u16 = @intCast(@min(@abs(l), 32767));
+        const ar: u16 = @intCast(@min(@abs(r), 32767));
+        const mp = @max(al, ar);
+        if (mp > local_peak) local_peak = mp;
+        if (mp >= 32760) _ = @atomicRmw(u32, &user_pcm_clips, .Add, 1, .monotonic);
     }
+    _ = @atomicRmw(u16, &user_pcm_peak, .Max, local_peak, .monotonic);
     wr +%= @intCast(n);
     @atomicStore(u32, &user_pcm_wr, wr, .release);
     if (n > 0) _ = @atomicRmw(u32, &user_pcm_writes, .Add, 1, .monotonic);
@@ -161,6 +207,9 @@ pub fn popUserPcmMix(out: []i16) void {
         const idx: usize = @intCast((rd +% @as(u32, @intCast(i))) & USER_PCM_MASK);
         out[i * 2] = user_pcm_l[idx];
         out[i * 2 + 1] = user_pcm_r[idx];
+    }
+    if (n < frames and @atomicLoad(u32, &user_pcm_writes, .monotonic) > 4) {
+        _ = @atomicRmw(u32, &user_pcm_underruns, .Add, 1, .monotonic);
     }
     while (i < frames) : (i += 1) {
         out[i * 2] = 0;

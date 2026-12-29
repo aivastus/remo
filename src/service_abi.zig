@@ -6,6 +6,7 @@ pub const Role = enum(u32) {
     desktop,
     scenes,
     quake,
+    doom3,
 
     pub fn path(role: Role) []const u8 {
         return switch (role) {
@@ -15,11 +16,13 @@ pub const Role = enum(u32) {
             .desktop => "sys/services/desktop.rms",
             .scenes => "sys/services/scenes.rms",
             .quake => "sys/services/quake.rms",
+            .doom3 => "sys/services/doom3.rms",
         };
     }
     pub fn text(role: Role) usize {
         const id: usize = @backingInt(role);
         if (role == .quake) return quake_base;
+        if (role == .doom3) return doom3_base;
         // Keep the original two banks stable. Additional roles each get
         // three 2 MiB blocks above the 4K scanout and cached canvas.
         return if (id < 2) base + id * block else extra_base + (id - 2) * 3 * block;
@@ -43,6 +46,7 @@ pub const base = 224 * 1024 * 1024;
 pub const staging = 242 * 1024 * 1024;
 pub const extra_base = 336 * 1024 * 1024;
 pub const quake_base = 512 * 1024 * 1024;
+pub const doom3_base = 552 * 1024 * 1024;
 pub const max_image = block;
 
 pub const Host = extern struct {
@@ -115,6 +119,19 @@ pub const Vertex = extern struct {
     v2: f32, // B, G, R
 };
 
+// Textured VideoCore IV NV Shaded Vertex (exact 32 bytes, 5 varyings: B, G, R, U, V!)
+pub const NvVertexTex = extern struct {
+    xs: i16,
+    ys: i16,
+    zs: f32,
+    inv_w: f32,
+    v0: f32, // B
+    v1: f32, // G
+    v2: f32, // R
+    v3: f32, // U
+    v4: f32, // V
+};
+
 pub const TvCal = extern struct {
     render: *const fn (*anyopaque, u32, u32) callconv(.c) void,
     event: *const fn (*anyopaque, *const anyopaque) callconv(.c) bool,
@@ -142,4 +159,23 @@ pub const Quake = extern struct {
     pad: *const fn (i8, i8, i8, i8, u8, u8, i16, i16, u32, u8) callconv(.c) u32,
     work_run: *const fn (u32) callconv(.c) void,
     stats: *const fn ([*]u8, u32, *u32) callconv(.c) u32,
+};
+
+pub const Doom3Host = extern struct {
+    now: *const fn () callconv(.c) u64,
+    log: *const fn ([*]const u8, u32) callconv(.c) void,
+    tex_atlas: *const fn () callconv(.c) [*]volatile u32,
+    vtx_buf: *const fn (u32) callconv(.c) [*]volatile NvVertexTex,
+    max_tris: *const fn () callconv(.c) u32,
+    draw_text: *const fn ([*]volatile u32, u32, u32, u32, u32, u32, [*]const u8, u32, u32, u32) callconv(.c) void,
+    audio_buffered: *const fn () callconv(.c) u32,
+    audio_push: *const fn ([*]const i16, u32) callconv(.c) u32,
+};
+
+pub const Doom3 = extern struct {
+    init: *const fn (*const Doom3Host, u32, u32, u32, u32) callconv(.c) u32,
+    step_and_snap: *const fn (f32, u32, f32, f32, f32, f32, u32, u32, i32, u32) callconv(.c) u32,
+    build_frame: *const fn () callconv(.c) u32,
+    draw_hud: *const fn ([*]u32, u32, u32, u32, u32, u32, u32) callconv(.c) void,
+    pump_audio: *const fn () callconv(.c) void,
 };

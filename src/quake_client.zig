@@ -220,6 +220,11 @@ fn flipPresentedPage(stats: *net_mod.LiveStats, wait_vsync: bool) void {
             } else {
                 _ = mailbox.setUhdPlaneScaled(addr, g_uhd_w, g_uhd_h, g_uhd_w * 4);
             }
+            stats.fb_arm_addr = addr;
+            stats.fb_width = g_uhd_w;
+            stats.fb_height = g_uhd_h;
+            stats.fb_pitch = g_uhd_w * 4;
+            multikernel.publishFb(addr, g_uhd_w, g_uhd_h, g_uhd_w * 4);
             stats.page_flips +%= 1;
         }
         return;
@@ -233,6 +238,10 @@ fn flipPresentedPage(stats: *net_mod.LiveStats, wait_vsync: bool) void {
         stats.page_flips +%= 1;
     }
     const vis_arm = g_fb.arm_addr + @as(usize, g_cur_page) * @as(usize, g_fb.height) * @as(usize, g_fb.pitch);
+    stats.fb_arm_addr = vis_arm;
+    stats.fb_width = g_fb.width;
+    stats.fb_height = g_fb.height;
+    stats.fb_pitch = g_fb.pitch;
     multikernel.publishFb(vis_arm, g_fb.width, g_fb.height, g_fb.pitch);
 }
 

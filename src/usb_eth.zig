@@ -652,11 +652,34 @@ pub const UsbEth = struct {
         }
     }
 
-    /// Probe LAN9514 Hub Ports 2..5 for USB HID Boot Keyboard & Mouse.
+    /// Probe LAN9514 Hub Ports 2..5 for USB HID Keyboard, Mouse & PS5 DualSense Gamepad.
     fn scanHidPorts(self: *UsbEth) void {
-        var next_addr: u8 = 3;
+        self.scanHidPortsEx(false);
+    }
+
+    /// Hot-plug rescan for newly connected USB HID devices (e.g. PS5 DualSense after cable swap)
+    /// without disturbing already-active Ethernet, keyboard, or mouse!
+    pub fn rescanHidPorts(self: *UsbEth) bool {
+        const had_pad = self.gamepad.present;
+        self.scanHidPortsEx(true);
+        if (!hid_online and (self.mouse.present or self.kbd.present or self.gamepad.present)) {
+            if (hw.IS_ARMV7 and smp.isCoreOnline(1)) {
+                @atomicStore(u32, &smp.input_period, smp.timer_freq_hz / 500, .release);
+                hid_online = sched.spawn("usb-hid", hidWorker, @intFromPtr(self), 0, 1, true) != 0;
+            }
+        }
+        return self.gamepad.present and !had_pad;
+    }
+
+    fn scanHidPortsEx(self: *UsbEth, skip_claimed: bool) void {
+        var next_addr: u8 = if (skip_claimed) 7 else 3;
         var port: u8 = 2;
         while (port <= 5) : (port += 1) {
+            if (skip_claimed) {
+                if ((self.kbd.present and self.kbd.hub_port == port) or
+                    (self.mouse.present and self.mouse.hub_port == port) or
+                    (self.gamepad.present and self.gamepad.hub_port == port)) continue;
+            }
             var st_buf: [4]u8 = .{ 0, 0, 0, 0 };
             if (!self.controlTransfer(1, 64, 0xA3, 0, 0, port, &st_buf)) {
                 log_mod.logFmt("[USB-SCAN] port={d} GET_PORT_STATUS failed", .{port});
@@ -1472,6 +1495,8 @@ pub var hid_ticks: u32 = 0;
 pub var hid_peak_us: u32 = 0;
 pub var rx_ticks: u32 = 0;
 pub var hid_events: u32 = 0;
+pub var lan_rx_online: u32 align(4) = 0;
+pub var last_rx_worker_ms: u32 align(4) = 0;
 
 pub var active_dev: ?*UsbEth = null;
 
@@ -1484,7 +1509,12 @@ pub fn startWorkers(dev: *UsbEth) void {
     }
     if (dev.stage == .ready) {
         lan_online = true;
-        if (sched.spawn("lan9514-rx", lanWorker, @intFromPtr(dev), 2, 1, true) == 0) lan_online = false;
+        @atomicStore(u32, &last_rx_worker_ms, @truncate(hw.nowUs() / 1000), .release);
+        @atomicStore(u32, &lan_rx_online, 1, .release);
+        if (sched.spawn("lan9514-rx", lanWorker, @intFromPtr(dev), 2, 1, true) == 0) {
+            lan_online = false;
+            @atomicStore(u32, &lan_rx_online, 0, .release);
+        }
     }
 }
 
@@ -1524,6 +1554,7 @@ fn lanWorker(arg: usize) callconv(.c) void {
     const dev: *UsbEth = @ptrFromInt(arg);
     while (@atomicLoad(u32, &stopping, .acquire) == 0) {
         if (smp.isParkRequested()) smp.enterParkStub(1);
+        @atomicStore(u32, &last_rx_worker_ms, @truncate(hw.nowUs() / 1000), .release);
         if (rx_queue.reserve()) |slot| {
             if (dev.readRx(&slot.bytes)) |bytes| {
                 slot.len = bytes.len;

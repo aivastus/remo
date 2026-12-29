@@ -256,9 +256,22 @@ pub fn execute(cmdline: []const u8, ctx: *const ShellCtx, out: []u8) ShellResult
         return .{ .text = copyOut(out, "Launching Bare-Metal VideoCore IV 12-QPU Hardware 3D (1920x1080 @ 60 FPS)!\n"), .effect = .{ .set_app = 5 } };
     }
 
+    if (std.mem.eql(u8, cmd, "audio-stat")) {
+        const hdmi_audio = @import("hdmi_audio.zig");
+        if (std.mem.eql(u8, rest, "reset")) {
+            hdmi_audio.resetAudioQuality();
+            return .{ .text = copyOut(out, "Audio quality counters reset.\n") };
+        }
+        return .{ .text = hdmi_audio.formatQuality(out) };
+    }
+
     if (std.mem.eql(u8, cmd, "gamepad") or std.mem.eql(u8, cmd, "dualsense")) {
         const usb_eth = @import("usb_eth.zig");
         const dev = usb_eth.active_dev orelse return .{ .text = copyOut(out, "USB stack not initialized\n") };
+        if (std.mem.eql(u8, rest, "rescan")) {
+            _ = dev.rescanHidPorts();
+            return .{ .text = dev.formatGamepadInfo(out) };
+        }
         if (std.mem.eql(u8, rest, "test")) {
             dev.setDualSenseFeedback(.{
                 .r = 185,
@@ -278,6 +291,38 @@ pub fn execute(cmdline: []const u8, ctx: *const ShellCtx, out: []u8) ShellResult
             return .{ .text = copyOut(out, "Sent PS5 DualSense test: Violet Lightbar + 4-Season LEDs + 350ms Haptic Rumble + R2 Weapon Click-Wall!\n") };
         }
         return .{ .text = dev.formatGamepadInfo(out) };
+    }
+
+    if (std.mem.eql(u8, cmd, "doom3") or std.mem.eql(u8, cmd, "marshell")) {
+        const d3 = @import("doom3.zig");
+        d3.req_mode = .play;
+        d3.req_width = 1280;
+        d3.req_height = 720;
+        d3.req_mt_qpu = (std.mem.indexOf(u8, rest, "st") == null);
+        if (std.mem.indexOf(u8, rest, "4k") != null or std.mem.indexOf(u8, rest, "3840") != null) {
+            d3.req_width = 3840;
+            d3.req_height = 2160;
+        } else if (std.mem.indexOf(u8, rest, "1080") != null) {
+            d3.req_width = 1920;
+            d3.req_height = 1080;
+        } else if (std.mem.indexOf(u8, rest, "960") != null) {
+            d3.req_width = 960;
+            d3.req_height = 540;
+        } else if (std.mem.indexOf(u8, rest, "720") != null) {
+            d3.req_width = 1280;
+            d3.req_height = 720;
+        }
+        if (std.mem.indexOf(u8, rest, "bench") != null) {
+            d3.req_mode = .bench;
+            const s = std.fmt.bufPrint(out, "Launching REMOX: MARS HELL (Doom 3 12-QPU Hardware 3D) UNCAPPED 600-frame benchmark ({d}x{d}->4K HVS, mt_qpu={d})!\n", .{
+                d3.req_width, d3.req_height, @intFromBool(d3.req_mt_qpu),
+            }) catch out[0..0];
+            return .{ .text = s, .effect = .{ .set_app = 13 } };
+        }
+        const s = std.fmt.bufPrint(out, "Launching REMOX: MARS HELL (Doom 3 12-QPU HW-Z+EarlyZ, {d}x{d}->4K HVS, WASD/Mouse or PS5 DualSense, double-ESC/PS to exit)!\n", .{
+            d3.req_width, d3.req_height,
+        }) catch out[0..0];
+        return .{ .text = s, .effect = .{ .set_app = 13 } };
     }
 
     if (std.mem.eql(u8, cmd, "quake")) {
@@ -331,6 +376,13 @@ pub fn execute(cmdline: []const u8, ctx: *const ShellCtx, out: []u8) ShellResult
         const m: u8 = if (rest.len > 0 and rest[0] >= '0' and rest[0] <= '2') rest[0] - '0' else 0;
         v3d.setShaderMode(m);
         return .{ .text = v3d.formatInfo(out) };
+    }
+
+    if (std.mem.eql(u8, cmd, "v3d-tex")) {
+        const m: u8 = if (rest.len > 0 and rest[0] >= '0' and rest[0] <= '3') rest[0] - '0' else 0;
+        v3d.setTexMode(m);
+        const s = std.fmt.bufPrint(out, "V3D TMU0 tex_mode={d} (0=RGBA32R, 1=T-format RGBA32, 2=P1/P0 swapped, 3=UV-test; applies on next doom3 launch)\n", .{m}) catch out[0..0];
+        return .{ .text = s };
     }
 
     if (std.mem.eql(u8, cmd, "vchiq")) {

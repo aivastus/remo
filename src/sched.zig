@@ -774,6 +774,29 @@ pub fn killPid(pid: u32) bool {
     return false;
 }
 
+/// Emergency Network Deadman helper: terminates any non-kernel worker pinned to `core`
+/// if `lan9514-rx` is ever starved, restoring remote SSH/hotload recoverability immediately!
+pub fn killUnprotectedOnCore(core: u8) u32 {
+    const flags = sched_lock.lockIrqSave();
+    defer sched_lock.unlockIrqRestore(flags);
+    var killed: u32 = 0;
+    var i: usize = 4;
+    while (i < MAX_PROCS) : (i += 1) {
+        if (procs[i].state != .unused and !procs[i].is_kernel and (procs[i].core_affinity == @as(i8, @intCast(core)) or procs[i].running_core == core)) {
+            if (procs[i].state == .running) {
+                procs[i].kill_requested = true;
+                procs[i].exit_code = -9;
+            } else {
+                procs[i].state = .zombie;
+                procs[i].exit_code = -9;
+                procs[i].running_core = 255;
+            }
+            killed += 1;
+        }
+    }
+    return killed;
+}
+
 /// Called by Cores 1..3 after MMU + VBAR + Timer are initialized. Never returns!
 pub fn enterSecondaryScheduler(cid: u32) noreturn {
     if (!hw.IS_ARMV7) while (true) {};

@@ -9,7 +9,7 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 KEY = ROOT / ".remox" / "service-key.pem"
-NAMES = ("quickjs", "nexus7", "tvcal", "desktop", "scenes", "quake")
+NAMES = ("quickjs", "nexus7", "tvcal", "desktop", "scenes", "quake", "doom3")
 BLOCK = 2 << 20
 BASE = 224 << 20
 HEADER = struct.Struct("<8s6I")
@@ -45,6 +45,8 @@ def bank(role, segment):
         return BASE + (2*segment + role)*BLOCK
     if role == 5:
         return (512 << 20) + segment*BLOCK
+    if role == 6:
+        return (552 << 20) + segment*BLOCK
     return (336 << 20) + ((role - 2)*3 + segment)*BLOCK
 
 

@@ -39,7 +39,7 @@ pub const HVC_VOTE: u32 = 0xF00D;
 pub const HVC_HOTLOAD_CORE0: u32 = 0xB007;
 pub const HVC_HOTLOAD_PARK: u32 = 0xB008;
 
-pub const SERVICE_ROLE_COUNT: usize = 6;
+pub const SERVICE_ROLE_COUNT: usize = 7;
 pub const APP_SLOT_COUNT: usize = 8;
 
 /// Challenge-response hardware attestation packet for `HVC #0xF008`.

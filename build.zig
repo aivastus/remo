@@ -217,7 +217,7 @@ fn addRpiKernel(b: *std.Build, spec: KernelSpec) std.Build.LazyPath {
         const key = identity.addOutputFileArg("service.pub");
         kernel_mod.addAnonymousImport("service.pub", .{ .root_source_file = key });
         const services = b.step("services", "Build signed Matrix disk services");
-        inline for (.{ "quickjs", "nexus7", "tvcal", "desktop", "scenes", "quake" }) |name| {
+        inline for (.{ "quickjs", "nexus7", "tvcal", "desktop", "scenes", "quake", "doom3" }) |name| {
             const js = comptime std.mem.eql(u8, name, "quickjs");
             const qk = comptime std.mem.eql(u8, name, "quake");
             const module = b.createModule(.{

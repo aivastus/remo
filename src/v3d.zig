@@ -55,9 +55,275 @@ const OP_TILE_RENDERING_CFG: u8 = 0x71;
 const OP_CLEAR_COLORS: u8 = 0x72;
 const OP_TILE_COORDS: u8 = 0x73;
 
-// Silicon-verified 9-instruction (72-byte) 64-bit QPU Gouraud Fragment Shader:
-// Interpolates 3 perspective-correct varyings (vary0, vary1, vary2) in hardware across 16 SIMD lanes,
-// packs RGBA8888 into r3, writes Tile Buffer Color (tlbc), and signals thrend + sbdone!
+// ============================================================================
+// Broadcom VideoCore IV 64-bit QPU Comptime Assembler (VideoCoreIV-AG100-R)
+// ============================================================================
+const QpuSig = struct {
+    const NONE: u32 = 1;
+    const THRSW: u32 = 2;
+    const THREND: u32 = 3;
+    const SBWAIT: u32 = 4;
+    const SBDONE: u32 = 5;
+    const LDTMU0: u32 = 10;
+    const SMALL_IMM: u32 = 13;
+};
+const QpuAdd = struct {
+    const NOP: u32 = 0;
+    const FADD: u32 = 1;
+    const OR: u32 = 21;
+};
+const QpuMul = struct {
+    const NOP: u32 = 0;
+    const FMUL: u32 = 1;
+    const V8MIN: u32 = 4;
+};
+const QpuMux = struct {
+    const R0: u32 = 0;
+    const R1: u32 = 1;
+    const R2: u32 = 2;
+    const R3: u32 = 3;
+    const R4: u32 = 4;
+    const R5: u32 = 5;
+    const REGA: u32 = 6;
+    const REGB: u32 = 7;
+};
+const QpuReg = struct {
+    const R0: u32 = 32;
+    const R1: u32 = 33;
+    const R2: u32 = 34;
+    const R3: u32 = 35;
+    const VARY: u32 = 35;
+    const NOP: u32 = 39;
+    const TLBZ: u32 = 44;
+    const TLBC: u32 = 46;
+    const TMU0_S: u32 = 56;
+    const TMU0_T: u32 = 57;
+};
+
+const QpuAlu = struct {
+    sig: u32 = QpuSig.NONE,
+    unpack: u32 = 0,
+    pm: u32 = 0,
+    pack: u32 = 0,
+    cond_add: u32 = 0, // 0=never, 1=always
+    cond_mul: u32 = 0,
+    ws: u32 = 0,
+    waddr_add: u32 = QpuReg.NOP,
+    waddr_mul: u32 = QpuReg.NOP,
+    op_mul: u32 = QpuMul.NOP,
+    op_add: u32 = QpuAdd.NOP,
+    raddr_a: u32 = QpuReg.NOP,
+    raddr_b: u32 = QpuReg.NOP,
+    add_a: u32 = 0,
+    add_b: u32 = 0,
+    mul_a: u32 = 0,
+    mul_b: u32 = 0,
+};
+
+fn qpuEmit(a: QpuAlu) [2]u32 {
+    const lo: u32 =
+        (a.op_mul << 29) |
+        (a.op_add << 24) |
+        (a.raddr_a << 18) |
+        (a.raddr_b << 12) |
+        (a.add_a << 9) |
+        (a.add_b << 6) |
+        (a.mul_a << 3) |
+        a.mul_b;
+    const hi: u32 =
+        (a.sig << 28) |
+        (a.unpack << 25) |
+        (a.pm << 24) |
+        (a.pack << 20) |
+        (a.cond_add << 17) |
+        (a.cond_mul << 14) |
+        (a.ws << 12) |
+        (a.waddr_add << 6) |
+        a.waddr_mul;
+    return .{ lo, hi };
+}
+
+// Verify our comptime QPU assembler bit-for-bit against silicon-verified instructions!
+comptime {
+    const chk_tlbc = qpuEmit(.{
+        .sig = QpuSig.THREND,
+        .cond_add = 1,
+        .waddr_add = QpuReg.TLBC,
+        .op_add = QpuAdd.OR,
+        .add_a = QpuMux.R3,
+        .add_b = QpuMux.R3,
+    });
+    if (chk_tlbc[0] != 0x159e76c0 or chk_tlbc[1] != 0x30020ba7) @compileError("QPU assembler mismatch on tlbc");
+    const chk_tlbz = qpuEmit(.{
+        .cond_add = 1,
+        .waddr_add = QpuReg.TLBZ,
+        .op_add = QpuAdd.OR,
+        .raddr_b = 15,
+        .add_a = QpuMux.REGB,
+        .add_b = QpuMux.REGB,
+    });
+    if (chk_tlbz[0] != 0x159cffc0 or chk_tlbz[1] != 0x10020b27) @compileError("QPU assembler mismatch on tlbz");
+}
+
+// 20-instruction (160-byte) 64-bit QPU Perspective-Correct Bilinear TMU0 Textured + Hardware 24-bit Z-Buffer Shader!
+// Vertex varyings (NvVertexTex, 5 floats): v0=B, v1=G, v2=R, v3=U, v4=V; inv_w = 1/z -> ra15 = W!
+// Fetches 512x512 RGBA32R bilinear-filtered texel via Hardware TMU0 (t0t/t0s -> ldtmu0 -> r4),
+// multiplies texel RGB by dynamic per-vertex/flashlight lighting, tests+writes Hardware Z (tlbz), writes tlbc!
+const QPU_TEX_Z_SHADER = blk: {
+    const insns = [_][2]u32{
+        // 0: fmul r0, ra15, vary (v0 = B * W); mov r3.8d, 1.0 (small imm 0x20 = 1.0f -> wait: use regfile B=vary so set r3.8d later!)
+        qpuEmit(.{ .cond_mul = 1, .waddr_mul = QpuReg.R0, .op_mul = QpuMul.FMUL, .raddr_a = 15, .raddr_b = QpuReg.VARY, .mul_a = QpuMux.REGA, .mul_b = QpuMux.REGB }),
+        // 1: fadd r0, r0, r5 (r0 = B); fmul r1, ra15, vary (v1 = G * W)
+        qpuEmit(.{ .cond_add = 1, .cond_mul = 1, .waddr_add = QpuReg.R0, .waddr_mul = QpuReg.R1, .op_add = QpuAdd.FADD, .op_mul = QpuMul.FMUL, .raddr_a = 15, .raddr_b = QpuReg.VARY, .add_a = QpuMux.R0, .add_b = QpuMux.R5, .mul_a = QpuMux.REGA, .mul_b = QpuMux.REGB }),
+        // 2: fadd r1, r1, r5 (r1 = G); fmul r2, ra15, vary (v2 = R * W)
+        qpuEmit(.{ .cond_add = 1, .cond_mul = 1, .waddr_add = QpuReg.R1, .waddr_mul = QpuReg.R2, .op_add = QpuAdd.FADD, .op_mul = QpuMul.FMUL, .raddr_a = 15, .raddr_b = QpuReg.VARY, .add_a = QpuMux.R1, .add_b = QpuMux.R5, .mul_a = QpuMux.REGA, .mul_b = QpuMux.REGB }),
+        // 3: fadd r2, r2, r5 (r2 = R); mov rb0, r0 (save B -> rb0! ws=0 -> waddr_mul writes regfile B!)
+        qpuEmit(.{ .cond_add = 1, .cond_mul = 1, .waddr_add = QpuReg.R2, .waddr_mul = 0, .op_add = QpuAdd.FADD, .op_mul = QpuMul.V8MIN, .add_a = QpuMux.R2, .add_b = QpuMux.R5, .mul_a = QpuMux.R0, .mul_b = QpuMux.R0 }),
+        // 4: mov ra1, r1 (save G -> ra1); fmul r0, ra15, vary (v3 = U * W)
+        qpuEmit(.{ .cond_add = 1, .cond_mul = 1, .waddr_add = 1, .waddr_mul = QpuReg.R0, .op_add = QpuAdd.OR, .op_mul = QpuMul.FMUL, .raddr_a = 15, .raddr_b = QpuReg.VARY, .add_a = QpuMux.R1, .add_b = QpuMux.R1, .mul_a = QpuMux.REGA, .mul_b = QpuMux.REGB }),
+        // 5: fadd r0, r0, r5 (r0 = U); mov rb2, r2 (save R -> rb2)
+        qpuEmit(.{ .cond_add = 1, .cond_mul = 1, .waddr_add = QpuReg.R0, .waddr_mul = 2, .op_add = QpuAdd.FADD, .op_mul = QpuMul.V8MIN, .add_a = QpuMux.R0, .add_b = QpuMux.R5, .mul_a = QpuMux.R2, .mul_b = QpuMux.R2 }),
+        // 6: mov r3.8d, 1.0 (small imm 0x20 = 1.0f); nop -- wait: do v4 = V * W first!
+        qpuEmit(.{ .cond_mul = 1, .waddr_mul = QpuReg.R1, .op_mul = QpuMul.FMUL, .raddr_a = 15, .raddr_b = QpuReg.VARY, .mul_a = QpuMux.REGA, .mul_b = QpuMux.REGB }),
+        // 7: fadd t0t, r1, r5 (push perspective-correct V -> TMU0 T!)
+        qpuEmit(.{ .cond_add = 1, .waddr_add = QpuReg.TMU0_T, .op_add = QpuAdd.FADD, .add_a = QpuMux.R1, .add_b = QpuMux.R5 }),
+        // 8: mov t0s, r0 (push perspective-correct U -> TMU0 S & FIRE HARDWARE BILINEAR FETCH!)
+        qpuEmit(.{ .cond_add = 1, .waddr_add = QpuReg.TMU0_S, .op_add = QpuAdd.OR, .add_a = QpuMux.R0, .add_b = QpuMux.R0 }),
+        // 9: mov r3.8d, 1.0 (small imm 0x20 = 1.0f, sets alpha=255 while TMU0 fetches!)
+        qpuEmit(.{ .sig = QpuSig.SMALL_IMM, .pm = 1, .pack = 7, .cond_mul = 1, .waddr_mul = QpuReg.R3, .op_mul = QpuMul.V8MIN, .raddr_b = 0x20, .mul_a = QpuMux.REGB, .mul_b = QpuMux.REGB }),
+        // 10: nop (2-instruction gap after t0s required by VC4 TMU pipeline before ldtmu0!)
+        qpuEmit(.{}),
+        // 11: ldtmu0 -> pops bilinear RGBA8888 texel into r4!
+        qpuEmit(.{ .sig = QpuSig.LDTMU0 }),
+        // 11: fmul r0, rb0, r4.8a (light_B * tex_B; pm=1, unpack=4 -> r4.8a!)
+        qpuEmit(.{ .pm = 1, .unpack = 4, .cond_mul = 1, .waddr_mul = QpuReg.R0, .op_mul = QpuMul.FMUL, .raddr_b = 0, .mul_a = QpuMux.REGB, .mul_b = QpuMux.R4 }),
+        // 12: fmul r1, ra1, r4.8b (light_G * tex_G; pm=1, unpack=5 -> r4.8b!)
+        qpuEmit(.{ .pm = 1, .unpack = 5, .cond_mul = 1, .waddr_mul = QpuReg.R1, .op_mul = QpuMul.FMUL, .raddr_a = 1, .mul_a = QpuMux.REGA, .mul_b = QpuMux.R4 }),
+        // 13: fmul r2, rb2, r4.8c (light_R * tex_R; pm=1, unpack=6 -> r4.8c!)
+        qpuEmit(.{ .pm = 1, .unpack = 6, .cond_mul = 1, .waddr_mul = QpuReg.R2, .op_mul = QpuMul.FMUL, .raddr_b = 2, .mul_a = QpuMux.REGB, .mul_b = QpuMux.R4 }),
+        // 14: mov r3.8a, r0; sbwait (pack B & acquire tile scoreboard!)
+        qpuEmit(.{ .sig = QpuSig.SBWAIT, .pm = 1, .pack = 4, .cond_mul = 1, .waddr_mul = QpuReg.R3, .op_mul = QpuMul.V8MIN, .mul_a = QpuMux.R0, .mul_b = QpuMux.R0 }),
+        // 15: mov r3.8b, r1 (pack G)
+        qpuEmit(.{ .pm = 1, .pack = 5, .cond_mul = 1, .waddr_mul = QpuReg.R3, .op_mul = QpuMul.V8MIN, .mul_a = QpuMux.R1, .mul_b = QpuMux.R1 }),
+        // 16: mov r3.8c, r2 (pack R)
+        qpuEmit(.{ .pm = 1, .pack = 6, .cond_mul = 1, .waddr_mul = QpuReg.R3, .op_mul = QpuMul.V8MIN, .mul_a = QpuMux.R2, .mul_b = QpuMux.R2 }),
+        // 17: mov tlbz, rb15 (Hardware 24-bit Z-test + Z-update!)
+        qpuEmit(.{ .cond_add = 1, .waddr_add = QpuReg.TLBZ, .op_add = QpuAdd.OR, .raddr_b = 15, .add_a = QpuMux.REGB, .add_b = QpuMux.REGB }),
+        // 18: mov tlbc, r3; thrend
+        qpuEmit(.{ .sig = QpuSig.THREND, .cond_add = 1, .waddr_add = QpuReg.TLBC, .op_add = QpuAdd.OR, .add_a = QpuMux.R3, .add_b = QpuMux.R3 }),
+        // 19: nop
+        qpuEmit(.{}),
+        // 20: nop; sbdone
+        qpuEmit(.{ .sig = QpuSig.SBDONE }),
+    };
+    var out: [insns.len * 2]u32 = undefined;
+    for (insns, 0..) |p, idx| {
+        out[idx * 2] = p[0];
+        out[idx * 2 + 1] = p[1];
+    }
+    break :blk out;
+};
+
+// 23-instruction 2-Thread Interleaved Multi-Threaded QPU TMU0 Textured + Hardware 24-bit Z-Buffer Shader!
+// Runs 24 hardware threads (384 virtual SIMD lanes!) across all 12 VideoCore IV QPUs:
+// Issues `THRSW` right after `t0s` so Thread B executes ALU/varying math with ZERO stalls while Thread A's
+// bilinear T-format TMU0 lookup fetches from L2/DRAM! All live state sits in regfiles `rb0, ra1, rb2` (< 16).
+const QPU_TEX_Z_MT_SHADER = blk: {
+    const insns = [_][2]u32{
+        // 0: fmul r0, ra15, vary (v0 = B * W)
+        qpuEmit(.{ .cond_mul = 1, .waddr_mul = QpuReg.R0, .op_mul = QpuMul.FMUL, .raddr_a = 15, .raddr_b = QpuReg.VARY, .mul_a = QpuMux.REGA, .mul_b = QpuMux.REGB }),
+        // 1: fadd r0, r0, r5 (B); fmul r1, ra15, vary (v1 = G * W)
+        qpuEmit(.{ .cond_add = 1, .cond_mul = 1, .waddr_add = QpuReg.R0, .waddr_mul = QpuReg.R1, .op_add = QpuAdd.FADD, .op_mul = QpuMul.FMUL, .raddr_a = 15, .raddr_b = QpuReg.VARY, .add_a = QpuMux.R0, .add_b = QpuMux.R5, .mul_a = QpuMux.REGA, .mul_b = QpuMux.REGB }),
+        // 2: fadd r1, r1, r5 (G); fmul r2, ra15, vary (v2 = R * W)
+        qpuEmit(.{ .cond_add = 1, .cond_mul = 1, .waddr_add = QpuReg.R1, .waddr_mul = QpuReg.R2, .op_add = QpuAdd.FADD, .op_mul = QpuMul.FMUL, .raddr_a = 15, .raddr_b = QpuReg.VARY, .add_a = QpuMux.R1, .add_b = QpuMux.R5, .mul_a = QpuMux.REGA, .mul_b = QpuMux.REGB }),
+        // 3: fadd r2, r2, r5 (R); mov rb0, r0 (save B -> rb0, preserved across THRSW!)
+        qpuEmit(.{ .cond_add = 1, .cond_mul = 1, .waddr_add = QpuReg.R2, .waddr_mul = 0, .op_add = QpuAdd.FADD, .op_mul = QpuMul.V8MIN, .add_a = QpuMux.R2, .add_b = QpuMux.R5, .mul_a = QpuMux.R0, .mul_b = QpuMux.R0 }),
+        // 4: mov ra1, r1 (save G -> ra1); fmul r0, ra15, vary (v3 = U * W)
+        qpuEmit(.{ .cond_add = 1, .cond_mul = 1, .waddr_add = 1, .waddr_mul = QpuReg.R0, .op_add = QpuAdd.OR, .op_mul = QpuMul.FMUL, .raddr_a = 15, .raddr_b = QpuReg.VARY, .add_a = QpuMux.R1, .add_b = QpuMux.R1, .mul_a = QpuMux.REGA, .mul_b = QpuMux.REGB }),
+        // 5: fadd r0, r0, r5 (U); mov rb2, r2 (save R -> rb2)
+        qpuEmit(.{ .cond_add = 1, .cond_mul = 1, .waddr_add = QpuReg.R0, .waddr_mul = 2, .op_add = QpuAdd.FADD, .op_mul = QpuMul.V8MIN, .add_a = QpuMux.R0, .add_b = QpuMux.R5, .mul_a = QpuMux.R2, .mul_b = QpuMux.R2 }),
+        // 6: fmul r1, ra15, vary (v4 = V * W)
+        qpuEmit(.{ .cond_mul = 1, .waddr_mul = QpuReg.R1, .op_mul = QpuMul.FMUL, .raddr_a = 15, .raddr_b = QpuReg.VARY, .mul_a = QpuMux.REGA, .mul_b = QpuMux.REGB }),
+        // 7: fadd t0t, r1, r5 (push V -> TMU0 T)
+        qpuEmit(.{ .cond_add = 1, .waddr_add = QpuReg.TMU0_T, .op_add = QpuAdd.FADD, .add_a = QpuMux.R1, .add_b = QpuMux.R5 }),
+        // 8: mov t0s, r0; thrsw (fire TMU0 fetch & hide memory latency via hardware 2-thread switch!)
+        qpuEmit(.{ .sig = QpuSig.THRSW, .cond_add = 1, .waddr_add = QpuReg.TMU0_S, .op_add = QpuAdd.OR, .add_a = QpuMux.R0, .add_b = QpuMux.R0 }),
+        // 9: nop (THRSW delay slot 1)
+        qpuEmit(.{}),
+        // 10: nop (THRSW delay slot 2 -> switches to peer QPU thread!)
+        qpuEmit(.{}),
+        // 11: ldtmu0 -> texel is already ready in TMU0 FIFO, pops into r4 with 0 stall cycles!
+        qpuEmit(.{ .sig = QpuSig.LDTMU0 }),
+        // 12: fmul r0, rb0, r4.8a (light_B * tex_B)
+        qpuEmit(.{ .pm = 1, .unpack = 4, .cond_mul = 1, .waddr_mul = QpuReg.R0, .op_mul = QpuMul.FMUL, .raddr_b = 0, .mul_a = QpuMux.REGB, .mul_b = QpuMux.R4 }),
+        // 13: fmul r1, ra1, r4.8b (light_G * tex_G)
+        qpuEmit(.{ .pm = 1, .unpack = 5, .cond_mul = 1, .waddr_mul = QpuReg.R1, .op_mul = QpuMul.FMUL, .raddr_a = 1, .mul_a = QpuMux.REGA, .mul_b = QpuMux.R4 }),
+        // 14: fmul r2, rb2, r4.8c (light_R * tex_R)
+        qpuEmit(.{ .pm = 1, .unpack = 6, .cond_mul = 1, .waddr_mul = QpuReg.R2, .op_mul = QpuMul.FMUL, .raddr_b = 2, .mul_a = QpuMux.REGB, .mul_b = QpuMux.R4 }),
+        // 15: mov r3.8d, 1.0 (alpha=255, set AFTER THRSW since accumulators aren't saved across thread switch!)
+        qpuEmit(.{ .sig = QpuSig.SMALL_IMM, .pm = 1, .pack = 7, .cond_mul = 1, .waddr_mul = QpuReg.R3, .op_mul = QpuMul.V8MIN, .raddr_b = 0x20, .mul_a = QpuMux.REGB, .mul_b = QpuMux.REGB }),
+        // 16: mov r3.8a, r0; sbwait (pack B & lock tile scoreboard!)
+        qpuEmit(.{ .sig = QpuSig.SBWAIT, .pm = 1, .pack = 4, .cond_mul = 1, .waddr_mul = QpuReg.R3, .op_mul = QpuMul.V8MIN, .mul_a = QpuMux.R0, .mul_b = QpuMux.R0 }),
+        // 17: mov r3.8b, r1 (pack G)
+        qpuEmit(.{ .pm = 1, .pack = 5, .cond_mul = 1, .waddr_mul = QpuReg.R3, .op_mul = QpuMul.V8MIN, .mul_a = QpuMux.R1, .mul_b = QpuMux.R1 }),
+        // 18: mov r3.8c, r2 (pack R)
+        qpuEmit(.{ .pm = 1, .pack = 6, .cond_mul = 1, .waddr_mul = QpuReg.R3, .op_mul = QpuMul.V8MIN, .mul_a = QpuMux.R2, .mul_b = QpuMux.R2 }),
+        // 19: mov tlbz, rb15 (Hardware 24-bit Z-test + Z-update!)
+        qpuEmit(.{ .cond_add = 1, .waddr_add = QpuReg.TLBZ, .op_add = QpuAdd.OR, .raddr_b = 15, .add_a = QpuMux.REGB, .add_b = QpuMux.REGB }),
+        // 20: mov tlbc, r3; thrend
+        qpuEmit(.{ .sig = QpuSig.THREND, .cond_add = 1, .waddr_add = QpuReg.TLBC, .op_add = QpuAdd.OR, .add_a = QpuMux.R3, .add_b = QpuMux.R3 }),
+        // 21: nop
+        qpuEmit(.{}),
+        // 22: nop; sbdone
+        qpuEmit(.{ .sig = QpuSig.SBDONE }),
+    };
+    var out: [insns.len * 2]u32 = undefined;
+    for (insns, 0..) |p, idx| {
+        out[idx * 2] = p[0];
+        out[idx * 2 + 1] = p[1];
+    }
+    break :blk out;
+};
+
+// 15-instruction Perspective-Correct 5-Varying UV-Test + Hardware Z Shader (ZERO TMU0, isolates perspective vs TMU0!)
+const QPU_UV_TEST_SHADER = blk: {
+    const insns = [_][2]u32{
+        // 0: fmul r0, ra15, vary (B*W)
+        qpuEmit(.{ .cond_mul = 1, .waddr_mul = QpuReg.R0, .op_mul = QpuMul.FMUL, .raddr_a = 15, .raddr_b = QpuReg.VARY, .mul_a = QpuMux.REGA, .mul_b = QpuMux.REGB }),
+        // 1: fadd r0, r0, r5; fmul r1, ra15, vary (G*W)
+        qpuEmit(.{ .cond_add = 1, .cond_mul = 1, .waddr_add = QpuReg.R0, .waddr_mul = QpuReg.R1, .op_add = QpuAdd.FADD, .op_mul = QpuMul.FMUL, .raddr_a = 15, .raddr_b = QpuReg.VARY, .add_a = QpuMux.R0, .add_b = QpuMux.R5, .mul_a = QpuMux.REGA, .mul_b = QpuMux.REGB }),
+        // 2: fadd r1, r1, r5; fmul r2, ra15, vary (R*W)
+        qpuEmit(.{ .cond_add = 1, .cond_mul = 1, .waddr_add = QpuReg.R1, .waddr_mul = QpuReg.R2, .op_add = QpuAdd.FADD, .op_mul = QpuMul.FMUL, .raddr_a = 15, .raddr_b = QpuReg.VARY, .add_a = QpuMux.R1, .add_b = QpuMux.R5, .mul_a = QpuMux.REGA, .mul_b = QpuMux.REGB }),
+        // 3: fadd r2, r2, r5; fmul r0, ra15, vary (U*W)
+        qpuEmit(.{ .cond_add = 1, .cond_mul = 1, .waddr_add = QpuReg.R2, .waddr_mul = QpuReg.R0, .op_add = QpuAdd.FADD, .op_mul = QpuMul.FMUL, .raddr_a = 15, .raddr_b = QpuReg.VARY, .add_a = QpuMux.R2, .add_b = QpuMux.R5, .mul_a = QpuMux.REGA, .mul_b = QpuMux.REGB }),
+        // 4: fadd r0, r0, r5 (U); fmul r1, ra15, vary (V*W)
+        qpuEmit(.{ .cond_add = 1, .cond_mul = 1, .waddr_add = QpuReg.R0, .waddr_mul = QpuReg.R1, .op_add = QpuAdd.FADD, .op_mul = QpuMul.FMUL, .raddr_a = 15, .raddr_b = QpuReg.VARY, .add_a = QpuMux.R0, .add_b = QpuMux.R5, .mul_a = QpuMux.REGA, .mul_b = QpuMux.REGB }),
+        // 5: fadd r1, r1, r5 (V); mov r3.8d, 1.0
+        qpuEmit(.{ .sig = QpuSig.SMALL_IMM, .pm = 1, .pack = 7, .cond_add = 1, .cond_mul = 1, .waddr_add = QpuReg.R1, .waddr_mul = QpuReg.R3, .op_add = QpuAdd.FADD, .op_mul = QpuMul.V8MIN, .raddr_b = 0x20, .add_a = QpuMux.R1, .add_b = QpuMux.R5, .mul_a = QpuMux.REGB, .mul_b = QpuMux.REGB }),
+        // 6: sbwait; mov r3.8a, r0 (B = U)
+        qpuEmit(.{ .sig = QpuSig.SBWAIT, .pm = 1, .pack = 4, .cond_mul = 1, .waddr_mul = QpuReg.R3, .op_mul = QpuMul.V8MIN, .mul_a = QpuMux.R0, .mul_b = QpuMux.R0 }),
+        // 7: mov r3.8b, r1 (G = V)
+        qpuEmit(.{ .pm = 1, .pack = 5, .cond_mul = 1, .waddr_mul = QpuReg.R3, .op_mul = QpuMul.V8MIN, .mul_a = QpuMux.R1, .mul_b = QpuMux.R1 }),
+        // 8: mov r3.8c, r2 (R = light_R)
+        qpuEmit(.{ .pm = 1, .pack = 6, .cond_mul = 1, .waddr_mul = QpuReg.R3, .op_mul = QpuMul.V8MIN, .mul_a = QpuMux.R2, .mul_b = QpuMux.R2 }),
+        // 9: mov tlbz, rb15
+        qpuEmit(.{ .cond_add = 1, .waddr_add = QpuReg.TLBZ, .op_add = QpuAdd.OR, .raddr_b = 15, .add_a = QpuMux.REGB, .add_b = QpuMux.REGB }),
+        // 10: mov tlbc, r3; thrend
+        qpuEmit(.{ .sig = QpuSig.THREND, .cond_add = 1, .waddr_add = QpuReg.TLBC, .op_add = QpuAdd.OR, .add_a = QpuMux.R3, .add_b = QpuMux.R3 }),
+        // 11: nop
+        qpuEmit(.{}),
+        // 12: nop; sbdone
+        qpuEmit(.{ .sig = QpuSig.SBDONE }),
+    };
+    var out: [insns.len * 2]u32 = undefined;
+    for (insns, 0..) |p, idx| {
+        out[idx * 2] = p[0];
+        out[idx * 2 + 1] = p[1];
+    }
+    break :blk out;
+};
+
+// Silicon-verified 9-instruction (72-byte) 64-bit QPU Gouraud Fragment Shader (no Z-buffer, for legacy sorted scenes)
 const QPU_GOURAUD_SHADER = [_]u32{
     0x958e0dbf, 0xd1724823, // mov r0, vary; mov r3.8d, 1.0
     0x818e7176, 0x40024821, // fadd r0, r0, r5; mov r1, vary; sbwait
@@ -65,6 +331,22 @@ const QPU_GOURAUD_SHADER = [_]u32{
     0x819e7540, 0x114248a3, // fadd r2, r2, r5; mov r3.8a, r0
     0x809e7009, 0x115049e3, // nop; mov r3.8b, r1
     0x809e7012, 0x116049e3, // nop; mov r3.8c, r2
+    0x159e76c0, 0x30020ba7, // mov tlbc, r3; nop; thrend
+    0x009e7000, 0x100009e7, // nop
+    0x009e7000, 0x500009e7, // nop; nop; sbdone
+};
+
+// 10-instruction (80-byte) 64-bit QPU Hardware Z-Buffer Fragment Shader!
+// Writes hardware-interpolated 24-bit fragment depth `rb15` -> `tlbz` (waddr=44) before `tlbc` (waddr=46)
+// so VideoCore IV's Tile Buffer performs exact per-pixel hardware Z-test & Z-update across all 192 SIMD lanes!
+const QPU_GOURAUD_Z_SHADER = [_]u32{
+    0x958e0dbf, 0xd1724823, // mov r0, vary; mov r3.8d, 1.0
+    0x818e7176, 0x40024821, // fadd r0, r0, r5; mov r1, vary; sbwait
+    0x818e7376, 0x10024862, // fadd r1, r1, r5; mov r2, vary
+    0x819e7540, 0x114248a3, // fadd r2, r2, r5; mov r3.8a, r0
+    0x809e7009, 0x115049e3, // nop; mov r3.8b, r1
+    0x809e7012, 0x116049e3, // nop; mov r3.8c, r2
+    0x159cffc0, 0x10020b27, // mov tlbz, rb15; nop  (Hardware 24-bit Z-Buffer test + update!)
     0x159e76c0, 0x30020ba7, // mov tlbc, r3; nop; thrend
     0x009e7000, 0x100009e7, // nop
     0x009e7000, 0x500009e7, // nop; nop; sbdone
@@ -100,25 +382,33 @@ pub fn loadProgram(path: []const u8) !void {
 
 // Memory map inside the coherent GPU arena (Mailbox ALLOC_MEM, MEM_FLAG_DIRECT | MEM_FLAG_COHERENT = 0x0C)
 pub const has_corridor = @import("build_config").corridor;
-const vertex_bytes = if (has_corridor) 1024 * 1024 else 512 * 1024;
-const ARENA_SIZE: u32 = if (has_corridor) 4 * 1024 * 1024 else 3 * 1024 * 1024;
+const vertex_bytes = 1024 * 1024;
+const ARENA_SIZE: u32 = 5 * 1024 * 1024; // 5 MB (includes 1 MB 512x512 RGBA32R Hardware TMU0 Texture Atlas!)
 pub var corridor_mode: u32 = 0;
 const OFF_TILE_ALLOC: u32 = 0x0000_0000; // 1 MB tile binning allocation pool
 const TILE_ALLOC_SIZE: u32 = 0x0010_0000;
 const OFF_TILE_STATE: u32 = 0x0010_0000; // 64 KB tile state, up to 30x30 tiles at 48 bytes each
 const OFF_BIN_CL: u32 = 0x0011_0000; // 16 KB Binning Control List
 const OFF_REN_CL: u32 = 0x0011_4000; // 32 KB Rendering Control List
-const OFF_SHADER_CODE: u32 = 0x0011_C000; // 4 KB QPU Gouraud Fragment Shader code
-const OFF_SHADER_SOLID: u32 = 0x0011_C800; // 2 KB QPU Solid Fragment Shader code
+const OFF_SHADER_CODE: u32 = 0x0011_C000; // 1 KB QPU Gouraud Fragment Shader code
+const OFF_SHADER_Z: u32 = 0x0011_C400; // 1 KB QPU Hardware Z-Buffer Fragment Shader code
+const OFF_SHADER_SOLID: u32 = 0x0011_C800; // 1 KB QPU Solid Fragment Shader code
+const OFF_SHADER_TEX_Z: u32 = 0x0011_CC00; // 512 B Single-Threaded QPU Hardware TMU0 Textured + Z Shader
+const OFF_SHADER_TEX_MT: u32 = 0x0011_CD00; // 512 B 2-Thread Interleaved (THRSW) QPU TMU0 Textured + Z Shader!
+const OFF_SHADER_UV_Z: u32 = 0x0011_CE00; // 512 B QPU 5-Varying Perspective UV-Test + Z Shader!
 const OFF_NV_STATE: u32 = 0x0011_D000; // 4 KB NV Shader State Record (16-byte aligned)
-const OFF_VERTICES_0: u32 = 0x0012_0000; // First vertex buffer
-const OFF_VERTICES_1: u32 = OFF_VERTICES_0 + vertex_bytes; // Second vertex buffer
+const OFF_UNIFORMS: u32 = 0x0011_E000; // 4 KB QPU Uniforms (TMU0 Config P0, P1)
+const OFF_VERTICES_0: u32 = 0x0012_0000; // First vertex buffer (1 MB)
+const OFF_VERTICES_1: u32 = OFF_VERTICES_0 + vertex_bytes; // Second vertex buffer (1 MB -> ends 0x320000)
+const OFF_TEX_ATLAS: u32 = 0x0034_0000; // 4 KB-aligned 512x512 Linear RGBA32R Hardware TMU0 Texture Atlas (1 MB)!
 
 // NV Shaded Vertex format (exact 24 bytes per vertex, stride = 24, 3 varyings)
 const abi = @import("service_abi.zig");
 const NvVertex = abi.Vertex;
+// Textured NV Shaded Vertex format (exact 32 bytes per vertex, stride = 32, 5 varyings: B, G, R, U, V!)
+pub const NvVertexTex = abi.NvVertexTex;
 comptime {
-    if (@sizeOf(NvVertex) != 24 or OFF_VERTICES_1 + vertex_bytes > ARENA_SIZE) @compileError("bad VC4 vertex layout");
+    if (@sizeOf(NvVertex) != 24 or @sizeOf(NvVertexTex) != 32 or OFF_TEX_ATLAS + 512 * 512 * 4 > ARENA_SIZE) @compileError("bad VC4 arena layout");
 }
 
 pub const V3dInfo = struct {
@@ -149,6 +439,7 @@ pub const V3dInfo = struct {
     last_dbge: u32 = 0,
     last_fdbgs: u32 = 0,
     shader_mode: u8 = 0, // 0=Gouraud(single-thread), 1=Gouraud(multi-thread), 2=Solid(0-varying)
+    tex_mode: u8 = 1, // 0=RGBA32R linear, 1=T-format RGBA32 (default VC4 native!), 2=swapped P1/P0, 3=UV-test
     frames_rendered: u32 = 0,
     geometry_reuses: u32 = 0,
     timeouts: u32 = 0,
@@ -162,10 +453,46 @@ pub fn setShaderMode(mode: u8) void {
     writeNvState();
 }
 
-fn writeNvStateForBuf(buf_idx: u32) void {
+pub fn setTexMode(mode: u8) void {
+    info.tex_mode = mode;
+    if (!info.available) return;
+    writeTexUniforms();
+}
+
+fn writeTexUniforms() void {
+    const unif: [*]volatile u32 = @ptrFromInt(info.arena_arm + OFF_UNIFORMS);
+    const tex_bus = info.arena_bus + OFF_TEX_ATLAS;
+    // P0: BASE[31:12], CSWIZ=0, CMMODE=0, FLIPY=0, TYPE[7:4]=0, MIPLVLS[3:0]=0
+    const p0: u32 = (tex_bus & 0xFFFF_F000);
+    // P1: TYPE4[31] (0=T-format RGBA32, 1=Linear RGBA32R), H[30:20]=512, W[18:8]=512, MAGFILT[7]=0 (linear), MINFILT[6:4]=1 (linear, NO mipmap!), WRAP=0 (repeat)
+    const type4: u32 = if (info.tex_mode == 1) 0 else (@as(u32, 1) << 31);
+    const p1: u32 = type4 | (@as(u32, 512) << 20) | (@as(u32, 512) << 8) | (@as(u32, 1) << 4);
+    if (info.tex_mode == 2) {
+        unif[0] = p1;
+        unif[1] = p0;
+    } else {
+        unif[0] = p0;
+        unif[1] = p1;
+    }
+    hw.dsb();
+}
+
+fn writeNvStateForBuf(buf_idx: u32, enable_z: bool, textured: bool) void {
     const nv: [*]volatile u8 = @ptrFromInt(info.arena_arm + OFF_NV_STATE);
     const vtx_off: u32 = if ((buf_idx & 1) == 0) OFF_VERTICES_0 else OFF_VERTICES_1;
-    if (info.shader_mode == 2) {
+    if (textured) {
+        // Textured + Hardware Z-Buffer + Perspective-Correct Bilinear TMU0 Shader!
+        // When shader_mode == 1 (default!), uses 2-Thread Interleaved QPU (`THRSW`, 24 threads = 384 SIMD lanes!)
+        const use_mt = (info.shader_mode == 1 and info.tex_mode != 3);
+        nv[0] = if (use_mt) 0x00 else 0x01;
+        nv[1] = @sizeOf(NvVertexTex); // 32 bytes
+        nv[2] = if (info.tex_mode == 3) 0 else 2; // 2 uniforms (P0, P1) for TMU0!
+        nv[3] = 5; // 5 varyings (B, G, R, U, V)
+        const sh_off: u32 = if (info.tex_mode == 3) OFF_SHADER_UV_Z else if (use_mt) OFF_SHADER_TEX_MT else OFF_SHADER_TEX_Z;
+        writeU32LE(nv + 4, info.arena_bus + sh_off);
+        writeU32LE(nv + 8, if (info.tex_mode == 3) 0 else info.arena_bus + OFF_UNIFORMS);
+        writeU32LE(nv + 12, info.arena_bus + vtx_off);
+    } else if (info.shader_mode == 2) {
         nv[0] = 0x01; // Single-threaded
         nv[1] = @sizeOf(NvVertex); // 24 bytes
         nv[2] = 0; // uniforms
@@ -178,7 +505,7 @@ fn writeNvStateForBuf(buf_idx: u32) void {
         nv[1] = @sizeOf(NvVertex); // 24 bytes
         nv[2] = 0; // uniforms
         nv[3] = 3; // 3 varyings (B, G, R)
-        writeU32LE(nv + 4, info.arena_bus + OFF_SHADER_CODE);
+        writeU32LE(nv + 4, info.arena_bus + (if (enable_z) OFF_SHADER_Z else OFF_SHADER_CODE));
         writeU32LE(nv + 8, 0);
         writeU32LE(nv + 12, info.arena_bus + vtx_off);
     }
@@ -186,7 +513,7 @@ fn writeNvStateForBuf(buf_idx: u32) void {
 }
 
 fn writeNvState() void {
-    writeNvStateForBuf(0);
+    writeNvStateForBuf(0, false, false);
 }
 
 pub fn hardReset() bool {
@@ -251,10 +578,27 @@ pub fn init() bool {
     for (QPU_GOURAUD_SHADER, 0..) |w, i| {
         sh_dst[i] = w;
     }
+    const sh_z: [*]volatile u32 = @ptrFromInt(info.arena_arm + OFF_SHADER_Z);
+    for (QPU_GOURAUD_Z_SHADER, 0..) |w, i| {
+        sh_z[i] = w;
+    }
     const sh_solid: [*]volatile u32 = @ptrFromInt(info.arena_arm + OFF_SHADER_SOLID);
     for (QPU_SOLID_SHADER, 0..) |w, i| {
         sh_solid[i] = w;
     }
+    const sh_tex: [*]volatile u32 = @ptrFromInt(info.arena_arm + OFF_SHADER_TEX_Z);
+    for (QPU_TEX_Z_SHADER, 0..) |w, i| {
+        sh_tex[i] = w;
+    }
+    const sh_tex_mt: [*]volatile u32 = @ptrFromInt(info.arena_arm + OFF_SHADER_TEX_MT);
+    for (QPU_TEX_Z_MT_SHADER, 0..) |w, i| {
+        sh_tex_mt[i] = w;
+    }
+    const sh_uv: [*]volatile u32 = @ptrFromInt(info.arena_arm + OFF_SHADER_UV_Z);
+    for (QPU_UV_TEST_SHADER, 0..) |w, i| {
+        sh_uv[i] = w;
+    }
+    writeTexUniforms();
 
     // 5. Write NV Shader State Record (Broadcom VideoCoreIV-AG100-R Table 48 — 16 bytes!)
     writeNvState();
@@ -488,7 +832,103 @@ pub fn renderUhdStill(vertices: []const NvVertex) bool {
     return true;
 }
 
+pub fn vertexBuffer(buf_idx: u32) [*]volatile NvVertex {
+    const offset = if ((buf_idx & 1) == 0) OFF_VERTICES_0 else OFF_VERTICES_1;
+    return @ptrFromInt(info.arena_arm + offset);
+}
+
+pub fn texVertexBuffer(buf_idx: u32) [*]volatile NvVertexTex {
+    const offset = if ((buf_idx & 1) == 0) OFF_VERTICES_0 else OFF_VERTICES_1;
+    return @ptrFromInt(info.arena_arm + offset);
+}
+
+pub fn texAtlasBuffer() [*]volatile u32 {
+    return @ptrFromInt(info.arena_arm + OFF_TEX_ATLAS);
+}
+
+pub fn maxTriangles() u32 {
+    return vertex_bytes / (@sizeOf(NvVertex) * 3);
+}
+
+pub fn maxTexTriangles() u32 {
+    return vertex_bytes / (@sizeOf(NvVertexTex) * 3);
+}
+
+/// Direct bare-metal 12-QPU submission for engines that generate NvVertex triangles directly
+/// into `vertexBuffer(buf_idx)` — unlocks Hardware 24-bit Tile Z-Buffer + Early-Z + Multi-Thread QPU!
+pub fn renderDirectVertices(
+    fb_bus_addr: u32,
+    width: u32,
+    height: u32,
+    buf_idx: u32,
+    tri_cnt: u32,
+    enable_z: bool,
+    multi_thread_qpu: bool,
+) bool {
+    if (!info.available or fb_bus_addr == 0 or tri_cnt == 0) return false;
+    const saved_mode = info.shader_mode;
+    info.shader_mode = if (multi_thread_qpu) 1 else 0;
+    defer info.shader_mode = saved_mode;
+    return submitTrianglesEx(fb_bus_addr, width, height, width, buf_idx & 1, tri_cnt, 0, .{ 0, 0 }, enable_z, false);
+}
+
+/// Hardware TMU0 Bilinear Textured + Perspective-Correct + Hardware 24-bit Z-Buffer 12-QPU Render!
+pub fn renderDirectTextured(
+    fb_bus_addr: u32,
+    width: u32,
+    height: u32,
+    buf_idx: u32,
+    tri_cnt: u32,
+    multi_thread_qpu: bool,
+) bool {
+    if (!info.available or fb_bus_addr == 0 or tri_cnt == 0) return false;
+    const saved_mode = info.shader_mode;
+    info.shader_mode = if (multi_thread_qpu) 1 else 0;
+    defer info.shader_mode = saved_mode;
+    return submitTrianglesEx(fb_bus_addr, width, height, width, buf_idx & 1, tri_cnt, 0, .{ 0, 0 }, true, true);
+}
+
+/// TRUE 1:1 NATIVE 4K UHD (3840x2160 = 8,294,400 unique pixels!) Direct 4-Quadrant 12-QPU Hardware 3D!
+pub fn renderDirectUhd4K(
+    page_bus_addr: u32,
+    buf_idx: u32,
+    tri_cnt: u32,
+    enable_z: bool,
+    multi_thread_qpu: bool,
+    textured: bool,
+) bool {
+    if (!info.available or page_bus_addr == 0 or tri_cnt == 0) return false;
+    const saved_mode = info.shader_mode;
+    info.shader_mode = if (multi_thread_qpu) 1 else 0;
+    defer info.shader_mode = saved_mode;
+
+    var sum_bin: u32 = 0;
+    var sum_ren: u32 = 0;
+    const half_w_bytes: u32 = uhd.half_w * 4;
+    const half_h_bytes: u32 = uhd.half_h * uhd.width * 4;
+    for (0..4) |q| {
+        const origin: [2]i16 = .{
+            if ((q & 1) == 0) uhd.half_w * 16 else 0,
+            if (q < 2) uhd.half_h * 16 else 0,
+        };
+        const q_off: u32 = (if ((q & 1) != 0) half_w_bytes else 0) + (if (q >= 2) half_h_bytes else 0);
+        if (!submitTrianglesEx(page_bus_addr + q_off, uhd.half_w, uhd.half_h, uhd.width, buf_idx & 1, tri_cnt, 0, origin, enable_z, textured)) {
+            return false;
+        }
+        sum_bin += info.last_bin_us;
+        sum_ren += info.last_ren_us;
+    }
+    info.last_bin_us = sum_bin;
+    info.last_ren_us = sum_ren;
+    return true;
+}
+
 fn submitTriangles(fb_bus_addr: u32, width: u32, height: u32, render_buf_idx: u32, tri_cnt: u32, margin: u32, origin: [2]i16) bool {
+    const live = width == uhd.live_size and height == uhd.live_size;
+    return submitTrianglesEx(fb_bus_addr, width, height, if (live) uhd.width else width, render_buf_idx, tri_cnt, margin, origin, false, false);
+}
+
+fn submitTrianglesEx(fb_bus_addr: u32, width: u32, height: u32, stride_px: u32, render_buf_idx: u32, tri_cnt: u32, margin: u32, origin: [2]i16, enable_z: bool, textured: bool) bool {
     // A native animation bins only the changing square, but stores its
     // tiles into full-pitch 4K pages. The rest of each page is persistent.
     const live = width == uhd.live_size and height == uhd.live_size;
@@ -496,8 +936,9 @@ fn submitTriangles(fb_bus_addr: u32, width: u32, height: u32, render_buf_idx: u3
         if (fb_bus_addr != hw.toBusUncached(uhd.base + uhd.live_offset) and
             fb_bus_addr != hw.toBusUncached(uhd.back + uhd.live_offset)) return false;
     } else if (width > uhd.half_w or height > uhd.half_h) return false;
-    if (tri_cnt > vertex_bytes / (@sizeOf(NvVertex) * 3)) return false;
-    writeNvStateForBuf(render_buf_idx);
+    const max_t = if (textured) maxTexTriangles() else maxTriangles();
+    if (tri_cnt > max_t) return false;
+    writeNvStateForBuf(render_buf_idx, enable_z, textured);
     const vidx: usize = @as(usize, tri_cnt) * 3;
     info.last_tris = tri_cnt;
 
@@ -524,8 +965,8 @@ fn submitTriangles(fb_bus_addr: u32, width: u32, height: u32, render_buf_idx: u3
 
     bcl.u8v(OP_CONFIG_BITS);
     bcl.u8v(0x03); // Forward + reverse facing enabled
-    bcl.u8v(0x00);
-    bcl.u8v(0x00);
+    bcl.u8v(if (enable_z) 0xB0 else 0x00); // Z updates ON (0x80) + ZFUNC_LE (0x30) when Hardware Z-Buffer enabled!
+    bcl.u8v(if (enable_z) 0x03 else 0x00); // Early-Z test (0x01) + Early-Z updates (0x02) — rejects hidden pixels before QPUs!
 
     bcl.u8v(OP_VIEWPORT_OFFSET);
     bcl.i16v(origin[0]);
@@ -574,7 +1015,7 @@ fn submitTriangles(fb_bus_addr: u32, width: u32, height: u32, render_buf_idx: u3
 
     rcl.u8v(OP_TILE_RENDERING_CFG);
     rcl.u32v(fb_bus_addr);
-    rcl.u16v(if (live) uhd.width else @truncate(width));
+    rcl.u16v(@truncate(stride_px));
     rcl.u16v(@truncate(height));
     rcl.u8v(0x04); // RGBA8888 Linear Raster format (0x04 = non-HDR RGBA8888, linear memory!)
     rcl.u8v(0x00);
@@ -622,7 +1063,7 @@ fn submitTriangles(fb_bus_addr: u32, width: u32, height: u32, render_buf_idx: u3
     hw.dsb();
 
     while (hw.read32(V3D_RFC) == 0) {
-        if ((hw.read32(V3D_CT1CS) & (1 << 3)) != 0 or (hw.nowUs() -% t1) > 30_000) {
+        if ((hw.read32(V3D_CT1CS) & (1 << 3)) != 0 or (hw.nowUs() -% t1) > 80_000) {
             info.timeouts +%= 1;
             info.last_ct0cs = hw.read32(V3D_CT0CS);
             info.last_ct1cs = hw.read32(V3D_CT1CS);

@@ -483,6 +483,30 @@ pub inline fn beat(core_id: usize) void {
         @atomicStore(u32, &core_hb_ms[core_id], now, .release);
         const prev = @atomicLoad(u32, &core_ticks[core_id], .monotonic);
         @atomicStore(u32, &core_ticks[core_id], prev +% 1, .monotonic);
+        // Network Deadman Switch: monitors BOTH Core 0's `net_stack.poll()` AND Core 1's `lan9514-rx` worker!
+        // If either stalls/starves while online (>6s / >4s), refuse healthy quorum vote so Foundation PL2
+        // resurrects Core 0 cleanly back to 4K Desktop with remote SSH/hotload 100% intact!
+        if (core_id == 0) {
+            const net_mod = @import("net.zig");
+            const usb_eth = @import("usb_eth.zig");
+            if (@atomicLoad(u32, &net_mod.net_online, .acquire) != 0) {
+                const last_net = @atomicLoad(u32, &net_mod.last_net_poll_ms, .acquire);
+                if (last_net != 0 and (now -% last_net) > 6_000) {
+                    @atomicStore(u32, &net_mod.last_net_poll_ms, now, .release);
+                    reportCore0Crash("Network Deadman (>6s without net poll)", @atomicLoad(u32, &core0_last_pc, .monotonic), @atomicLoad(u32, &core0_last_lr, .monotonic), @atomicLoad(u32, &core0_last_sp, .monotonic), @atomicLoad(u32, &core0_last_cpsr, .monotonic), 0, 0);
+                    return;
+                }
+                if (@atomicLoad(u32, &usb_eth.lan_rx_online, .acquire) != 0) {
+                    const last_rx = @atomicLoad(u32, &usb_eth.last_rx_worker_ms, .acquire);
+                    if (last_rx != 0 and (now -% last_rx) > 4_000) {
+                        @atomicStore(u32, &usb_eth.last_rx_worker_ms, now, .release);
+                        _ = @import("sched.zig").killUnprotectedOnCore(1);
+                        reportCore0Crash("Network Deadman (Core 1 lan9514-rx starved >4s)", @atomicLoad(u32, &core0_last_pc, .monotonic), @atomicLoad(u32, &core0_last_lr, .monotonic), @atomicLoad(u32, &core0_last_sp, .monotonic), @atomicLoad(u32, &core0_last_cpsr, .monotonic), 0, 0);
+                        return;
+                    }
+                }
+            }
+        }
         // Publish worker progress. PL2 owns the separate recovery ballots.
         if ((now -% last_vote_ms[core_id]) >= policy.vote_interval_ms or last_vote_ms[core_id] == 0) {
             last_vote_ms[core_id] = now;
@@ -540,8 +564,11 @@ pub fn core3ImmortalDebuggerMain(_: usize) callconv(.c) void {
             if (@atomicLoad(u32, &crash.active, .acquire) == 0) {
                 reportCore0Crash("Core 0 missed progress deadline", @atomicLoad(u32, &core0_last_pc, .monotonic), @atomicLoad(u32, &core0_last_lr, .monotonic), @atomicLoad(u32, &core0_last_sp, .monotonic), @atomicLoad(u32, &core0_last_cpsr, .monotonic), 0, 0);
             }
-            // 1. INSTANTLY silence HDMI DMA audio so zero repeating crash noise plays!
+            // 1. INSTANTLY silence HDMI DMA audio & reap any unprotected Core 1/2 app workers!
             hdmi_audio.emergencyMute();
+            const sched_mod = @import("sched.zig");
+            _ = sched_mod.killUnprotectedOnCore(1);
+            _ = sched_mod.killUnprotectedOnCore(2);
 
             // Record full post-mortem register dump for Notepad + SSH crashdump
             const n = @min(crash.reason_len, last_heal_reason.len);
@@ -600,8 +627,25 @@ pub fn core3ImmortalDebuggerMain(_: usize) callconv(.c) void {
             while (true) asm volatile ("wfe");
         }
 
-        // Core 3 Live Video Streamers: Hardware H.264 Silicon (VideoCore IV!) & RLE16 Direct Stream!
+        // Core 3 Independent Network Guard: even if Core 0 or a Core 1 app worker starves `lan9514-rx`,
+        // Core 3 autonomously terminates runaway unprotected Core 1 workers after 4s so SSH/hotload NEVER jams!
         const now_ms = nowMs32();
+        {
+            const net_mod = @import("net.zig");
+            const usb_eth = @import("usb_eth.zig");
+            if (@atomicLoad(u32, &net_mod.net_online, .acquire) != 0 and @atomicLoad(u32, &usb_eth.lan_rx_online, .acquire) != 0) {
+                const last_rx = @atomicLoad(u32, &usb_eth.last_rx_worker_ms, .acquire);
+                if (last_rx != 0 and (now_ms -% last_rx) > 4_000) {
+                    @atomicStore(u32, &usb_eth.last_rx_worker_ms, now_ms, .release);
+                    const killed = @import("sched.zig").killUnprotectedOnCore(1);
+                    if (killed > 0) {
+                        log_mod.logFmt("[OS-3 NET-GUARD] Core 1 lan9514-rx starved >4s -> terminated {d} runaway worker(s)!", .{killed});
+                    }
+                }
+            }
+        }
+
+        // Core 3 Live Video Streamers: Hardware H.264 Silicon (VideoCore IV!) & RLE16 Direct Stream!
         const last_h264 = @atomicLoad(u32, &h264_last_req_ms, .acquire);
         const last_req = @atomicLoad(u32, &stream_last_req_ms, .acquire);
         const h264_active = (last_h264 != 0 and (now_ms -% last_h264) < 10_000);

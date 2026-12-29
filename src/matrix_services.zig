@@ -76,6 +76,7 @@ fn refresh(role: abi.Role, slot: *Slot, quiesce: ?Quiesce) !void {
         .scenes => .scenes_write,
         .desktop => .desktop_write,
         .quake => .quake_write,
+        .doom3 => .doom3_write,
     })) return error.NoHyp;
     slot.active = false;
     const text_len = if (keep_state) @max(image.text.len, slot.code_len) else abi.block;
@@ -99,6 +100,7 @@ fn refresh(role: abi.Role, slot: *Slot, quiesce: ?Quiesce) !void {
         .scenes => .scenes_execute,
         .desktop => .desktop_execute,
         .quake => .quake_execute,
+        .doom3 => .doom3_execute,
     }, @intCast(image.text.len), @intCast(image.constants.len))) return error.SealFailed;
     slot.* = .{ .active = true, .generation = volume.root.txg, .sector = file.start, .version = file.version, .code_len = image.text.len, .const_len = image.constants.len };
     log.logFmt("Matrix loaded {s} v{d} ({d} B, signature verified)", .{ role.path(), file.version, file.size });

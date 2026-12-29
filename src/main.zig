@@ -28,8 +28,9 @@ const multikernel = @import("multikernel.zig");
 const hyp_el2 = @import("hyp_el2.zig");
 const hls = @import("hls.zig");
 const quake_client = @import("quake_client.zig");
+const doom3 = @import("doom3.zig");
 
-const OsMode = enum { desktop, nexus7, js_nexus7, rex_demo, v3d_demo, quake, testcard, still_uhd, still_preview, still_test };
+const OsMode = enum { desktop, nexus7, js_nexus7, rex_demo, v3d_demo, quake, doom3, testcard, still_uhd, still_preview, still_test };
 
 // Static in-place Nexus 7 engine & 4:3 480x360 render buffer (zero heap!)
 var demo_engine: engine.DemoEngine = undefined;
@@ -162,8 +163,9 @@ noinline fn runOsModeLoop(initial: OsMode) noreturn {
             .still_uhd, .still_preview, .still_test => runUhd(&g_cal, &g_stats, mode),
             .v3d_demo => runV3dDemoLoop(&g_cal, &g_stats),
             .quake => runQuakeMode(&g_stats),
+            .doom3 => runDoom3Mode(&g_stats),
         };
-        if (hw.IS_ARMV7 and (force_hd or (mode != .desktop and mode != .testcard and !(mode == .quake and quake_client.isUhdRequested())))) {
+        if (hw.IS_ARMV7 and (force_hd or (mode != .desktop and mode != .testcard and mode != .doom3 and !(mode == .quake and quake_client.isUhdRequested())))) {
             restoreDisplay();
             // The demos share the HD output, even when their render buffers are smaller.
             selectCalibration(&g_cal, false, &g_stats);
@@ -190,6 +192,24 @@ noinline fn runQuakeMode(stats: *net_mod.LiveStats) OsMode {
         4 => .rex_demo,
         5 => .v3d_demo,
         12 => .quake,
+        13 => .doom3,
+        else => .desktop,
+    };
+}
+
+noinline fn runDoom3Mode(stats: *net_mod.LiveStats) OsMode {
+    setCore2AudioMode(0);
+    const next = doom3.run(stats, &net_stack);
+    if (next == 254) doReboot();
+    if (next == 255 and doom3.pending_hotload_sz != 0) doHotload(doom3.pending_hotload_sz);
+    return switch (next) {
+        1 => .nexus7,
+        2 => .testcard,
+        3 => .js_nexus7,
+        4 => .rex_demo,
+        5 => .v3d_demo,
+        12 => .quake,
+        13 => .doom3,
         else => .desktop,
     };
 }
@@ -641,6 +661,7 @@ noinline fn runDesktopLoop(
                 9 => return .still_preview,
                 10 => return .still_test,
                 12 => return .quake,
+                13 => return .doom3,
                 6, 7 => if (v3d.has_corridor) {
                     @atomicStore(u32, &v3d.corridor_mode, m, .release);
                     return .v3d_demo;

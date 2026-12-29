@@ -24,6 +24,14 @@ const http_stream = @import("http_stream.zig");
 const shell = @import("shell.zig");
 const multikernel = @import("multikernel.zig");
 
+// Network Deadman Switch timestamps (ms, 32-bit atomic for ARMv6/ARMv7!)
+pub var last_net_poll_ms: u32 align(4) = 0;
+pub var net_online: u32 align(4) = 0;
+
+pub inline fn touchNetAlive() void {
+    @atomicStore(u32, &last_net_poll_ms, @truncate(hw.nowUs() / 1000), .release);
+}
+
 // Keep large TCP/SSH/HTTP buffers strictly in zero-cost .bss (saves 790 KB from kernel.img!)
 var tcp_stack: tcp.TcpStack = undefined;
 var ssh_srv: ssh.SshServer = .{};
@@ -1202,6 +1210,8 @@ pub const NetStack = struct {
         if (!self.isReady()) return .none;
 
         const now = hw.nowUs();
+        @atomicStore(u32, &last_net_poll_ms, @truncate(now / 1000), .release);
+        if (self.hasIp()) @atomicStore(u32, &net_online, 1, .release);
         // Retry DHCP every 1.2s until bound
         if (self.dhcp_state != .bound and (now -% self.last_dhcp_us) >= 1_200_000) {
             self.sendDhcp(1);

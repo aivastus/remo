@@ -47,6 +47,7 @@ pub fn verify(role: abi.Role, image: []const u8, key: [32]u8) !Image {
         .scenes => @sizeOf(abi.Scenes),
         .desktop => @sizeOf(@import("desktop_api.zig").Api),
         .quake => @sizeOf(abi.Quake),
+        .doom3 => @sizeOf(abi.Doom3),
     }) / @sizeOf(usize));
     if (ro < api_len) return error.BadTable;
     const constants = body[header + code ..][0..ro];

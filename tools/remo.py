@@ -760,11 +760,20 @@ def main() -> None:
     p_str.add_argument("--port", type=int, default=8080, help="Local HTTP viewer port (default 8080)")
     p_str.add_argument("--once", help="Grab one fast 320x180 PNG snapshot from Core 3 (~50ms) and exit")
 
+    p_snap = sub.add_parser("snapshot", help="Capture full OS dev snapshot (live PNG + status + ps + log) to directory")
+    p_snap.add_argument("out_dir", nargs="?", default="/tmp/remox_snap")
+    p_snap.add_argument("--step", type=int, default=2, help="Screenshot stride (1=full, 2=half-res crisp)")
+
+    p_rec = sub.add_parser("record", help="Record N live frames from OS into PNG sequence (or MP4 via ffmpeg)")
+    p_rec.add_argument("out", nargs="?", default="/tmp/remox_rec.mp4")
+    p_rec.add_argument("--frames", type=int, default=20, help="Number of frames to record")
+    p_rec.add_argument("--step", type=int, default=2, help="Capture stride")
+
     p_tc = sub.add_parser("testcard", help="Toggle native 4K / HD TV calibration test card")
     p_tc.add_argument("state", choices=["on", "off"])
 
-    p_app = sub.add_parser("app", help="Switch active OS mode remotely (desktop, nexus7, testcard, js, rex, v3d)")
-    p_app.add_argument("name", choices=["desktop", "nexus7", "testcard", "js", "rex", "v3d", "corridor", "flashlight", "rgb4k", "rgb4k-still", "rgb4k-scroll", "torus4k", "torus4k-live", "torus4k-preview", "torus4k-test", "desktop-hd"])
+    p_app = sub.add_parser("app", help="Switch active OS mode remotely (desktop, nexus7, testcard, js, rex, v3d, quake, doom3)")
+    p_app.add_argument("name", choices=["desktop", "nexus7", "testcard", "js", "rex", "v3d", "corridor", "flashlight", "rgb4k", "rgb4k-still", "rgb4k-scroll", "torus4k", "torus4k-live", "torus4k-preview", "torus4k-test", "desktop-hd", "quake", "doom3"])
     timings = ("rb24", "cvt24", "rb25", "rb28", "rb30", "15", "rb31")
     p_app.add_argument("--timing", choices=timings, help="Select a torus4k HDMI profile (default rb30, 30 Hz)")
 
@@ -810,6 +819,31 @@ def main() -> None:
         grab_screen(ip, args.out, args.step)
     elif args.cmd == "stream":
         run_live_stream(ip, args.port, args.once)
+    elif args.cmd == "snapshot":
+        out_dir = Path(args.out_dir)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        # Fast 300ms atomic single-frame snapshot from Core 3 (zero rolling shutter!)
+        if args.step == 1:
+            grab_screen(ip, str(out_dir / "frame.png"), 1)
+        else:
+            run_live_stream(ip, 8080, str(out_dir / "frame.png"))
+        st = send_cmd(ip, 0x01)[8:].decode("utf-8", errors="replace")
+        ps = send_cmd(ip, 0x20)[8:].decode("utf-8", errors="replace")
+        lg = fetch_log(ip)
+        (out_dir / "status.txt").write_text(st, encoding="utf-8")
+        (out_dir / "ps.txt").write_text(ps, encoding="utf-8")
+        (out_dir / "log.txt").write_text(lg, encoding="utf-8")
+        print(f"Saved full OS snapshot -> {out_dir}/ (frame.png, status.txt, ps.txt, log.txt)")
+    elif args.cmd == "record":
+        import shutil, subprocess
+        rec_dir = Path(tempfile.mkdtemp(prefix="remox_rec_"))
+        for i in range(args.frames):
+            grab_screen(ip, str(rec_dir / f"f_{i:04d}.png"), args.step)
+        if args.out.endswith(".mp4") and shutil.which("ffmpeg"):
+            subprocess.check_call(["ffmpeg", "-y", "-framerate", "10", "-i", str(rec_dir / "f_%04d.png"), "-pix_fmt", "yuv420p", args.out], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            print(f"Recorded {args.frames} frames -> {args.out}")
+        else:
+            print(f"Recorded {args.frames} PNG frames -> {rec_dir}")
     elif args.cmd == "bench":
         run_bench(ip)
     elif args.cmd == "reboot":
@@ -968,7 +1002,7 @@ def main() -> None:
         send_cmd(ip, 0x06, bytes([on]))
         print(f"[{ip}] TV Test Card -> {args.state}")
     elif args.cmd == "app":
-        m = {"desktop": 0, "nexus7": 1, "testcard": 2, "js": 3, "rex": 4, "v3d": 5, "corridor": 6, "flashlight": 7, "rgb4k": 8, "rgb4k-still": 8, "rgb4k-scroll": 8, "torus4k": 8, "torus4k-live": 8, "torus4k-preview": 9, "torus4k-test": 10, "desktop-hd": 11}[args.name]
+        m = {"desktop": 0, "nexus7": 1, "testcard": 2, "js": 3, "rex": 4, "v3d": 5, "corridor": 6, "flashlight": 7, "rgb4k": 8, "rgb4k-still": 8, "rgb4k-scroll": 8, "torus4k": 8, "torus4k-live": 8, "torus4k-preview": 9, "torus4k-test": 10, "desktop-hd": 11, "quake": 12, "doom3": 13}[args.name]
         if args.timing and not args.name.startswith("torus4k"):
             sys.exit("--timing applies to torus4k only")
         live = args.name == "torus4k-live"

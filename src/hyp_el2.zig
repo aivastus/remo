@@ -876,6 +876,8 @@ export fn remoxHypTrapDispatch(a0: u32, a1: u32, a2: u32, hsr: u32) linksection(
                 @backingInt(Control.scenes_execute) => servicePermissions(.scenes, true, a1, a2),
                 @backingInt(Control.quake_write) => servicePermissions(.quake, false, 0, 0),
                 @backingInt(Control.quake_execute) => servicePermissions(.quake, true, a1, a2),
+                @backingInt(Control.doom3_write) => servicePermissions(.doom3, false, 0, 0),
+                @backingInt(Control.doom3_execute) => servicePermissions(.doom3, true, a1, a2),
                 else => return HVC_ERR_UNKNOWN,
             }
             return 0;
@@ -1018,7 +1020,7 @@ pub fn callHvcTranslate(va: u32) u32 {
         : .{ .r1 = true, .r2 = true, .r3 = true, .memory = true });
 }
 
-pub const Control = enum(u32) { start = 1, reload = 3, reset, recovered, jit_write, jit_execute, js_write, js_execute, player_write, player_execute, tvcal_write, tvcal_execute, desktop_write, desktop_execute, scenes_write, scenes_execute, quake_write, quake_execute };
+pub const Control = enum(u32) { start = 1, reload = 3, reset, recovered, jit_write, jit_execute, js_write, js_execute, player_write, player_execute, tvcal_write, tvcal_execute, desktop_write, desktop_execute, scenes_write, scenes_execute, quake_write, quake_execute, doom3_write, doom3_execute };
 
 pub fn control(op: Control) bool {
     return controlMeasured(op, 0, 0);
