@@ -256,6 +256,73 @@ pub fn execute(cmdline: []const u8, ctx: *const ShellCtx, out: []u8) ShellResult
         return .{ .text = copyOut(out, "Launching Bare-Metal VideoCore IV 12-QPU Hardware 3D (1920x1080 @ 60 FPS)!\n"), .effect = .{ .set_app = 5 } };
     }
 
+    if (std.mem.eql(u8, cmd, "gamepad") or std.mem.eql(u8, cmd, "dualsense")) {
+        const usb_eth = @import("usb_eth.zig");
+        const dev = usb_eth.active_dev orelse return .{ .text = copyOut(out, "USB stack not initialized\n") };
+        if (std.mem.eql(u8, rest, "test")) {
+            dev.setDualSenseFeedback(.{
+                .r = 185,
+                .g = 20,
+                .b = 255,
+                .player_leds = 0x1B,
+                .rumble_right = 180,
+                .rumble_left = 140,
+                .r2_mode = 0x02,
+                .r2_p0 = 0x24,
+                .r2_p1 = 0x62,
+                .r2_p2 = 0xFF,
+                .l2_mode = 0x01,
+                .l2_p0 = 0x30,
+                .l2_p1 = 0x50,
+            }, 350);
+            return .{ .text = copyOut(out, "Sent PS5 DualSense test: Violet Lightbar + 4-Season LEDs + 350ms Haptic Rumble + R2 Weapon Click-Wall!\n") };
+        }
+        return .{ .text = dev.formatGamepadInfo(out) };
+    }
+
+    if (std.mem.eql(u8, cmd, "quake")) {
+        const qk = @import("quake_client.zig");
+        qk.req_mode = .play;
+        qk.req_width = 1280;
+        qk.req_height = 720;
+        qk.req_opt = 1;
+        if (std.mem.indexOf(u8, rest, "320") != null) {
+            qk.req_width = 320;
+            qk.req_height = 240;
+        } else if (std.mem.indexOf(u8, rest, "640") != null) {
+            qk.req_width = 640;
+            qk.req_height = 480;
+        } else if (std.mem.indexOf(u8, rest, "800") != null) {
+            qk.req_width = 800;
+            qk.req_height = 600;
+        } else if (std.mem.indexOf(u8, rest, "960") != null) {
+            qk.req_width = 960;
+            qk.req_height = 540;
+        } else if (std.mem.indexOf(u8, rest, "720") != null) {
+            qk.req_width = 1280;
+            qk.req_height = 720;
+        } else if (std.mem.indexOf(u8, rest, "1080") != null) {
+            qk.req_width = 1920;
+            qk.req_height = 1080;
+        } else if (std.mem.indexOf(u8, rest, "4k") != null or std.mem.indexOf(u8, rest, "3840") != null) {
+            qk.req_width = 3840;
+            qk.req_height = 2160;
+        }
+        if (std.mem.startsWith(u8, rest, "bench")) {
+            qk.req_mode = .bench_ab;
+            const s = std.fmt.bufPrint(out, "Launching Quake 1 Shareware UNCAPPED A/B timedemo demo1 ({d}x{d}: Stock C vs ARMv7 NEON+3CORE+HVS)!\n", .{ qk.req_width, qk.req_height }) catch out[0..0];
+            return .{ .text = s, .effect = .{ .set_app = 12 } };
+        }
+        if (std.mem.startsWith(u8, rest, "timedemo")) {
+            qk.req_mode = .timedemo;
+            if (std.mem.indexOf(u8, rest, "stock") != null) qk.req_opt = 0;
+            const s = std.fmt.bufPrint(out, "Launching Quake 1 Shareware UNCAPPED timedemo demo1 ({d}x{d}, opt={d})!\n", .{ qk.req_width, qk.req_height, qk.req_opt }) catch out[0..0];
+            return .{ .text = s, .effect = .{ .set_app = 12 } };
+        }
+        const s = std.fmt.bufPrint(out, "Launching Quake 1 Shareware ({d}x{d}, ARMv7 NEON+3CORE+HVS, double-ESC to exit)!\n", .{ qk.req_width, qk.req_height }) catch out[0..0];
+        return .{ .text = s, .effect = .{ .set_app = 12 } };
+    }
+
     if (std.mem.eql(u8, cmd, "v3d-info")) {
         return .{ .text = v3d.formatInfo(out) };
     }

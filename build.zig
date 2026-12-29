@@ -217,8 +217,9 @@ fn addRpiKernel(b: *std.Build, spec: KernelSpec) std.Build.LazyPath {
         const key = identity.addOutputFileArg("service.pub");
         kernel_mod.addAnonymousImport("service.pub", .{ .root_source_file = key });
         const services = b.step("services", "Build signed Matrix disk services");
-        inline for (.{ "quickjs", "nexus7", "tvcal", "desktop", "scenes" }) |name| {
+        inline for (.{ "quickjs", "nexus7", "tvcal", "desktop", "scenes", "quake" }) |name| {
             const js = comptime std.mem.eql(u8, name, "quickjs");
+            const qk = comptime std.mem.eql(u8, name, "quake");
             const module = b.createModule(.{
                 .root_source_file = b.path(if (js) "src/js_service.zig" else if (comptime std.mem.eql(u8, name, "nexus7")) "src/player_service.zig" else "src/" ++ name ++ "_service.zig"),
                 .target = spec.target,
@@ -232,7 +233,7 @@ fn addRpiKernel(b: *std.Build, spec: KernelSpec) std.Build.LazyPath {
             if (comptime std.mem.eql(u8, name, "scenes")) {
                 if (corridor_module) |scene| module.addImport("p2d3", scene);
             }
-            if (js) addQuickJs(b, module) else if (comptime std.mem.eql(u8, name, "nexus7")) module.addImport("engine", engine_mod);
+            if (js) addQuickJs(b, module) else if (qk) addQuake(b, module) else if (comptime std.mem.eql(u8, name, "nexus7")) module.addImport("engine", engine_mod);
             const service = b.addExecutable(.{ .name = name ++ ".elf", .root_module = module, .linkage = .static });
             service.entry = .{ .symbol_name = "service_api" };
             service.setLinkerScript(b.path("services/" ++ name ++ ".ld"));
@@ -285,6 +286,104 @@ fn createNexus7EngineModule(
         }
     }
     return mod;
+}
+
+fn addQuake(b: *std.Build, module: *std.Build.Module) void {
+    module.addIncludePath(b.path("src/js_libc"));
+    module.addIncludePath(b.path("third_party/quake"));
+    module.addCSourceFiles(.{
+        .files = &.{
+            "src/quake_remox.c",
+            "third_party/quake/cd_null.c",
+            "third_party/quake/chase.c",
+            "third_party/quake/cl_demo.c",
+            "third_party/quake/cl_input.c",
+            "third_party/quake/cl_main.c",
+            "third_party/quake/cl_parse.c",
+            "third_party/quake/cl_tent.c",
+            "third_party/quake/cmd.c",
+            "third_party/quake/common.c",
+            "third_party/quake/console.c",
+            "third_party/quake/crc.c",
+            "third_party/quake/cvar.c",
+            "third_party/quake/d_edge.c",
+            "third_party/quake/d_fill.c",
+            "third_party/quake/d_init.c",
+            "third_party/quake/d_modech.c",
+            "third_party/quake/d_part.c",
+            "third_party/quake/d_polyse.c",
+            "third_party/quake/d_scan.c",
+            "third_party/quake/d_sky.c",
+            "third_party/quake/d_sprite.c",
+            "third_party/quake/d_surf.c",
+            "third_party/quake/d_vars.c",
+            "third_party/quake/d_zpoint.c",
+            "third_party/quake/draw.c",
+            "third_party/quake/host.c",
+            "third_party/quake/host_cmd.c",
+            "third_party/quake/keys.c",
+            "third_party/quake/mathlib.c",
+            "third_party/quake/menu.c",
+            "third_party/quake/model.c",
+            "third_party/quake/net_loop.c",
+            "third_party/quake/net_main.c",
+            "third_party/quake/net_none.c",
+            "third_party/quake/net_vcr.c",
+            "third_party/quake/nonintel.c",
+            "third_party/quake/pr_cmds.c",
+            "third_party/quake/pr_edict.c",
+            "third_party/quake/pr_exec.c",
+            "third_party/quake/r_aclip.c",
+            "third_party/quake/r_alias.c",
+            "third_party/quake/r_bsp.c",
+            "third_party/quake/r_draw.c",
+            "third_party/quake/r_edge.c",
+            "third_party/quake/r_efrag.c",
+            "third_party/quake/r_light.c",
+            "third_party/quake/r_main.c",
+            "third_party/quake/r_misc.c",
+            "third_party/quake/r_part.c",
+            "third_party/quake/r_sky.c",
+            "third_party/quake/r_sprite.c",
+            "third_party/quake/r_surf.c",
+            "third_party/quake/r_vars.c",
+            "third_party/quake/sbar.c",
+            "third_party/quake/screen.c",
+            "third_party/quake/snd_dma.c",
+            "third_party/quake/snd_mem.c",
+            "third_party/quake/snd_mix.c",
+            "third_party/quake/sv_main.c",
+            "third_party/quake/sv_move.c",
+            "third_party/quake/sv_phys.c",
+            "third_party/quake/sv_user.c",
+            "third_party/quake/view.c",
+            "third_party/quake/wad.c",
+            "third_party/quake/world.c",
+            "third_party/quake/zone.c",
+        },
+        .flags = &.{
+            "-std=gnu99",
+            "-fcommon",
+            "-O3",
+            "-ffast-math",
+            "-DREMOX_QUAKE_BUILD=1",
+            "-DNDEBUG",
+            "-fno-stack-protector",
+            "-Wno-date-time",
+            "-Wno-implicit-function-declaration",
+            "-Wno-unused-parameter",
+            "-Wno-sign-compare",
+            "-Wno-pointer-sign",
+            "-Wno-array-bounds",
+            "-Wno-format",
+            "-Wno-dangling-else",
+            "-Wno-parentheses",
+            "-Wno-switch",
+            "-Wno-tautological-compare",
+            "-Wno-strict-aliasing",
+            "-Wno-missing-braces",
+        },
+    });
 }
 
 fn addQuickJs(b: *std.Build, module: *std.Build.Module) void {

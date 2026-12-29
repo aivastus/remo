@@ -9,7 +9,7 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 KEY = ROOT / ".remox" / "service-key.pem"
-NAMES = ("quickjs", "nexus7", "tvcal", "desktop", "scenes")
+NAMES = ("quickjs", "nexus7", "tvcal", "desktop", "scenes", "quake")
 BLOCK = 2 << 20
 BASE = 224 << 20
 HEADER = struct.Struct("<8s6I")
@@ -43,6 +43,8 @@ def public_key():
 def bank(role, segment):
     if role < 2:
         return BASE + (2*segment + role)*BLOCK
+    if role == 5:
+        return (512 << 20) + segment*BLOCK
     return (336 << 20) + ((role - 2)*3 + segment)*BLOCK
 
 
@@ -75,7 +77,8 @@ def package(elf, name, pub):
         parts.append(content)
     bss, length, _ = segments.get(".bss", (base + n, 0, None))
     mem = bss + length - base
-    if not n <= mem <= (8 if role == 1 else 2) << 20 or bss < base + n:
+    max_ws = (8 if role == 1 else 4 if role == 5 else 2) << 20
+    if not n <= mem <= max_ws or bss < base + n:
         raise ValueError("Invalid service workspace")
     if struct.unpack_from("<I", raw, 24)[0] != bank(role, 1):
         raise ValueError("Entry table moved")

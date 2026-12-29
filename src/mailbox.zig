@@ -743,6 +743,28 @@ pub fn uhdPlane(visible: bool) bool {
     return setUhdPlane(visible, uhd.base, uhd.pitch);
 }
 
+/// Hardware-scale ANY source buffer (e.g. 960x540, 1280x720, 1920x1080, or 1:1 3840x2160)
+/// directly onto the full edge-to-edge 4K UHD 3840x2160 HDMI scanout via VideoCore IV HVS (0.00 ms CPU!).
+pub fn setUhdPlaneScaled(addr: usize, src_w: u32, src_h: u32, src_pitch: u32) bool {
+    lockMbox();
+    defer unlockMbox();
+    const plane = mbox_buf[5..20];
+    @memset(plane, 0);
+    mbox_buf[2] = 0x00048015;
+    mbox_buf[3] = 60;
+    mbox_buf[4] = 60;
+    plane[0] = 2 | (1 << 8) | (44 << 16) | (64 << 24); // HDMI0, overlay 1, VC_IMAGE_XRGB8888, layer 64
+    plane[1] = src_w | (src_h << 16);
+    plane[2] = src_pitch;
+    plane[5] = src_w << 16;
+    plane[6] = src_h << 16;
+    plane[8] = uhd.width | (uhd.height << 16); // Full edge-to-edge 4K UHD destination!
+    plane[9] = 255 | (1 << 8);
+    plane[10] = hw.toBusUncached(addr);
+    mbox_buf[20] = 0;
+    return callProp(21) and mbox_buf[4] & 0x80000000 != 0;
+}
+
 fn setUhdPlane(visible: bool, addr: usize, pitch: u32) bool {
     lockMbox();
     defer unlockMbox();

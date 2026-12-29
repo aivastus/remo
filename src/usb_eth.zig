@@ -7,6 +7,7 @@
 const std = @import("std");
 const hw = @import("hw.zig");
 const mailbox = @import("mailbox.zig");
+const log_mod = @import("log.zig");
 
 // --- DWC2 USB OTG Host Controller registers (PERIPH_BASE + 0x980000) ---
 const USB = hw.USB_BASE;
@@ -93,10 +94,11 @@ const SMSC_COE_CR: u16 = 0x130;
 
 // Uncached DMA transfer buffers inside .dma_uncached (32-byte aligned, coherent!)
 var usb_setup_buf: [64]u8 align(32) linksection(".dma_uncached") = undefined;
-var usb_ctrl_buf: [256]u8 align(32) linksection(".dma_uncached") = undefined;
+var usb_ctrl_buf: [512]u8 align(32) linksection(".dma_uncached") = undefined;
 var usb_tx_buf: [2048]u8 align(32) linksection(".dma_uncached") = undefined;
 var usb_rx_buf: [2048]u8 align(32) linksection(".dma_uncached") = undefined;
 var usb_hid_buf: [64]u8 align(32) linksection(".dma_uncached") = undefined;
+var usb_hid_out_buf: [64]u8 align(32) linksection(".dma_uncached") = undefined;
 
 const RX_URB_LEN: u32 = 2048;
 
@@ -111,6 +113,78 @@ pub const HidEndpoint = struct {
     mps: u16 = 8,
     pid: u32 = PID_DATA0,
     vid_pid: u32 = 0,
+};
+
+pub const GamepadEndpoint = struct {
+    present: bool = false,
+    is_dualsense: bool = false,
+    dev_addr: u8 = 0,
+    hub_port: u8 = 0,
+    speed: UsbSpeed = .full,
+    ep_in: u8 = 4,
+    mps_in: u16 = 64,
+    pid_in: u32 = PID_DATA0,
+    ep_out: u8 = 0,
+    mps_out: u16 = 64,
+    pid_out: u32 = PID_DATA0,
+    vid_pid: u32 = 0,
+};
+
+pub const PadBtn = struct {
+    pub const SQUARE: u32 = 1 << 0;
+    pub const CROSS: u32 = 1 << 1;
+    pub const CIRCLE: u32 = 1 << 2;
+    pub const TRIANGLE: u32 = 1 << 3;
+    pub const L1: u32 = 1 << 4;
+    pub const R1: u32 = 1 << 5;
+    pub const L2_DIG: u32 = 1 << 6;
+    pub const R2_DIG: u32 = 1 << 7;
+    pub const CREATE: u32 = 1 << 8;
+    pub const OPTIONS: u32 = 1 << 9;
+    pub const L3: u32 = 1 << 10;
+    pub const R3: u32 = 1 << 11;
+    pub const PS: u32 = 1 << 12;
+    pub const TOUCH_CLICK: u32 = 1 << 13;
+    pub const MUTE: u32 = 1 << 14;
+};
+
+pub const GamepadState = extern struct {
+    present: bool = false,
+    is_dualsense: bool = false,
+    dpad: u8 = 8, // 0=N,1=NE,2=E,3=SE,4=S,5=SW,6=W,7=NW,8=Neutral
+    l2: u8 = 0,
+    r2: u8 = 0,
+    lx: i8 = 0, // -128..+127 (right positive)
+    ly: i8 = 0, // -128..+127 (down positive)
+    rx: i8 = 0,
+    ry: i8 = 0,
+    touch_active: bool = false,
+    _pad0: u16 = 0,
+    buttons: u32 = 0,
+    gyro_pitch: i16 = 0,
+    gyro_yaw: i16 = 0,
+    gyro_roll: i16 = 0,
+    touch_x: u16 = 0,
+    touch_y: u16 = 0,
+    _pad1: u16 = 0,
+    packets: u32 = 0,
+};
+
+pub const DualSenseFeedback = struct {
+    r: u8 = 0,
+    g: u8 = 190,
+    b: u8 = 255,
+    player_leds: u8 = 0x1B, // 4 Four-Seasons LEDs lit!
+    rumble_right: u8 = 0, // High-freq crisp haptic kick
+    rumble_left: u8 = 0, // Low-freq heavy bass rumble
+    r2_mode: u8 = 0, // 0=off, 1=continuous, 2=weapon click-wall, 6=vibration
+    r2_p0: u8 = 0,
+    r2_p1: u8 = 0,
+    r2_p2: u8 = 0,
+    l2_mode: u8 = 0,
+    l2_p0: u8 = 0,
+    l2_p1: u8 = 0,
+    l2_p2: u8 = 0,
 };
 
 pub const HidEvent = extern struct {
@@ -158,9 +232,21 @@ pub const UsbEth = struct {
     rx_errors: u32 = 0,
     last_hcint: u32 = 0,
 
-    // Discovered USB HID Keyboard & Mouse on Hub Ports 2..5
+    // Discovered USB HID Keyboard, Mouse & PS5 DualSense Gamepad on Hub Ports 2..5
     kbd: HidEndpoint = .{},
     mouse: HidEndpoint = .{},
+    gamepad: GamepadEndpoint = .{},
+    pad: GamepadState = .{},
+    desktop_pad_mouse: bool = true,
+    prev_touch_active: bool = false,
+    prev_touch_x: u16 = 0,
+    prev_touch_y: u16 = 0,
+    prev_pad_btns: u32 = 0,
+    last_pad_poll_us: u64 = 0,
+    pad_fb: DualSenseFeedback = .{},
+    pad_fb_seq: u32 = 0,
+    pad_fb_sent: u32 = 0,
+    pad_rumble_stop_us: u64 = 0,
     prev_keys: [6]u8 = .{ 0, 0, 0, 0, 0, 0 },
     prev_modifiers: u8 = 0,
     repeat_key: u8 = 0,
@@ -170,6 +256,7 @@ pub const UsbEth = struct {
     last_kbd_poll_us: u64 = 0,
     hid_kbd_events: u32 = 0,
     hid_mouse_events: u32 = 0,
+    hid_pad_events: u32 = 0,
 
     pub fn shutdown(_: *UsbEth) void {
         if (hw.IS_ARMV7) stopWorkers();
@@ -571,20 +658,29 @@ pub const UsbEth = struct {
         var port: u8 = 2;
         while (port <= 5) : (port += 1) {
             var st_buf: [4]u8 = .{ 0, 0, 0, 0 };
-            if (!self.controlTransfer(1, 64, 0xA3, 0, 0, port, &st_buf)) continue;
+            if (!self.controlTransfer(1, 64, 0xA3, 0, 0, port, &st_buf)) {
+                log_mod.logFmt("[USB-SCAN] port={d} GET_PORT_STATUS failed", .{port});
+                continue;
+            }
             const port_st = std.mem.readInt(u16, st_buf[0..2], .little);
-            if ((port_st & 0x0001) == 0) continue; // Nothing connected on this port
+            if ((port_st & 0x0001) == 0) {
+                log_mod.logFmt("[USB-SCAN] port={d} empty (st=0x{X:0>4})", .{ port, port_st });
+                continue;
+            }
 
             // Reset port
             if (!self.controlTransfer(1, 64, 0x23, 3, 4, port, null)) continue;
-            hw.delayMs(60);
+            hw.delayMs(80);
             _ = self.controlTransfer(1, 64, 0x23, 1, 20, port, null);
             _ = self.controlTransfer(1, 64, 0x23, 1, 16, port, null);
-            hw.delayMs(20);
+            hw.delayMs(30);
 
             if (!self.controlTransfer(1, 64, 0xA3, 0, 0, port, &st_buf)) continue;
             const st2 = std.mem.readInt(u16, st_buf[0..2], .little);
-            if ((st2 & 0x0002) == 0) continue; // Port not enabled
+            if ((st2 & 0x0002) == 0) {
+                log_mod.logFmt("[USB-SCAN] port={d} reset not enabled (st1=0x{X:0>4} st2=0x{X:0>4})", .{ port, port_st, st2 });
+                continue;
+            }
 
             const speed: UsbSpeed = if ((st2 & 0x0200) != 0)
                 .low
@@ -593,37 +689,63 @@ pub const UsbEth = struct {
             else
                 .full;
 
-            // Read first 8 bytes of device descriptor to discover bMaxPacketSize0
+            // Read first 8 bytes of device descriptor to discover bMaxPacketSize0 (USB 2.0 HS mandates 64!)
+            const init_mps: u16 = if (speed == .high) 64 else 8;
             var desc8: [8]u8 = @splat(0);
-            if (self.controlTransferEx(0, 8, speed, port, 0x80, 6, 0x0100, 0, &desc8) == null) continue;
-            const mps: u16 = if (desc8[7] >= 8 and desc8[7] <= 64) desc8[7] else 8;
+            if (self.controlTransferEx(0, init_mps, speed, port, 0x80, 6, 0x0100, 0, &desc8) == null) {
+                log_mod.logFmt("[USB-SCAN] port={d} spd={s} st=0x{X:0>4} desc8 FAILED", .{ port, @tagName(speed), st2 });
+                continue;
+            }
+            const mps: u16 = if (desc8[7] >= 8 and desc8[7] <= 64) desc8[7] else init_mps;
 
             const addr = next_addr;
             next_addr += 1;
-            if (self.controlTransferEx(0, mps, speed, port, 0x00, 5, addr, 0, null) == null) continue;
-            hw.delayMs(10);
+            if (self.controlTransferEx(0, mps, speed, port, 0x00, 5, addr, 0, null) == null) {
+                log_mod.logFmt("[USB-SCAN] port={d} spd={s} SET_ADDR({d}) FAILED", .{ port, @tagName(speed), addr });
+                continue;
+            }
+            hw.delayMs(15);
 
             var dev_desc: [18]u8 = @splat(0);
-            if (self.controlTransferEx(addr, mps, speed, port, 0x80, 6, 0x0100, 0, &dev_desc) == null) continue;
+            if (self.controlTransferEx(addr, mps, speed, port, 0x80, 6, 0x0100, 0, &dev_desc) == null) {
+                log_mod.logFmt("[USB-SCAN] port={d} addr={d} GET_DEVDESC FAILED", .{ port, addr });
+                continue;
+            }
             const vid = std.mem.readInt(u16, dev_desc[8..10], .little);
             const pid = std.mem.readInt(u16, dev_desc[10..12], .little);
             const vid_pid = (@as(u32, vid) << 16) | pid;
 
-            // Read configuration descriptor header + full tree (up to 192 bytes)
+            // Read configuration descriptor header + full tree (up to 512 bytes for composite audio+HID like PS5 DualSense!)
             var cfg_hdr: [9]u8 = @splat(0);
-            if (self.controlTransferEx(addr, mps, speed, port, 0x80, 6, 0x0200, 0, &cfg_hdr) == null) continue;
+            if (self.controlTransferEx(addr, mps, speed, port, 0x80, 6, 0x0200, 0, &cfg_hdr) == null) {
+                log_mod.logFmt("[USB-SCAN] port={d} VID:PID={X:0>4}:{X:0>4} spd={s} cfg_hdr FAILED", .{ port, vid, pid, @tagName(speed) });
+                continue;
+            }
             const cfg_val = cfg_hdr[5];
-            const total_len = @min(@as(usize, std.mem.readInt(u16, cfg_hdr[2..4], .little)), 192);
+            const raw_total_len = std.mem.readInt(u16, cfg_hdr[2..4], .little);
+            const total_len = @min(@as(usize, raw_total_len), 512);
 
-            var cfg_buf: [192]u8 = @splat(0);
-            const got = self.controlTransferEx(addr, mps, speed, port, 0x80, 6, 0x0200, 0, cfg_buf[0..total_len]) orelse continue;
+            var cfg_buf: [512]u8 = @splat(0);
+            const got = self.controlTransferEx(addr, mps, speed, port, 0x80, 6, 0x0200, 0, cfg_buf[0..total_len]) orelse {
+                log_mod.logFmt("[USB-SCAN] port={d} VID:PID={X:0>4}:{X:0>4} spd={s} cfg({d}B) FAILED", .{ port, vid, pid, @tagName(speed), total_len });
+                continue;
+            };
+            log_mod.logFmt("[USB-SCAN] port={d} addr={d} spd={s} VID:PID={X:0>4}:{X:0>4} cls={d} mps0={d} cfg={d}/{d}B", .{
+                port, addr, @tagName(speed), vid, pid, dev_desc[4], mps, got, raw_total_len,
+            });
 
             var found_hid = false;
+            var found_gamepad = false;
             var cur_iface_class: u8 = 0;
             var cur_iface_proto: u8 = 0;
             var cur_iface_num: u8 = 0;
             var kbd_iface: ?u8 = null;
             var mouse_iface: ?u8 = null;
+            var pad_iface: ?u8 = null;
+            const is_dualsense = (vid == 0x054C and (pid == 0x0CE6 or pid == 0x0DF2));
+            const is_known_pad = is_dualsense or
+                (vid == 0x054C and (pid == 0x05C4 or pid == 0x09CC)) or
+                vid == 0x045E or vid == 0x057E or vid == 0x2DC8;
 
             var off: usize = 0;
             while (off + 2 <= got) {
@@ -641,33 +763,60 @@ pub const UsbEth = struct {
                     const ep_addr = cfg_buf[off + 2];
                     const ep_attr = cfg_buf[off + 3] & 3;
                     const ep_mps = std.mem.readInt(u16, cfg_buf[off + 4 ..][0..2], .little) & 0x7FF;
-                    if (cur_iface_class == 3 and ep_attr == 3 and (ep_addr & 0x80) != 0) {
-                        if (cur_iface_proto == 1 and !self.kbd.present) {
-                            self.kbd = .{
-                                .present = true,
-                                .dev_addr = addr,
-                                .hub_port = port,
-                                .speed = speed,
-                                .ep_in = ep_addr & 0x0F,
-                                .mps = @max(@as(u16, 8), @min(ep_mps, 64)),
-                                .pid = PID_DATA0,
-                                .vid_pid = vid_pid,
-                            };
-                            kbd_iface = cur_iface_num;
-                            found_hid = true;
-                        } else if (cur_iface_proto == 2 and !self.mouse.present) {
-                            self.mouse = .{
-                                .present = true,
-                                .dev_addr = addr,
-                                .hub_port = port,
-                                .speed = speed,
-                                .ep_in = ep_addr & 0x0F,
-                                .mps = @max(@as(u16, 4), @min(ep_mps, 64)),
-                                .pid = PID_DATA0,
-                                .vid_pid = vid_pid,
-                            };
-                            mouse_iface = cur_iface_num;
-                            found_hid = true;
+                    if (cur_iface_class == 3 and ep_attr == 3) {
+                        if ((ep_addr & 0x80) != 0) {
+                            if (cur_iface_proto == 1 and !self.kbd.present) {
+                                self.kbd = .{
+                                    .present = true,
+                                    .dev_addr = addr,
+                                    .hub_port = port,
+                                    .speed = speed,
+                                    .ep_in = ep_addr & 0x0F,
+                                    .mps = @max(@as(u16, 8), @min(ep_mps, 64)),
+                                    .pid = PID_DATA0,
+                                    .vid_pid = vid_pid,
+                                };
+                                kbd_iface = cur_iface_num;
+                                found_hid = true;
+                            } else if (cur_iface_proto == 2 and !self.mouse.present) {
+                                self.mouse = .{
+                                    .present = true,
+                                    .dev_addr = addr,
+                                    .hub_port = port,
+                                    .speed = speed,
+                                    .ep_in = ep_addr & 0x0F,
+                                    .mps = @max(@as(u16, 4), @min(ep_mps, 64)),
+                                    .pid = PID_DATA0,
+                                    .vid_pid = vid_pid,
+                                };
+                                mouse_iface = cur_iface_num;
+                                found_hid = true;
+                            } else if (cur_iface_proto == 0 and (is_known_pad or (vid != 0x046D and ep_mps >= 32)) and (!self.gamepad.present or is_dualsense)) {
+                                self.gamepad = .{
+                                    .present = true,
+                                    .is_dualsense = is_dualsense,
+                                    .dev_addr = addr,
+                                    .hub_port = port,
+                                    .speed = speed,
+                                    .ep_in = ep_addr & 0x0F,
+                                    .mps_in = @max(@as(u16, 8), @min(ep_mps, 64)),
+                                    .pid_in = PID_DATA0,
+                                    .ep_out = self.gamepad.ep_out,
+                                    .mps_out = self.gamepad.mps_out,
+                                    .pid_out = PID_DATA0,
+                                    .vid_pid = vid_pid,
+                                };
+                                self.pad.present = true;
+                                self.pad.is_dualsense = is_dualsense;
+                                pad_iface = cur_iface_num;
+                                found_hid = true;
+                                found_gamepad = true;
+                            }
+                        } else if (cur_iface_proto == 0 and (pad_iface == cur_iface_num or is_dualsense)) {
+                            // Interrupt OUT endpoint for DualSense Haptics / Adaptive Triggers / RGB Lightbar!
+                            self.gamepad.ep_out = ep_addr & 0x0F;
+                            self.gamepad.mps_out = @max(@as(u16, 8), @min(ep_mps, 64));
+                            self.gamepad.pid_out = PID_DATA0;
                         }
                     }
                 }
@@ -676,7 +825,7 @@ pub const UsbEth = struct {
 
             if (found_hid) {
                 _ = self.controlTransferEx(addr, mps, speed, port, 0x00, 9, cfg_val, 0, null); // SET_CONFIGURATION
-                hw.delayMs(10);
+                hw.delayMs(15);
                 if (kbd_iface) |iface| {
                     _ = self.controlTransferEx(addr, mps, speed, port, 0x21, 0x0B, 0, iface, null); // SET_PROTOCOL(Boot)
                     _ = self.controlTransferEx(addr, mps, speed, port, 0x21, 0x0A, 0, iface, null); // SET_IDLE(0)
@@ -685,11 +834,123 @@ pub const UsbEth = struct {
                     _ = self.controlTransferEx(addr, mps, speed, port, 0x21, 0x0B, 0, iface, null); // SET_PROTOCOL(Boot)
                     _ = self.controlTransferEx(addr, mps, speed, port, 0x21, 0x0A, 0, iface, null); // SET_IDLE(0)
                 }
+                if (found_gamepad and pad_iface != null) {
+                    if (is_dualsense) {
+                        // Welcome feedback: REMOX OLED Cyan Lightbar + 4 Four-Seasons LEDs + crisp 60ms haptic pulse!
+                        self.setDualSenseFeedback(.{
+                            .r = 0,
+                            .g = 195,
+                            .b = 255,
+                            .player_leds = 0x1B,
+                            .rumble_right = 80,
+                            .rumble_left = 40,
+                        }, 60);
+                    }
+                }
             }
         }
     }
 
-    /// Non-blocking high-rate poll of USB HID Mouse (500 Hz) & Keyboard (~83 Hz)!
+    /// Lock-free thread-safe DualSense Feedback trigger (RGB Lightbar, 4-Season LEDs, Haptics, R2/L2 Adaptive Triggers!)
+    pub fn setDualSenseFeedback(self: *UsbEth, fb: DualSenseFeedback, rumble_ms: u32) void {
+        if (!self.gamepad.present or !self.gamepad.is_dualsense or self.gamepad.ep_out == 0) return;
+        self.pad_fb = fb;
+        self.pad_rumble_stop_us = if ((fb.rumble_left != 0 or fb.rumble_right != 0) and rumble_ms > 0)
+            hw.nowUs() + @as(u64, rumble_ms) * 1000
+        else
+            0;
+        hw.dsb();
+        _ = @atomicRmw(u32, &self.pad_fb_seq, .Add, 1, .release);
+    }
+
+    pub fn getGamepadState(self: *const UsbEth) GamepadState {
+        return self.pad;
+    }
+
+    pub fn formatGamepadInfo(self: *const UsbEth, out: []u8) []const u8 {
+        if (!self.gamepad.present) {
+            return std.fmt.bufPrint(out, "Gamepad: none detected on LAN9514 USB ports 2..5\n", .{}) catch out[0..0];
+        }
+        const p = self.pad;
+        return std.fmt.bufPrint(
+            out,
+            "Gamepad : {s} VID:PID={X:0>4}:{X:0>4} port={d} ep_in=0x{X:0>2}({d}B) ep_out=0x{X:0>2}({d}B) pkts={d}\n" ++
+                "Sticks  : L=({d},{d}) R=({d},{d}) | Triggers: L2={d} R2={d} | DPad={d} Btns=0x{X:0>4}\n" ++
+                "Gyro/TP : pitch={d} yaw={d} roll={d} | touch={s} ({d},{d})\n",
+            .{
+                if (self.gamepad.is_dualsense) "Sony PS5 DualSense" else "USB HID Gamepad",
+                self.gamepad.vid_pid >> 16,
+                self.gamepad.vid_pid & 0xFFFF,
+                self.gamepad.hub_port,
+                self.gamepad.ep_in | 0x80,
+                self.gamepad.mps_in,
+                self.gamepad.ep_out,
+                self.gamepad.mps_out,
+                p.packets,
+                p.lx,
+                p.ly,
+                p.rx,
+                p.ry,
+                p.l2,
+                p.r2,
+                p.dpad,
+                p.buttons,
+                p.gyro_pitch,
+                p.gyro_yaw,
+                p.gyro_roll,
+                if (p.touch_active) "DOWN" else "up",
+                p.touch_x,
+                p.touch_y,
+            },
+        ) catch out[0..0];
+    }
+
+    fn flushDualSenseOutput(self: *UsbEth) void {
+        if (!self.gamepad.present or !self.gamepad.is_dualsense or self.gamepad.ep_out == 0) return;
+        const fb = self.pad_fb;
+        @memset(usb_hid_out_buf[0..48], 0);
+        usb_hid_out_buf[0] = 0x02; // USB DualSense Output Report ID
+        usb_hid_out_buf[1] = 0x0F; // valid_flag0: rumble (0x03) + R2 trigger (0x04) + L2 trigger (0x08)
+        usb_hid_out_buf[2] = 0x15; // valid_flag1: lightbar (0x04) + player LEDs (0x10) + mic LED (0x01)
+        usb_hid_out_buf[3] = fb.rumble_right;
+        usb_hid_out_buf[4] = fb.rumble_left;
+        // R2 Adaptive Trigger Effect (bytes 11..21)
+        usb_hid_out_buf[11] = fb.r2_mode;
+        usb_hid_out_buf[12] = fb.r2_p0;
+        usb_hid_out_buf[13] = fb.r2_p1;
+        usb_hid_out_buf[14] = fb.r2_p2;
+        // L2 Adaptive Trigger Effect (bytes 22..32)
+        usb_hid_out_buf[22] = fb.l2_mode;
+        usb_hid_out_buf[23] = fb.l2_p0;
+        usb_hid_out_buf[24] = fb.l2_p1;
+        usb_hid_out_buf[25] = fb.l2_p2;
+        // Lightbar Setup + Brightness + 4-Season Player LEDs + RGB Color
+        usb_hid_out_buf[39] = 0x02; // valid_flag2: lightbar_setup valid
+        usb_hid_out_buf[42] = 0x02; // disable LED fade-out (direct immediate RGB!)
+        usb_hid_out_buf[43] = 0x00; // brightness = high
+        usb_hid_out_buf[44] = fb.player_leds;
+        usb_hid_out_buf[45] = fb.r;
+        usb_hid_out_buf[46] = fb.g;
+        usb_hid_out_buf[47] = fb.b;
+        hw.dsb();
+
+        _ = self.channelChunk(
+            self.gamepad.dev_addr,
+            self.gamepad.ep_out,
+            EPTYPE_INTR,
+            false,
+            self.gamepad.mps_out,
+            self.gamepad.speed,
+            self.gamepad.hub_port,
+            &self.gamepad.pid_out,
+            @intFromPtr(&usb_hid_out_buf),
+            48,
+            true,
+            10,
+        );
+    }
+
+    /// Non-blocking high-rate poll of USB HID Mouse (500 Hz), Gamepad (250 Hz) & Keyboard (~83 Hz)!
     pub fn pollHid(self: *UsbEth) HidEvent {
         if (!hw.IS_ARMV7 or !hid_online) return self.readHid();
         const item = hid_queue.peek() orelse return .{};
@@ -703,12 +964,13 @@ pub const UsbEth = struct {
             .modifiers = self.prev_modifiers,
             .mouse_buttons = self.prev_mouse_btns,
         };
-        if (!self.kbd.present and !self.mouse.present) return ev;
+        if (!self.kbd.present and !self.mouse.present and !self.gamepad.present) return ev;
 
         const now = hw.nowUs();
         const poll_mouse = self.mouse.present and (now -% self.last_hid_poll_us >= 2_000);
+        const poll_pad = self.gamepad.present and (now -% self.last_pad_poll_us >= 4_000);
         const poll_kbd = self.kbd.present and (now -% self.last_kbd_poll_us >= 12_000);
-        if (!poll_mouse and !poll_kbd) return ev;
+        if (!poll_mouse and !poll_pad and !poll_kbd) return ev;
 
         // 1. Poll Mouse FIRST at up to 500 Hz (2 ms) for silky-smooth cursor tracking!
         if (poll_mouse) {
@@ -804,6 +1066,130 @@ pub const UsbEth = struct {
             }
         }
 
+        // 3. Poll PS5 DualSense / USB Gamepad at 250 Hz (4 ms) + flush queued LED/Haptic/Adaptive Trigger reports!
+        if (poll_pad) {
+            self.last_pad_poll_us = now;
+
+            // Auto-stop timed haptic pulses cleanly
+            if (self.pad_rumble_stop_us != 0 and now >= self.pad_rumble_stop_us) {
+                self.pad_rumble_stop_us = 0;
+                self.pad_fb.rumble_left = 0;
+                self.pad_fb.rumble_right = 0;
+                self.pad_fb_seq +%= 1;
+            }
+            const want_seq = @atomicLoad(u32, &self.pad_fb_seq, .acquire);
+            if (want_seq != self.pad_fb_sent) {
+                self.pad_fb_sent = want_seq;
+                self.flushDualSenseOutput();
+            }
+
+            const len: u32 = @min(self.gamepad.mps_in, 64);
+            const r = self.channelChunk(
+                self.gamepad.dev_addr,
+                self.gamepad.ep_in,
+                EPTYPE_INTR,
+                true,
+                self.gamepad.mps_in,
+                self.gamepad.speed,
+                self.gamepad.hub_port,
+                &self.gamepad.pid_in,
+                @intFromPtr(&usb_hid_buf),
+                len,
+                false, // Non-blocking on NAK
+                3,
+            );
+            if (r.res == .ok and r.actual >= 11 and usb_hid_buf[0] == 0x01) {
+                self.hid_pad_events +%= 1;
+                var st = self.pad;
+                st.present = true;
+                st.is_dualsense = self.gamepad.is_dualsense;
+                st.lx = @intCast(@as(i32, usb_hid_buf[1]) - 128);
+                st.ly = @intCast(@as(i32, usb_hid_buf[2]) - 128);
+                st.rx = @intCast(@as(i32, usb_hid_buf[3]) - 128);
+                st.ry = @intCast(@as(i32, usb_hid_buf[4]) - 128);
+                st.l2 = usb_hid_buf[5];
+                st.r2 = usb_hid_buf[6];
+                const b0 = usb_hid_buf[8];
+                const b1 = usb_hid_buf[9];
+                const b2 = usb_hid_buf[10];
+                st.dpad = b0 & 0x0F;
+                var btns: u32 = 0;
+                if ((b0 & 0x10) != 0) btns |= PadBtn.SQUARE;
+                if ((b0 & 0x20) != 0) btns |= PadBtn.CROSS;
+                if ((b0 & 0x40) != 0) btns |= PadBtn.CIRCLE;
+                if ((b0 & 0x80) != 0) btns |= PadBtn.TRIANGLE;
+                if ((b1 & 0x01) != 0) btns |= PadBtn.L1;
+                if ((b1 & 0x02) != 0) btns |= PadBtn.R1;
+                if ((b1 & 0x04) != 0) btns |= PadBtn.L2_DIG;
+                if ((b1 & 0x08) != 0) btns |= PadBtn.R2_DIG;
+                if ((b1 & 0x10) != 0) btns |= PadBtn.CREATE;
+                if ((b1 & 0x20) != 0) btns |= PadBtn.OPTIONS;
+                if ((b1 & 0x40) != 0) btns |= PadBtn.L3;
+                if ((b1 & 0x80) != 0) btns |= PadBtn.R3;
+                if ((b2 & 0x01) != 0) btns |= PadBtn.PS;
+                if ((b2 & 0x02) != 0) btns |= PadBtn.TOUCH_CLICK;
+                if ((b2 & 0x04) != 0) btns |= PadBtn.MUTE;
+                st.buttons = btns;
+
+                if (r.actual >= 22) {
+                    st.gyro_pitch = std.mem.readInt(i16, usb_hid_buf[16..18], .little);
+                    st.gyro_yaw = std.mem.readInt(i16, usb_hid_buf[18..20], .little);
+                    st.gyro_roll = std.mem.readInt(i16, usb_hid_buf[20..22], .little);
+                }
+                if (r.actual >= 37) {
+                    const tp_active = (usb_hid_buf[33] & 0x80) == 0;
+                    const tx: u16 = @as(u16, usb_hid_buf[34]) | (@as(u16, usb_hid_buf[35] & 0x0F) << 8);
+                    const ty: u16 = (@as(u16, usb_hid_buf[35] & 0xF0) >> 4) | (@as(u16, usb_hid_buf[36]) << 4);
+                    st.touch_active = tp_active;
+                    st.touch_x = tx;
+                    st.touch_y = ty;
+
+                    // On 4K Desktop / Demos: Capacitive Touchpad + Left Stick drive the cursor directly!
+                    if (self.desktop_pad_mouse) {
+                        var dx: i32 = 0;
+                        var dy: i32 = 0;
+                        if (tp_active and self.prev_touch_active) {
+                            dx += @divTrunc(@as(i32, tx) - @as(i32, self.prev_touch_x), 2);
+                            dy += @divTrunc(@as(i32, ty) - @as(i32, self.prev_touch_y), 2);
+                        }
+                        if (@abs(st.lx) > 18) dx += @divTrunc(@as(i32, st.lx), 14);
+                        if (@abs(st.ly) > 18) dy += @divTrunc(@as(i32, st.ly), 14);
+                        const cdx: i8 = @intCast(std.math.clamp(dx, -120, 120));
+                        const cdy: i8 = @intCast(std.math.clamp(dy, -120, 120));
+
+                        const rising_pad = btns & ~self.prev_pad_btns;
+                        const pad_lbtn = (btns & (PadBtn.CROSS | PadBtn.TOUCH_CLICK | PadBtn.R2_DIG)) != 0;
+                        const pad_rbtn = (btns & PadBtn.CIRCLE) != 0;
+                        const prev_lbtn = (self.prev_pad_btns & (PadBtn.CROSS | PadBtn.TOUCH_CLICK | PadBtn.R2_DIG)) != 0;
+                        const prev_rbtn = (self.prev_pad_btns & PadBtn.CIRCLE) != 0;
+
+                        if (cdx != 0 or cdy != 0 or (pad_lbtn != prev_lbtn) or (pad_rbtn != prev_rbtn)) {
+                            ev.mouse_dx = @intCast(std.math.clamp(@as(i32, ev.mouse_dx) + cdx, -127, 127));
+                            ev.mouse_dy = @intCast(std.math.clamp(@as(i32, ev.mouse_dy) + cdy, -127, 127));
+                            if (pad_lbtn) ev.mouse_buttons |= 1;
+                            if (pad_rbtn) ev.mouse_buttons |= 2;
+                            if (pad_lbtn and !prev_lbtn) ev.mouse_click_left = true;
+                            if (pad_rbtn and !prev_rbtn) ev.mouse_click_right = true;
+                            ev.has_event = true;
+                        }
+                        if ((rising_pad & PadBtn.PS) != 0 and ev.key_pressed == 0) {
+                            ev.key_pressed = 0x29; // ESC
+                            ev.has_event = true;
+                        } else if ((rising_pad & PadBtn.OPTIONS) != 0 and ev.key_pressed == 0) {
+                            ev.key_pressed = 0x28; // Enter
+                            ev.has_event = true;
+                        }
+                    }
+                    self.prev_touch_active = tp_active;
+                    self.prev_touch_x = tx;
+                    self.prev_touch_y = ty;
+                }
+                self.prev_pad_btns = btns;
+                st.packets +%= 1;
+                self.pad = st;
+            }
+        }
+
         return ev;
     }
 
@@ -829,12 +1215,21 @@ pub const UsbEth = struct {
         }
         hw.delayMs(10);
 
+        // Enable Pi 2B 1.2A USB high-current limit via GPIO 38 (AP2553 USB_LIMIT) so PS5 DualSense never browns out!
+        if (hw.IS_ARMV7) {
+            const gpfsel3 = hw.GPIO_BASE + 0x0C; // GPIO 30..39: pin 38 = bits [26:24]
+            const gpset1 = hw.GPIO_BASE + 0x20; // GPIO 32..53: pin 38 = bit 6
+            const cur_sel = hw.read32(gpfsel3);
+            hw.write32(gpfsel3, (cur_sel & ~@as(u32, 7 << 24)) | (@as(u32, 1) << 24));
+            hw.write32(gpset1, 1 << 6);
+            hw.dsb();
+        }
         // Power on all 5 LAN9514 Hub ports (Port 1 = Ethernet, Ports 2..5 = USB-A!)
         var p: u16 = 1;
         while (p <= 5) : (p += 1) {
             _ = self.controlTransfer(1, 64, 0x23, 3, 8, p, null);
         }
-        hw.delayMs(120);
+        hw.delayMs(300);
 
         // Reset Hub Port 1 (SMSC9514 Ethernet)
         if (!self.controlTransfer(1, 64, 0x23, 3, 4, 1, null)) {
@@ -1078,9 +1473,12 @@ pub var hid_peak_us: u32 = 0;
 pub var rx_ticks: u32 = 0;
 pub var hid_events: u32 = 0;
 
+pub var active_dev: ?*UsbEth = null;
+
 pub fn startWorkers(dev: *UsbEth) void {
+    active_dev = dev;
     if (!hw.IS_ARMV7 or !smp.isCoreOnline(1)) return;
-    if (dev.mouse.present or dev.kbd.present) {
+    if (dev.mouse.present or dev.kbd.present or dev.gamepad.present) {
         @atomicStore(u32, &smp.input_period, smp.timer_freq_hz / 500, .release);
         hid_online = sched.spawn("usb-hid", hidWorker, @intFromPtr(dev), 0, 1, true) != 0;
     }
@@ -1135,6 +1533,7 @@ fn lanWorker(arg: usize) callconv(.c) void {
             }
         }
         hw.delayUs(15);
+        sched.posixYield();
     }
     _ = @atomicRmw(u32, &stopped, .Or, 2, .release);
 }

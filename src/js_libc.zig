@@ -616,6 +616,32 @@ export fn fabs(x: f64) callconv(.c) f64 {
 export fn fabsf(x: f32) callconv(.c) f32 {
     return @abs(x);
 }
+export fn sqrtf(x: f32) callconv(.c) f32 {
+    return if (x < 0.0) std.math.nan(f32) else @sqrt(x);
+}
+export fn sinf(x: f32) callconv(.c) f32 {
+    return @sin(x);
+}
+export fn cosf(x: f32) callconv(.c) f32 {
+    return @cos(x);
+}
+export fn floorf(x: f32) callconv(.c) f32 {
+    return @floor(x);
+}
+export fn ceilf(x: f32) callconv(.c) f32 {
+    return @ceil(x);
+}
+var libc_rand_state: u32 = 1;
+export fn srand(seed: c_uint) callconv(.c) void {
+    libc_rand_state = seed;
+}
+export fn rand() callconv(.c) c_int {
+    libc_rand_state = libc_rand_state *% 1103515245 +% 12345;
+    return @intCast((libc_rand_state >> 16) & 0x7FFF);
+}
+export fn atof(nptr: [*:0]const u8) callconv(.c) f64 {
+    return strtod(nptr, null);
+}
 export fn floor(x: f64) callconv(.c) f64 {
     return pureFloor(x);
 }

@@ -312,8 +312,9 @@ fn idleThreadMain(arg: usize) callconv(.c) void {
     }
 }
 
-/// Real-time Core 1 (OS-1: 3D-COMPUTE) asynchronous geometry & demo simulation callback!
+/// Real-time Core 1 (OS-1: 3D-COMPUTE) asynchronous geometry & Quake SMP blit callback!
 pub var core1_geom_pump: ?*const fn () callconv(.c) void = null;
+pub var core1_fast_wake: u32 = 0; // Set to 1 during Quake SMP blit so Core 1 wakes via WFE/SEV in <50ns!
 
 /// Built-in REMOX SMP Core 1 Asynchronous 3D Geometry & Demo Engine (pinned to Core 1!)
 fn core1ComputeMain(_: usize) callconv(.c) void {
@@ -322,6 +323,10 @@ fn core1ComputeMain(_: usize) callconv(.c) void {
         multikernel.beat(1);
         if (core1_geom_pump) |pump_fn| {
             pump_fn();
+        }
+        if (@atomicLoad(u32, &core1_fast_wake, .acquire) != 0) {
+            asm volatile ("wfe" ::: .{ .memory = true });
+            continue;
         }
         // Sleep via tickless one-shot CNTP timer instead of blocking Core 1 in `wfi`!
         // Lets PL0 real-time tasks yield in ~1 us and wakes `os1-3d-geom` deterministically.

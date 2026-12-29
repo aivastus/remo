@@ -27,8 +27,9 @@ const remoxfs = @import("remoxfs.zig");
 const multikernel = @import("multikernel.zig");
 const hyp_el2 = @import("hyp_el2.zig");
 const hls = @import("hls.zig");
+const quake_client = @import("quake_client.zig");
 
-const OsMode = enum { desktop, nexus7, js_nexus7, rex_demo, v3d_demo, testcard, still_uhd, still_preview, still_test };
+const OsMode = enum { desktop, nexus7, js_nexus7, rex_demo, v3d_demo, quake, testcard, still_uhd, still_preview, still_test };
 
 // Static in-place Nexus 7 engine & 4:3 480x360 render buffer (zero heap!)
 var demo_engine: engine.DemoEngine = undefined;
@@ -151,6 +152,7 @@ fn setCore2AudioMode(mode: u32) void {
 noinline fn runOsModeLoop(initial: OsMode) noreturn {
     var mode: OsMode = initial;
     while (true) {
+        if (mode != .quake) quake_client.stopWorkers();
         mode = switch (mode) {
             .desktop => runDesktopLoop(&g_cal, &g_stats),
             .testcard => runTestCardLoop(&g_cal, &g_stats),
@@ -159,8 +161,9 @@ noinline fn runOsModeLoop(initial: OsMode) noreturn {
             .rex_demo => runRexDemoLoop(&g_cal, &g_stats),
             .still_uhd, .still_preview, .still_test => runUhd(&g_cal, &g_stats, mode),
             .v3d_demo => runV3dDemoLoop(&g_cal, &g_stats),
+            .quake => runQuakeMode(&g_stats),
         };
-        if (hw.IS_ARMV7 and (force_hd or (mode != .desktop and mode != .testcard))) {
+        if (hw.IS_ARMV7 and (force_hd or (mode != .desktop and mode != .testcard and !(mode == .quake and quake_client.isUhdRequested())))) {
             restoreDisplay();
             // The demos share the HD output, even when their render buffers are smaller.
             selectCalibration(&g_cal, false, &g_stats);
@@ -174,6 +177,21 @@ fn mixEngineAudio(eng: *engine.DemoEngine, out: []i16) void {
 
 fn mixSilence(_: *engine.DemoEngine, out: []i16) void {
     hdmi_audio.popUserPcmMix(out);
+}
+
+noinline fn runQuakeMode(stats: *net_mod.LiveStats) OsMode {
+    setCore2AudioMode(0);
+    const next = quake_client.run(stats, &net_stack);
+    if (next == 254) doReboot();
+    return switch (next) {
+        1 => .nexus7,
+        2 => .testcard,
+        3 => .js_nexus7,
+        4 => .rex_demo,
+        5 => .v3d_demo,
+        12 => .quake,
+        else => .desktop,
+    };
 }
 
 fn doHotload(sz: usize) noreturn {
@@ -622,6 +640,7 @@ noinline fn runDesktopLoop(
                 8 => return .still_uhd,
                 9 => return .still_preview,
                 10 => return .still_test,
+                12 => return .quake,
                 6, 7 => if (v3d.has_corridor) {
                     @atomicStore(u32, &v3d.corridor_mode, m, .release);
                     return .v3d_demo;
@@ -2185,10 +2204,11 @@ export fn kernelMain(r0: u32, r1: u32, r2: u32, boot_cpsr: u32) callconv(.c) nor
         net_stack.ip[2],
         net_stack.ip[3],
     });
-    con.printLine(0xFF80_E0FF, 1, "IPv6/HID : {s}  Kbd={s}  Mouse={s}", .{
+    con.printLine(0xFF80_E0FF, 1, "IPv6/HID : {s}  Kbd={s}  Mouse={s}  Pad={s}", .{
         net_stack.v6.formatLinkLocal(&v6_buf),
         if (net_stack.eth.kbd.present) "OK" else "no",
         if (net_stack.eth.mouse.present) "OK" else "no",
+        if (net_stack.eth.gamepad.is_dualsense) "DualSense" else if (net_stack.eth.gamepad.present) "OK" else "no",
     });
 
     _ = app_loader.installedCount();

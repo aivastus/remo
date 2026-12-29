@@ -22,6 +22,11 @@
 
 double fabs(double x);
 float fabsf(float x);
+float sqrtf(float x);
+float sinf(float x);
+float cosf(float x);
+float floorf(float x);
+float ceilf(float x);
 double floor(double x);
 double ceil(double x);
 double trunc(double x);

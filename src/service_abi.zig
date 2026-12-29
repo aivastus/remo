@@ -5,6 +5,7 @@ pub const Role = enum(u32) {
     tvcal,
     desktop,
     scenes,
+    quake,
 
     pub fn path(role: Role) []const u8 {
         return switch (role) {
@@ -13,10 +14,12 @@ pub const Role = enum(u32) {
             .tvcal => "sys/services/tvcal.rms",
             .desktop => "sys/services/desktop.rms",
             .scenes => "sys/services/scenes.rms",
+            .quake => "sys/services/quake.rms",
         };
     }
     pub fn text(role: Role) usize {
         const id: usize = @backingInt(role);
+        if (role == .quake) return quake_base;
         // Keep the original two banks stable. Additional roles each get
         // three 2 MiB blocks above the 4K scanout and cached canvas.
         return if (id < 2) base + id * block else extra_base + (id - 2) * 3 * block;
@@ -28,13 +31,18 @@ pub const Role = enum(u32) {
         return role.text() + (if (@backingInt(role) < 2) @as(usize, 4) else 2) * block;
     }
     pub fn capacity(role: Role) usize {
-        return if (role == .nexus7) 4 * block else block;
+        return switch (role) {
+            .nexus7 => 4 * block,
+            .quake => 2 * block,
+            else => block,
+        };
     }
 };
 pub const block = 2 * 1024 * 1024;
 pub const base = 224 * 1024 * 1024;
 pub const staging = 242 * 1024 * 1024;
 pub const extra_base = 336 * 1024 * 1024;
+pub const quake_base = 512 * 1024 * 1024;
 pub const max_image = block;
 
 pub const Host = extern struct {
@@ -115,4 +123,23 @@ pub const TvCal = extern struct {
 pub const Scenes = extern struct {
     validate: *const fn ([*]const u8, usize, usize) callconv(.c) bool,
     draw: *const fn ([*]volatile Vertex, u32, u32, f32, u32, [*]const u8, usize) callconv(.c) u32,
+};
+
+pub const QuakeHost = extern struct {
+    now: *const fn () callconv(.c) u64,
+    log: *const fn ([*]const u8, u32) callconv(.c) void,
+    present: *const fn (*?[*]u32, *u32) callconv(.c) void,
+    audio_push: *const fn ([*]const i16, u32) callconv(.c) void,
+    smp_kick: *const fn (u32, u32) callconv(.c) void,
+    smp_wait: *const fn () callconv(.c) void,
+};
+
+pub const Quake = extern struct {
+    init: *const fn (*const QuakeHost, [*]const u8, u32, u32, u32, c_int) callconv(.c) c_int,
+    frame: *const fn (f32) callconv(.c) c_int,
+    cmd: *const fn ([*:0]const u8) callconv(.c) void,
+    input: *const fn (c_int, c_int, c_int, c_int) callconv(.c) void,
+    pad: *const fn (i8, i8, i8, i8, u8, u8, i16, i16, u32, u8) callconv(.c) u32,
+    work_run: *const fn (u32) callconv(.c) void,
+    stats: *const fn ([*]u8, u32, *u32) callconv(.c) u32,
 };
