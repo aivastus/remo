@@ -706,6 +706,46 @@ pub fn deleteFile(name: []const u8) bool {
 }
 
 /// Read file with RAM ARC Cache + Merkle Checksum + Transparent LZ4 + Automatic `ditto` Bit-Rot Self-Healing!
+var posix_fs_lock: @import("smp.zig").SpinLock = .{};
+
+/// Return the byte size of a file on REMOXFS v3 or v2, or null if absent.
+pub fn statFileSize(name: []const u8) ?u32 {
+    const flags = posix_fs_lock.lockIrqSave();
+    defer posix_fs_lock.unlockIrqRestore(flags);
+    if (live) |*v| {
+        const e = (v.lookup(name, false) catch return null) orelse return null;
+        return @intCast(@min(e.size, 0xFFFF_FFFF));
+    }
+    if (!fs.mounted) return null;
+    const idx = findEntryIndex(name) orelse return null;
+    return fs.cat.entries[idx].size;
+}
+
+/// Read up to `dst.len` bytes starting at `offset` from a REMOXFS v3/v2 file.
+pub fn readRange(name: []const u8, offset: u64, dst: []u8) ?usize {
+    const flags = posix_fs_lock.lockIrqSave();
+    defer posix_fs_lock.unlockIrqRestore(flags);
+    if (live) |*v| {
+        const e = (v.lookup(name, false) catch return null) orelse return null;
+        if (offset >= e.size) return 0;
+        const avail: usize = @intCast(@min(e.size - offset, @as(u64, dst.len)));
+        if (avail == 0) return 0;
+        v.readAt(&e, offset, dst[0..avail]) catch return null;
+        return avail;
+    }
+    if (!fs.mounted) return null;
+    const idx = findEntryIndex(name) orelse return null;
+    const ent = &fs.cat.entries[idx];
+    if (offset >= ent.size) return 0;
+    if (ent.size > 4096) return null;
+    var tmp: [4096]u8 = undefined;
+    const got = readFile(name, tmp[0..ent.size]) orelse return null;
+    if (offset >= got) return 0;
+    const avail: usize = @min(got - @as(usize, @intCast(offset)), dst.len);
+    @memcpy(dst[0..avail], tmp[@intCast(offset)..][0..avail]);
+    return avail;
+}
+
 pub fn readFile(name: []const u8, dst: []u8) ?usize {
     if (live) |*v| {
         const e = (v.lookup(name, false) catch return null) orelse return null;

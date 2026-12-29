@@ -56,9 +56,11 @@ pub fn build(b: *std.Build) void {
     const wcet = addRappApp(b, rpi2_target, optimize, "wcet_hog", "apps/wcet_hog.zig");
     b.getInstallStep().dependOn(&b.addInstallBinFile(wcet, "wcet_hog.rapp").step);
     const hello_rapp = addRappApp(b, rpi2_target, optimize, "posix_hello", "apps/posix_hello.zig");
+    const rtos_rapp = addRappApp(b, rpi2_target, optimize, "posix_rtos", "apps/posix_rtos.zig");
     const stress_rapp = addRappApp(b, rpi2_target, optimize, "smp_stress", "apps/smp_stress.zig");
     const exploit_rapp = addRappApp(b, rpi2_target, optimize, "rogue_exploit", "apps/rogue_exploit.zig");
     b.getInstallStep().dependOn(&b.addInstallBinFile(hello_rapp, "posix_hello.rapp").step);
+    b.getInstallStep().dependOn(&b.addInstallBinFile(rtos_rapp, "posix_rtos.rapp").step);
     b.getInstallStep().dependOn(&b.addInstallBinFile(stress_rapp, "smp_stress.rapp").step);
     b.getInstallStep().dependOn(&b.addInstallBinFile(exploit_rapp, "rogue_exploit.rapp").step);
 }

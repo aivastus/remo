@@ -44,12 +44,148 @@ pub fn padDesc(comptime s: []const u8) [16]u8 {
 
 // Genuine ARMv7 POSIX EABI `svc #0` syscalls!
 pub const SYS_EXIT: u32 = 1;
+pub const SYS_READ: u32 = 3;
 pub const SYS_WRITE: u32 = 4;
+pub const SYS_OPEN: u32 = 5;
+pub const SYS_CLOSE: u32 = 6;
+pub const SYS_LSEEK: u32 = 19;
 pub const SYS_GETPID: u32 = 20;
+pub const SYS_FSTAT: u32 = 108;
 pub const SYS_YIELD: u32 = 158;
 pub const SYS_USLEEP: u32 = 162;
+pub const SYS_POLL: u32 = 168;
+pub const SYS_CLOCK_GETTIME: u32 = 263;
 pub const SYS_CLOCK_US: u32 = 265;
+pub const SYS_CLOCK_NANOSLEEP: u32 = 266;
 pub const SYS_GETCPU: u32 = 345;
+
+pub const O_RDONLY: u32 = 0;
+pub const O_WRONLY: u32 = 1;
+pub const O_RDWR: u32 = 2;
+
+pub const SEEK_SET: u32 = 0;
+pub const SEEK_CUR: u32 = 1;
+pub const SEEK_END: u32 = 2;
+
+pub const CLOCK_REALTIME: u32 = 0;
+pub const CLOCK_MONOTONIC: u32 = 1;
+pub const TIMER_ABSTIME: u32 = 1;
+
+pub const POLLIN: i16 = 0x0001;
+pub const POLLOUT: i16 = 0x0004;
+
+pub const Timespec = extern struct {
+    tv_sec: i64 = 0,
+    tv_nsec: i32 = 0,
+    _pad: i32 = 0,
+};
+
+pub const PollFd = extern struct {
+    fd: i32 = -1,
+    events: i16 = 0,
+    revents: i16 = 0,
+};
+
+pub const RemoxStat = extern struct {
+    st_mode: u32 = 0,
+    st_ino: u32 = 0,
+    st_size: u64 = 0,
+    st_blksize: u32 = 0,
+    st_blocks: u32 = 0,
+    st_rights: u32 = 0,
+    st_dev_kind: u32 = 0,
+};
+
+pub const VsyncEvent = extern struct {
+    seq: u32 = 0,
+    width: u16 = 0,
+    height: u16 = 0,
+    timestamp_us: u64 = 0,
+};
+
+pub inline fn open(path: [*:0]const u8, flags: u32) i32 {
+    return asm volatile ("svc #0"
+        : [ret] "={r0}" (-> i32),
+        : [n] "{r7}" (SYS_OPEN),
+          [a0] "{r0}" (@intFromPtr(path)),
+          [a1] "{r1}" (flags),
+          [a2] "{r2}" (@as(u32, 0)),
+        : .{ .r3 = true, .r12 = true, .lr = true, .memory = true }
+    );
+}
+
+pub inline fn close(fd: i32) i32 {
+    return asm volatile ("svc #0"
+        : [ret] "={r0}" (-> i32),
+        : [n] "{r7}" (SYS_CLOSE),
+          [a0] "{r0}" (@as(u32, @bitCast(fd))),
+        : .{ .r1 = true, .r2 = true, .r3 = true, .r12 = true, .lr = true, .memory = true }
+    );
+}
+
+pub inline fn read(fd: i32, buf: []u8) i32 {
+    return asm volatile ("svc #0"
+        : [ret] "={r0}" (-> i32),
+        : [n] "{r7}" (SYS_READ),
+          [a0] "{r0}" (@as(u32, @bitCast(fd))),
+          [a1] "{r1}" (@intFromPtr(buf.ptr)),
+          [a2] "{r2}" (buf.len),
+        : .{ .r3 = true, .r12 = true, .lr = true, .memory = true }
+    );
+}
+
+pub inline fn lseek(fd: i32, offset: i32, whence: u32) i32 {
+    return asm volatile ("svc #0"
+        : [ret] "={r0}" (-> i32),
+        : [n] "{r7}" (SYS_LSEEK),
+          [a0] "{r0}" (@as(u32, @bitCast(fd))),
+          [a1] "{r1}" (@as(u32, @bitCast(offset))),
+          [a2] "{r2}" (whence),
+        : .{ .r3 = true, .r12 = true, .lr = true, .memory = true }
+    );
+}
+
+pub inline fn fstat(fd: i32, st: *RemoxStat) i32 {
+    return asm volatile ("svc #0"
+        : [ret] "={r0}" (-> i32),
+        : [n] "{r7}" (SYS_FSTAT),
+          [a0] "{r0}" (@as(u32, @bitCast(fd))),
+          [a1] "{r1}" (@intFromPtr(st)),
+        : .{ .r2 = true, .r3 = true, .r12 = true, .lr = true, .memory = true }
+    );
+}
+
+pub inline fn poll(fds: []PollFd, timeout_ms: i32) i32 {
+    return asm volatile ("svc #0"
+        : [ret] "={r0}" (-> i32),
+        : [n] "{r7}" (SYS_POLL),
+          [a0] "{r0}" (@intFromPtr(fds.ptr)),
+          [a1] "{r1}" (fds.len),
+          [a2] "{r2}" (@as(u32, @bitCast(timeout_ms))),
+        : .{ .r3 = true, .r12 = true, .lr = true, .memory = true }
+    );
+}
+
+pub inline fn clock_gettime(clk_id: u32, ts: *Timespec) i32 {
+    return asm volatile ("svc #0"
+        : [ret] "={r0}" (-> i32),
+        : [n] "{r7}" (SYS_CLOCK_GETTIME),
+          [a0] "{r0}" (clk_id),
+          [a1] "{r1}" (@intFromPtr(ts)),
+        : .{ .r2 = true, .r3 = true, .r12 = true, .lr = true, .memory = true }
+    );
+}
+
+pub inline fn clock_nanosleep(clk_id: u32, flags: u32, req: *const Timespec) i32 {
+    return asm volatile ("svc #0"
+        : [ret] "={r0}" (-> i32),
+        : [n] "{r7}" (SYS_CLOCK_NANOSLEEP),
+          [a0] "{r0}" (clk_id),
+          [a1] "{r1}" (flags),
+          [a2] "{r2}" (@intFromPtr(req)),
+        : .{ .r3 = true, .r12 = true, .lr = true, .memory = true }
+    );
+}
 
 pub inline fn write(fd: u32, buf: []const u8) i32 {
     return asm volatile ("svc #0"

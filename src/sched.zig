@@ -14,6 +14,8 @@ const fat32 = @import("fat32.zig");
 const log_mod = @import("log.zig");
 const hdmi_audio = @import("hdmi_audio.zig");
 const foundation = @import("foundation.zig");
+const posix_vfs = @import("posix_vfs.zig");
+const remoxfs = @import("remoxfs.zig");
 
 pub const MAX_PROCS: usize = 16;
 const STACK_SIZE: usize = 16384; // 16 KB stack per process
@@ -40,10 +42,14 @@ pub const ProcState = enum(u8) {
 
 pub const ProcFn = *const fn (arg: usize) callconv(.c) void;
 
-pub const CAP_STDOUT: u32 = 1 << 0;
-pub const CAP_CLOCK: u32 = 1 << 1;
-pub const CAP_SLEEP: u32 = 1 << 2;
-pub const CAP_ALL: u32 = 0xFFFF_FFFF;
+pub const CAP_STDOUT: u32 = posix_vfs.CAP_STDOUT;
+pub const CAP_CLOCK: u32 = posix_vfs.CAP_CLOCK;
+pub const CAP_SLEEP: u32 = posix_vfs.CAP_SLEEP;
+pub const CAP_FS_READ: u32 = posix_vfs.CAP_FS_READ;
+pub const CAP_DEV_VSYNC: u32 = posix_vfs.CAP_DEV_VSYNC;
+pub const CAP_DEV_INPUT: u32 = posix_vfs.CAP_DEV_INPUT;
+pub const CAP_DEV_DISPLAY: u32 = posix_vfs.CAP_DEV_DISPLAY;
+pub const CAP_ALL: u32 = posix_vfs.CAP_ALL;
 
 pub const PCB = struct {
     pid: u32 = 0,
@@ -54,7 +60,9 @@ pub const PCB = struct {
     is_kernel: bool = true,
     domain_id: u8 = 0, // 0 = Kernel SVC, 1..8 = Hardware-isolated ARMv7 USR MMU Domain!
     sandbox_base: usize = 0, // 0x0600_0000 + slot*1MB (validated on every SVC pointer!)
+    image_crc32: u32 = 0,
     caps: u32 = CAP_ALL,
+    fds: posix_vfs.FdTable = .{},
     kill_requested: bool = false,
     exit_code: i32 = 0,
     sp: usize = 0,
@@ -170,13 +178,21 @@ inline fn applyProcDacr(slot: usize) void {
     }
 }
 
-// Live POSIX syscall numbers (ARM EABI Linux/POSIX conventions)
+// Live POSIX syscall numbers (ARM EABI conventions + Phase A VFS/Clocks/Poll!)
 pub const SYS_EXIT: u32 = 1;
+pub const SYS_READ: u32 = 3;
 pub const SYS_WRITE: u32 = 4;
+pub const SYS_OPEN: u32 = 5;
+pub const SYS_CLOSE: u32 = 6;
+pub const SYS_LSEEK: u32 = 19;
 pub const SYS_GETPID: u32 = 20;
+pub const SYS_FSTAT: u32 = 108;
 pub const SYS_YIELD: u32 = 158;
 pub const SYS_USLEEP: u32 = 162;
+pub const SYS_POLL: u32 = 168;
+pub const SYS_CLOCK_GETTIME: u32 = 263;
 pub const SYS_CLOCK_US: u32 = 265;
+pub const SYS_CLOCK_NANOSLEEP: u32 = 266;
 pub const SYS_GETCPU: u32 = 345;
 
 // POSIX-callable wrappers (invoke real ARM `svc #0` on ARMv7!)
@@ -380,6 +396,10 @@ pub fn spawnUserSandboxWithWcet(name: []const u8, entry_addr: usize, sandbox_bas
 /// Set up a private reply channel before another core can dispatch the PID.
 /// The callback runs under the scheduler lock and must never block.
 pub fn spawnBound(name: []const u8, entry_addr: usize, sandbox_base: usize, domain_id: u8, arg: usize, wcet_budget_us: u64, bind: ?*const fn (u32) void) u32 {
+    return spawnBoundWithCrc(name, entry_addr, sandbox_base, domain_id, arg, wcet_budget_us, 0, bind);
+}
+
+pub fn spawnBoundWithCrc(name: []const u8, entry_addr: usize, sandbox_base: usize, domain_id: u8, arg: usize, wcet_budget_us: u64, image_crc32: u32, bind: ?*const fn (u32) void) u32 {
     const flags = sched_lock.lockIrqSave();
     defer sched_lock.unlockIrqRestore(flags);
 
@@ -418,11 +438,13 @@ pub fn spawnBound(name: []const u8, entry_addr: usize, sandbox_base: usize, doma
         .is_kernel = false,
         .domain_id = domain_id,
         .sandbox_base = sandbox_base,
-        .caps = CAP_STDOUT | CAP_CLOCK | CAP_SLEEP,
+        .image_crc32 = image_crc32,
+        .caps = posix_vfs.CAP_DEFAULT_USER,
         .sp = craftInitialStackEx(s, entry_addr, arg, hw.IS_ARMV7, user_sp, user_tramp),
         .wcet_budget_us = wcet_budget_us,
         .entry_arg = arg,
     };
+    procs[s].fds.initStdio(procs[s].caps);
     procs[s].setName(name);
     if (bind) |f| f(pid);
     return pid;
@@ -471,9 +493,10 @@ fn banishToSinCityLocked(
     }
     hw.dsb();
 
-    foundation.recordSinCityBanishment(
+    const verdict = foundation.recordSinCityBanishment(
         pid,
         name_copy[0..nlen],
+        p.image_crc32,
         cid,
         dom,
         crime,
@@ -482,8 +505,17 @@ fn banishToSinCityLocked(
         fsr_or_us,
         wiped,
     );
-    log_mod.logFmt("[SIN-CITY] BANISHED PID={d} ({s} USR/D{d} C{d}) crime={s} pc=0x{X:0>8} addr=0x{X:0>8} wiped={d}KB!", .{
-        pid, name_copy[0..nlen], dom, cid, crime.label(), fault_pc, fault_addr, wiped / 1024,
+    log_mod.logFmt("[SIN-CITY] {s} PID={d} ({s} USR/D{d} C{d}) crime={s} strikes={d}/3 pc=0x{X:0>8} addr=0x{X:0>8} wiped={d}KB!", .{
+        if (verdict.banished_permanently) "BANISHED-FOREVER" else "PROBATION",
+        pid,
+        name_copy[0..nlen],
+        dom,
+        cid,
+        crime.label(),
+        verdict.strikes,
+        fault_pc,
+        fault_addr,
+        wiped / 1024,
     });
 }
 
@@ -505,6 +537,7 @@ pub fn init() void {
         .running_core = 0,
         .is_kernel = true,
     };
+    procs[0].fds.initStdio(CAP_ALL);
     procs[0].setName("remox-ui");
     const boot_us = hw.nowUs();
     core_stats[0].online = true;
@@ -575,6 +608,7 @@ pub fn spawn(name: []const u8, entry: ProcFn, arg: usize, priority: u8, affinity
         .sp = craftInitialStack(s, entry, arg),
         .entry_arg = arg,
     };
+    procs[s].fds.initStdio(CAP_ALL);
     procs[s].setName(name);
     return pid;
 }
@@ -816,6 +850,140 @@ export fn remoxYieldSwitch(cid: u32, cur_sp: usize) callconv(.c) usize {
     return procs[next_slot].sp;
 }
 
+// Confused-deputy defense: validate that a user pointer range lies strictly inside the process's
+// 1 MiB isolated sandbox (and never inside sealed RX code/trampoline pages when `write_to_user` is true).
+fn validateUserBuf(p: *const PCB, ptr: u32, len: usize, write_to_user: bool) bool {
+    if (p.is_kernel) return ptr != 0;
+    if (len == 0) return true;
+    const sb = p.sandbox_base;
+    const stride = @import("app_loader.zig").APP_SLOT_STRIDE;
+    if (ptr < sb) {
+        const fl = sched_lock.lockIrqSave();
+        recordSecurityTrapLocked("SVC-ESC", p.pid, p.nameSlice(), p.domain_id, 0xE014, ptr, 0);
+        sched_lock.unlockIrqRestore(fl);
+        return false;
+    }
+    const off: usize = ptr - sb;
+    if (len > stride or off > stride - len) {
+        const fl = sched_lock.lockIrqSave();
+        recordSecurityTrapLocked("SVC-ESC", p.pid, p.nameSlice(), p.domain_id, 0xE014, ptr, 0);
+        sched_lock.unlockIrqRestore(fl);
+        return false;
+    }
+    if (write_to_user and hw.IS_ARMV7) {
+        const hyp_el2 = @import("hyp_el2.zig");
+        if (hyp_el2.isStage2Active() and sb >= 0x0600_0000 and sb < 0x0680_0000) {
+            const app_slot = (sb - 0x0600_0000) >> 20;
+            const rx_pages = hyp_el2.hyp_manifest.app_wx_pages[app_slot];
+            if (rx_pages != 0 and (off < rx_pages * 4096 or off + len > 255 * 4096)) {
+                const fl = sched_lock.lockIrqSave();
+                recordSecurityTrapLocked("SVC-WX", p.pid, p.nameSlice(), p.domain_id, 0xE015, ptr, 0);
+                sched_lock.unlockIrqRestore(fl);
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+fn readUserCstr(p: *const PCB, ptr: u32, out: *[64]u8) ?[]const u8 {
+    if (!validateUserBuf(p, ptr, 1, false)) return null;
+    const stride = @import("app_loader.zig").APP_SLOT_STRIDE;
+    const max_scan: usize = if (p.is_kernel) 64 else @min(64, stride - (ptr - p.sandbox_base));
+    const src: [*]const u8 = @ptrFromInt(ptr);
+    var i: usize = 0;
+    while (i < max_scan) : (i += 1) {
+        const c = src[i];
+        if (c == 0) return out[0..i];
+        out[i] = c;
+    }
+    return null;
+}
+
+fn currentVsyncEvent() posix_vfs.VsyncEvent {
+    const mbox = @import("mailbox.zig");
+    const seq: u32 = @truncate(@as(*const volatile u64, &mbox.vsync_hw_count).*);
+    const w: u16 = @truncate(@min(@atomicLoad(u32, &multikernel.rescue_fb_w, .monotonic), 65535));
+    const h: u16 = @truncate(@min(@atomicLoad(u32, &multikernel.rescue_fb_h, .monotonic), 65535));
+    return .{
+        .seq = if (seq != 0) seq else @truncate(hw.nowUs() / 16_667),
+        .width = w,
+        .height = h,
+        .timestamp_us = hw.nowUs(),
+    };
+}
+
+fn currentInputEvent() posix_vfs.InputEvent {
+    const usb = @import("usb_eth.zig");
+    const seq = @atomicLoad(u32, &usb.hid_ticks, .monotonic);
+    return .{
+        .seq = seq,
+        .timestamp_us = @truncate(hw.nowUs()),
+    };
+}
+
+fn fillUrandom(dst: []u8) void {
+    var seed: u64 = hw.nowUs() ^ (@as(u64, smp.coreId() + 1) << 32) ^ (@as(u64, syscall_count) << 16);
+    if (hw.IS_ARMV7) seed ^= foundation.readCntpct();
+    for (dst) |*b| {
+        // SplitMix64 step (fast, non-blocking, zero PL2 vault exposure)
+        seed +%= 0x9E37_79B9_7F4A_7C15;
+        var z = seed;
+        z = (z ^ (z >> 30)) *% 0xBF58_476D_1CE4_E5B9;
+        z = (z ^ (z >> 27)) *% 0x94D0_49BB_1331_11EB;
+        b.* = @truncate(z ^ (z >> 31));
+    }
+}
+
+fn pollFdRevents(entry: *const posix_vfs.FdEntry, events: i16) i16 {
+    var rev: i16 = 0;
+    switch (entry.kind) {
+        .unused => return posix_vfs.POLLNVAL,
+        .dev_null, .dev_zero, .dev_clock, .dev_urandom, .dev_display => {
+            if ((events & posix_vfs.POLLIN) != 0 and (entry.rights & posix_vfs.RIGHT_READ) != 0) rev |= posix_vfs.POLLIN;
+            if ((events & posix_vfs.POLLOUT) != 0 and (entry.rights & posix_vfs.RIGHT_WRITE) != 0) rev |= posix_vfs.POLLOUT;
+        },
+        .dev_console => {
+            if ((events & posix_vfs.POLLOUT) != 0 and (entry.rights & posix_vfs.RIGHT_WRITE) != 0) rev |= posix_vfs.POLLOUT;
+        },
+        .dev_vsync => {
+            if ((events & posix_vfs.POLLIN) != 0) {
+                const ev = currentVsyncEvent();
+                if (ev.seq != entry.last_seq) rev |= posix_vfs.POLLIN;
+            }
+        },
+        .dev_input => {
+            if ((events & posix_vfs.POLLIN) != 0) {
+                const ev = currentInputEvent();
+                if (ev.seq != entry.last_seq) rev |= posix_vfs.POLLIN;
+            }
+        },
+        .fs_file => {
+            if ((events & posix_vfs.POLLIN) != 0 and entry.offset <= entry.file_size) rev |= posix_vfs.POLLIN;
+        },
+    }
+    return rev;
+}
+
+fn sleepUntilUs(cid: u32, wake_us: u64) void {
+    const now = hw.nowUs();
+    if (wake_us <= now) return;
+    if (cid == 0) {
+        hw.delayUs(wake_us - now);
+        return;
+    }
+    const flags = sched_lock.lockIrqSave();
+    const slot = core_stats[cid].cur_slot;
+    if (slot >= 4 and slot < MAX_PROCS) {
+        procs[slot].wake_us = wake_us;
+    }
+    sched_lock.unlockIrqRestore(flags);
+    if (hw.IS_ARMV7) {
+        const remox_yield_now = @extern(*const fn () callconv(.c) void, .{ .name = "remox_yield_now" });
+        remox_yield_now();
+    }
+}
+
 /// Genuine ARMv7 POSIX SVC #0 Syscall Dispatcher (called from `remox_svc_entry` in start_v7.S!).
 export fn remoxSvcDispatch(nr: u32, a0: u32, a1: u32, a2: u32) callconv(.c) i32 {
     const cid = smp.coreId();
@@ -847,51 +1015,214 @@ export fn remoxSvcDispatch(nr: u32, a0: u32, a1: u32, a2: u32) callconv(.c) i32 
             if (nr != uhd.submit_call) return uhd.exchange(p.pid, p.sandbox_base, @import("app_loader.zig").APP_SLOT_STRIDE, a0, nr == uhd.overlay_call);
             return uhd.submit(p.pid, p.sandbox_base, @import("app_loader.zig").APP_SLOT_STRIDE, a0, a1, a2);
         },
-        SYS_WRITE => {
-            // write(fd=1|2, buf, len) -> capability + sandbox bounds validated!
+        SYS_OPEN => {
             const slot = core_stats[cid].cur_slot;
-            if ((a0 == 1 or a0 == 2) and a1 != 0 and a2 > 0) {
-                const len: usize = @min(a2, 256);
-                if (slot < MAX_PROCS and !procs[slot].is_kernel) {
-                    const p = &procs[slot];
-                    if ((p.caps & CAP_STDOUT) == 0) return -1; // EPERM
-                    // Confused-deputy defense: user pointer MUST lie inside its own 1 MB sandbox!
-                    const sb = p.sandbox_base;
-                    if (a1 < sb or a1 - sb > @import("app_loader.zig").APP_SLOT_STRIDE - len) {
-                        const fl = sched_lock.lockIrqSave();
-                        recordSecurityTrapLocked("SVC-ESC", p.pid, p.nameSlice(), p.domain_id, 0xE014, a1, 0);
-                        sched_lock.unlockIrqRestore(fl);
-                        log_mod.logFmt("[SEC-TRAP] Blocked syscall pointer escape! PID={d} ({s}) ptr=0x{X:0>8}", .{
-                            p.pid, p.nameSlice(), a1,
-                        });
-                        return -14; // EFAULT
-                    }
-                }
-                const ptr: [*]const u8 = @ptrFromInt(a1);
-                const slice = ptr[0..len];
-                hw.uartPuts(slice);
-                log_mod.append(slice);
-                return @intCast(len);
+            if (slot >= MAX_PROCS) return posix_vfs.EBADF;
+            const p = &procs[slot];
+            var path_buf: [64]u8 = undefined;
+            const path = readUserCstr(p, a0, &path_buf) orelse return posix_vfs.EFAULT;
+            const resolved = posix_vfs.resolvePath(path);
+            const open_flags = a1;
+            switch (resolved) {
+                .invalid => return posix_vfs.EACCES,
+                .device => |kind| {
+                    const rights = posix_vfs.openRights(kind, p.caps, open_flags) orelse return posix_vfs.EPERM;
+                    const fd = p.fds.allocFd() orelse return posix_vfs.EMFILE;
+                    p.fds.slots[fd] = .{
+                        .kind = kind,
+                        .rights = rights,
+                        .flags = open_flags,
+                        .last_seq = if (kind == .dev_vsync) currentVsyncEvent().seq else if (kind == .dev_input) currentInputEvent().seq else 0,
+                    };
+                    return @intCast(fd);
+                },
+                .fs_rel => |rel| {
+                    const rights = posix_vfs.openRights(.fs_file, p.caps, open_flags) orelse return posix_vfs.EPERM;
+                    const fsize = remoxfs.statFileSize(rel) orelse return posix_vfs.ENOENT;
+                    const fd = p.fds.allocFd() orelse return posix_vfs.EMFILE;
+                    p.fds.slots[fd] = .{
+                        .kind = .fs_file,
+                        .rights = rights,
+                        .flags = open_flags,
+                        .offset = 0,
+                        .file_size = fsize,
+                    };
+                    p.fds.slots[fd].setPath(rel);
+                    return @intCast(fd);
+                },
             }
-            return -9; // EBADF
+        },
+        SYS_CLOSE => {
+            const slot = core_stats[cid].cur_slot;
+            if (slot >= MAX_PROCS) return posix_vfs.EBADF;
+            return procs[slot].fds.close(@bitCast(a0));
+        },
+        SYS_READ => {
+            const slot = core_stats[cid].cur_slot;
+            if (slot >= MAX_PROCS) return posix_vfs.EBADF;
+            const p = &procs[slot];
+            const entry = p.fds.get(@bitCast(a0)) orelse return posix_vfs.EBADF;
+            if ((entry.rights & posix_vfs.RIGHT_READ) == 0) return posix_vfs.EPERM;
+            const len: usize = @min(a2, 4096);
+            if (len == 0) return 0;
+            if (!validateUserBuf(p, a1, len, true)) return posix_vfs.EFAULT;
+            const dst: [*]u8 = @ptrFromInt(a1);
+            switch (entry.kind) {
+                .unused, .dev_console => return posix_vfs.EBADF,
+                .dev_null => return 0,
+                .dev_zero => {
+                    @memset(dst[0..len], 0);
+                    return @intCast(len);
+                },
+                .dev_vsync => {
+                    if (len < @sizeOf(posix_vfs.VsyncEvent)) return posix_vfs.EINVAL;
+                    const ev = currentVsyncEvent();
+                    entry.last_seq = ev.seq;
+                    const bytes = std.mem.asBytes(&ev);
+                    @memcpy(dst[0..bytes.len], bytes);
+                    return @intCast(bytes.len);
+                },
+                .dev_clock => {
+                    if (len < @sizeOf(posix_vfs.Timespec)) return posix_vfs.EINVAL;
+                    const ts = posix_vfs.Timespec.fromUs(hw.nowUs());
+                    const bytes = std.mem.asBytes(&ts);
+                    @memcpy(dst[0..bytes.len], bytes);
+                    return @intCast(bytes.len);
+                },
+                .dev_urandom => {
+                    fillUrandom(dst[0..len]);
+                    return @intCast(len);
+                },
+                .dev_input => {
+                    if (len < @sizeOf(posix_vfs.InputEvent)) return posix_vfs.EINVAL;
+                    const ev = currentInputEvent();
+                    entry.last_seq = ev.seq;
+                    const bytes = std.mem.asBytes(&ev);
+                    @memcpy(dst[0..bytes.len], bytes);
+                    return @intCast(bytes.len);
+                },
+                .dev_display => {
+                    if (len < @sizeOf(posix_vfs.VsyncEvent)) return posix_vfs.EINVAL;
+                    const ev = currentVsyncEvent();
+                    const bytes = std.mem.asBytes(&ev);
+                    @memcpy(dst[0..bytes.len], bytes);
+                    return @intCast(bytes.len);
+                },
+                .fs_file => {
+                    var chunk: [512]u8 = undefined;
+                    const to_read = @min(len, chunk.len);
+                    const got = remoxfs.readRange(entry.pathSlice(), entry.offset, chunk[0..to_read]) orelse return posix_vfs.ENOENT;
+                    if (got > 0) {
+                        @memcpy(dst[0..got], chunk[0..got]);
+                        entry.offset += got;
+                    }
+                    return @intCast(got);
+                },
+            }
+        },
+        SYS_WRITE => {
+            const slot = core_stats[cid].cur_slot;
+            if (slot >= MAX_PROCS) return posix_vfs.EBADF;
+            const p = &procs[slot];
+            const entry = p.fds.get(@bitCast(a0)) orelse return posix_vfs.EBADF;
+            if ((entry.rights & posix_vfs.RIGHT_WRITE) == 0) return posix_vfs.EPERM;
+            const len: usize = @min(a2, 256);
+            if (len == 0) return 0;
+            if (!validateUserBuf(p, a1, len, false)) return posix_vfs.EFAULT;
+            switch (entry.kind) {
+                .dev_null, .dev_zero => return @intCast(len),
+                .dev_console => {
+                    const ptr: [*]const u8 = @ptrFromInt(a1);
+                    const slice = ptr[0..len];
+                    hw.uartPuts(slice);
+                    log_mod.append(slice);
+                    return @intCast(len);
+                },
+                else => return posix_vfs.EBADF,
+            }
+        },
+        SYS_LSEEK => {
+            const slot = core_stats[cid].cur_slot;
+            if (slot >= MAX_PROCS) return posix_vfs.EBADF;
+            const entry = procs[slot].fds.get(@bitCast(a0)) orelse return posix_vfs.EBADF;
+            return posix_vfs.seekEntry(entry, @bitCast(a1), a2);
+        },
+        SYS_FSTAT => {
+            const slot = core_stats[cid].cur_slot;
+            if (slot >= MAX_PROCS) return posix_vfs.EBADF;
+            const p = &procs[slot];
+            const entry = p.fds.get(@bitCast(a0)) orelse return posix_vfs.EBADF;
+            if ((entry.rights & posix_vfs.RIGHT_STAT) == 0) return posix_vfs.EPERM;
+            if (!validateUserBuf(p, a1, @sizeOf(posix_vfs.RemoxStat), true)) return posix_vfs.EFAULT;
+            const st = posix_vfs.RemoxStat{
+                .st_mode = (if (entry.kind == .fs_file) posix_vfs.S_IFREG else posix_vfs.S_IFCHR) | 0o444,
+                .st_ino = @as(u32, @intFromEnum(entry.kind)) * 100 + a0,
+                .st_size = if (entry.kind == .fs_file) entry.file_size else 0,
+                .st_blksize = 4096,
+                .st_blocks = if (entry.kind == .fs_file) (entry.file_size + 511) / 512 else 0,
+                .st_rights = entry.rights,
+                .st_dev_kind = @intFromEnum(entry.kind),
+            };
+            const dst: [*]u8 = @ptrFromInt(a1);
+            @memcpy(dst[0..@sizeOf(posix_vfs.RemoxStat)], std.mem.asBytes(&st));
+            return 0;
+        },
+        SYS_POLL => {
+            const slot = core_stats[cid].cur_slot;
+            if (slot >= MAX_PROCS) return posix_vfs.EBADF;
+            const p = &procs[slot];
+            const nfds: usize = a1;
+            if (nfds == 0) return 0;
+            if (nfds > posix_vfs.MAX_FDS) return posix_vfs.EINVAL;
+            if (!validateUserBuf(p, a0, nfds * @sizeOf(posix_vfs.PollFd), true)) return posix_vfs.EFAULT;
+            const timeout_ms: i32 = @bitCast(a2);
+            const deadline_us: u64 = if (timeout_ms <= 0) 0 else hw.nowUs() + @as(u64, @intCast(timeout_ms)) * 1000;
+            const fds_ptr: [*]align(1) posix_vfs.PollFd = @ptrFromInt(a0);
+
+            while (true) {
+                var ready_cnt: i32 = 0;
+                for (0..nfds) |i| {
+                    const pfd = fds_ptr[i];
+                    const rev: i16 = if (pfd.fd < 0) 0 else if (p.fds.get(pfd.fd)) |e| pollFdRevents(e, pfd.events) else posix_vfs.POLLNVAL;
+                    fds_ptr[i].revents = rev;
+                    if (rev != 0) ready_cnt += 1;
+                }
+                if (ready_cnt > 0 or timeout_ms == 0) return ready_cnt;
+                const now = hw.nowUs();
+                if (timeout_ms > 0 and now >= deadline_us) return 0;
+                const step = if (timeout_ms > 0) @min(deadline_us - now, 2000) else 2000;
+                sleepUntilUs(cid, now + step);
+            }
+        },
+        SYS_CLOCK_GETTIME => {
+            const slot = core_stats[cid].cur_slot;
+            if (slot >= MAX_PROCS) return posix_vfs.EBADF;
+            const p = &procs[slot];
+            if ((p.caps & CAP_CLOCK) == 0) return posix_vfs.EPERM;
+            if (a0 != posix_vfs.CLOCK_REALTIME and a0 != posix_vfs.CLOCK_MONOTONIC) return posix_vfs.EINVAL;
+            if (!validateUserBuf(p, a1, @sizeOf(posix_vfs.Timespec), true)) return posix_vfs.EFAULT;
+            const ts = posix_vfs.Timespec.fromUs(hw.nowUs());
+            const dst: [*]u8 = @ptrFromInt(a1);
+            @memcpy(dst[0..@sizeOf(posix_vfs.Timespec)], std.mem.asBytes(&ts));
+            return 0;
+        },
+        SYS_CLOCK_NANOSLEEP => {
+            const slot = core_stats[cid].cur_slot;
+            if (slot >= MAX_PROCS) return posix_vfs.EBADF;
+            const p = &procs[slot];
+            if ((p.caps & CAP_SLEEP) == 0) return posix_vfs.EPERM;
+            if (a0 != posix_vfs.CLOCK_REALTIME and a0 != posix_vfs.CLOCK_MONOTONIC) return posix_vfs.EINVAL;
+            if (!validateUserBuf(p, a2, @sizeOf(posix_vfs.Timespec), false)) return posix_vfs.EFAULT;
+            var ts: posix_vfs.Timespec = undefined;
+            const src: [*]const u8 = @ptrFromInt(a2);
+            @memcpy(std.mem.asBytes(&ts), src[0..@sizeOf(posix_vfs.Timespec)]);
+            const req_us = ts.toUs() orelse return posix_vfs.EINVAL;
+            const wake_us: u64 = if ((a1 & posix_vfs.TIMER_ABSTIME) != 0) req_us else hw.nowUs() + req_us;
+            sleepUntilUs(cid, wake_us);
+            return 0;
         },
         SYS_USLEEP => {
-            if (cid == 0) {
-                hw.delayUs(a0);
-                return 0;
-            }
-            const wake = hw.nowUs() + @as(u64, a0);
-            const flags = sched_lock.lockIrqSave();
-            const slot = core_stats[cid].cur_slot;
-            if (slot >= 4 and slot < MAX_PROCS) {
-                procs[slot].wake_us = wake;
-                // The context switch publishes .sleeping after saving SP.
-            }
-            sched_lock.unlockIrqRestore(flags);
-            if (hw.IS_ARMV7) {
-                const remox_yield_now = @extern(*const fn () callconv(.c) void, .{ .name = "remox_yield_now" });
-                remox_yield_now();
-            }
+            sleepUntilUs(cid, hw.nowUs() + @as(u64, a0));
             return 0;
         },
         SYS_YIELD => {
@@ -904,7 +1235,7 @@ export fn remoxSvcDispatch(nr: u32, a0: u32, a1: u32, a2: u32) callconv(.c) i32 
         SYS_EXIT => {
             exitCurrentProcess(@bitCast(a0));
         },
-        else => return -38, // ENOSYS
+        else => return posix_vfs.ENOSYS,
     }
 }
 

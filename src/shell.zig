@@ -85,7 +85,7 @@ pub fn execute(cmdline: []const u8, ctx: *const ShellCtx, out: []u8) ShellResult
             "  apps / run <name> / kill <pid> - Manage isolated USR-mode .rapp apps\r\n" ++
             "  hardware         - CPU, protection, GPU and codec counters\r\n" ++
             "  gollum [0..3]     - PL2 samples and last faults\r\n" ++
-            "  quorum / sincity  - The Foundation 4-Core Quorum Matrix & Sin City Tribunal\r\n" ++
+            "  quorum / sincity / rehab <name> - Foundation Quorum & Sin City Tribunal\r\n" ++
             "  hyp / hyp-test / s2-test - EL2 HYP + LPAE Stage-2 VTTBR hardware wall proofs!\r\n" ++
             "  exploit / wcet-test - Test hardware MMU Data Abort & CNTP WCET Sin City banishment!\r\n" ++
             "  cores / crashdump - Show 4-Core Multikernel status & Core 3 Debugger dump\r\n" ++
@@ -294,6 +294,16 @@ pub fn execute(cmdline: []const u8, ctx: *const ShellCtx, out: []u8) ShellResult
 
     if (std.mem.eql(u8, cmd, "sincity")) {
         return .{ .text = foundation.formatSinCity(out) };
+    }
+
+    if (std.mem.eql(u8, cmd, "rehab")) {
+        if (rest.len == 0) return .{ .text = copyOut(out, "Usage: rehab <app-name>\n") };
+        if (foundation.rehabilitateApp(rest)) {
+            const s = std.fmt.bufPrint(out, "[SIN-CITY] '{s}' granted probation (tightened budget).\n", .{rest}) catch out[0..0];
+            return .{ .text = s };
+        }
+        const s = std.fmt.bufPrint(out, "[SIN-CITY] '{s}' denied rehab (not on docket or security attacker requiring a fixed build).\n", .{rest}) catch out[0..0];
+        return .{ .text = s };
     }
 
     if (std.mem.eql(u8, cmd, "wcet-test")) {

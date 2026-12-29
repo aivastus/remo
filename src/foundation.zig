@@ -6,6 +6,7 @@ const std = @import("std");
 const hw = @import("hw.zig");
 const smp = @import("smp.zig");
 const hyp_el2 = @import("hyp_el2.zig");
+const sin_city = @import("sin_city.zig");
 
 const policy = @import("foundation_policy.zig");
 pub const MAX_CORES: usize = policy.cores;
@@ -34,25 +35,7 @@ comptime {
 
 pub const QuorumVerdict = policy.Verdict;
 
-pub const SinCityCrime = enum(u8) {
-    none = 0,
-    mmu_domain_fault = 1,
-    prefetch_abort = 2,
-    illegal_instruction = 3,
-    wcet_overrun = 4,
-    envelope_breach = 5,
-
-    pub fn label(self: SinCityCrime) []const u8 {
-        return switch (self) {
-            .none => "NONE",
-            .mmu_domain_fault => "MMU_DOMAIN_FAULT",
-            .prefetch_abort => "PREFETCH_ABORT",
-            .illegal_instruction => "ILLEGAL_INSN",
-            .wcet_overrun => "WCET_OVERRUN",
-            .envelope_breach => "ENVELOPE_BREACH",
-        };
-    }
-};
+pub const SinCityCrime = sin_city.Crime;
 
 pub const SinCityRecord = struct {
     seq: u32 = 0,
@@ -88,10 +71,11 @@ pub var quarantined: [MAX_CORES]u32 align(32) linksection(".foundation_vault.ro"
 pub var resurrections: [MAX_CORES]u32 align(32) linksection(".foundation_vault.ro") = .{ 0, 0, 0, 0 };
 var progress: [MAX_CORES]policy.Progress linksection(".foundation_vault.ro") = @splat(.{});
 
-// Sin City Tribunal Ring Buffer (protected by spinlock; counter in .dma_uncached for EL2 HYP reads!)
+// Sin City Tribunal Ring Buffer & Rehab/Banish Docket (protected by spinlock; counter in .dma_uncached for EL2 HYP reads!)
 var sin_lock: smp.SpinLock = .{};
 pub var sin_city_total: u32 align(32) linksection(".dma_uncached") = 0;
 var sin_city_ring: [SIN_CITY_CAP]SinCityRecord = @splat(.{});
+var sin_tribunal: sin_city.Tribunal = .{};
 
 /// Read real 64-bit ARMv7 Generic Physical Counter (`CNTPCT` @ 19.2 MHz on Pi 2B, fallback to 1 MHz SysTimer on Pi 1).
 pub inline fn readCntpct() u64 {
@@ -389,10 +373,12 @@ pub fn currentVerdict() QuorumVerdict {
     };
 }
 
-/// Permanently record a misbehaving USR-mode (EL0) process banished to Sin City!
+/// Record a misbehaving USR-mode (EL0) process sent to Sin City and issue a Judge verdict
+/// (Probation/Rehabilitation if willing & recoverable, or Permanent Banishment if attacker/repeat offender).
 pub fn recordSinCityBanishment(
     pid: u32,
     name: []const u8,
+    image_crc32: u32,
     core_id: u32,
     domain_id: u8,
     crime: SinCityCrime,
@@ -400,7 +386,7 @@ pub fn recordSinCityBanishment(
     fault_addr: u32,
     fsr_or_us: u32,
     wiped_bytes: u32,
-) void {
+) sin_city.Verdict {
     const flags = sin_lock.lockIrqSave();
     defer sin_lock.unlockIrqRestore(flags);
 
@@ -423,6 +409,31 @@ pub fn recordSinCityBanishment(
     rec.name_len = @intCast(n);
     sin_city_ring[(seq - 1) % SIN_CITY_CAP] = rec;
     @atomicStore(u32, &sin_city_total, seq, .release);
+    return sin_tribunal.sentence(name, image_crc32, pid, crime, fault_pc);
+}
+
+pub fn mayLaunchApp(name: []const u8, image_crc32: u32) bool {
+    const flags = sin_lock.lockIrqSave();
+    defer sin_lock.unlockIrqRestore(flags);
+    return sin_tribunal.mayLaunch(name, image_crc32);
+}
+
+pub fn probationBudgetUs(name: []const u8, base_budget_us: u64) u64 {
+    const flags = sin_lock.lockIrqSave();
+    defer sin_lock.unlockIrqRestore(flags);
+    return sin_tribunal.probationBudgetUs(name, base_budget_us);
+}
+
+pub fn onAppBuildInstalled(name: []const u8, new_crc32: u32) bool {
+    const flags = sin_lock.lockIrqSave();
+    defer sin_lock.unlockIrqRestore(flags);
+    return sin_tribunal.onBuildInstalled(name, new_crc32);
+}
+
+pub fn rehabilitateApp(name: []const u8) bool {
+    const flags = sin_lock.lockIrqSave();
+    defer sin_lock.unlockIrqRestore(flags);
+    return sin_tribunal.rehabilitate(name);
 }
 
 /// Format live 4-Core Avionics Fly-By-Wire Foundation Quorum Matrix (`ssh remox@remox.local "quorum"`).
@@ -502,6 +513,8 @@ pub fn formatQuorum(out: []u8) []const u8 {
         ) catch break;
         pos += line.len;
     }
+    const docket = sin_tribunal.formatDocket(out[pos..]);
+    pos += docket.len;
     return out[0..pos];
 }
 
@@ -561,5 +574,7 @@ pub fn formatSinCity(out: []u8) []const u8 {
         ) catch break;
         pos += line.len;
     }
+    const docket = sin_tribunal.formatDocket(out[pos..]);
+    pos += docket.len;
     return out[0..pos];
 }

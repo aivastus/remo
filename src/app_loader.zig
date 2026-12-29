@@ -49,6 +49,7 @@ pub const InstalledApp = struct {
     base_addr: usize = 0,
     entry_addr: usize = 0,
     code_size: u32 = 0,
+    image_crc32: u32 = 0,
     version: u32 = 0, // Increments every time this app is hot-updated live!
     name_len: usize = 0,
     name: [24]u8 = @splat(0),
@@ -174,6 +175,7 @@ const base_addr = APP_MEM_BASE + slot * APP_SLOT_STRIDE;
         if (!hyp_el2.setAppPermissions(@intCast(slot), @max(code_pages, 1))) return null;
     }
 
+    const img_crc = hotload.crc32(data);
     const prev_ver = if (apps[slot].used) apps[slot].version else 0;
     apps[slot] = .{
         .used = true,
@@ -181,6 +183,7 @@ const base_addr = APP_MEM_BASE + slot * APP_SLOT_STRIDE;
         .base_addr = base_addr,
         .entry_addr = base_addr + hdr.entry_offset,
         .code_size = @intCast(data.len),
+        .image_crc32 = img_crc,
         .version = prev_ver + 1,
         .name_len = nlen,
         .desc_len = dlen,
@@ -188,8 +191,11 @@ const base_addr = APP_MEM_BASE + slot * APP_SLOT_STRIDE;
     @memcpy(apps[slot].name[0..nlen], app_name);
     @memcpy(apps[slot].desc[0..dlen], hdr.desc[0..dlen]);
 
-    log_mod.logFmt("RAPP installed: '{s}' v{d} ({d}B) @ 0x{X:0>8} [slot {d} / USR Domain {d}]", .{
-        app_name, apps[slot].version, data.len, base_addr, slot, slot + 1,
+    if (@import("foundation.zig").onAppBuildInstalled(app_name, img_crc)) {
+        log_mod.logFmt("[SIN-CITY] REDEEMED '{s}' with fixed build (CRC32=0x{X:0>8}) -> cleared for Matrix re-entry!", .{ app_name, img_crc });
+    }
+    log_mod.logFmt("RAPP installed: '{s}' v{d} ({d}B CRC32=0x{X:0>8}) @ 0x{X:0>8} [slot {d} / USR Domain {d}]", .{
+        app_name, apps[slot].version, data.len, img_crc, base_addr, slot, slot + 1,
     });
     return slot;
 }
@@ -208,8 +214,15 @@ fn launchWithBudget(slot: usize, arg: usize, bind: ?*const fn (u32) void, budget
     defer app_lock.unlockIrqRestore(flags);
     if (slot >= MAX_APPS or !apps[slot].used) return 0;
     const name = apps[slot].nameSlice();
+    const img_crc = apps[slot].image_crc32;
+    const foundation = @import("foundation.zig");
+    if (!foundation.mayLaunchApp(name, img_crc)) {
+        log_mod.logFmt("[SIN-CITY] LAUNCH BLOCKED: '{s}' (CRC32=0x{X:0>8}) is permanently banished until fixed!", .{ name, img_crc });
+        return 0;
+    }
+    const eff_budget = foundation.probationBudgetUs(name, budget_us);
     const dom: u8 = @intCast(slot + 1);
-    const pid = sched.spawnBound(name, apps[slot].entry_addr, apps[slot].base_addr, dom, arg, budget_us, bind);
+    const pid = sched.spawnBoundWithCrc(name, apps[slot].entry_addr, apps[slot].base_addr, dom, arg, eff_budget, img_crc, bind);
     if (pid != 0) {
         log_mod.logFmt("Spawned RAPP '{s}' as PID {d} [ARMv7 USR/Domain {d} @ 0x{X:0>8}]", .{
             name, pid, dom, apps[slot].base_addr,

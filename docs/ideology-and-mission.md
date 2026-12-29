@@ -170,23 +170,20 @@ Every design decision in REMOX is measured against real Raspberry Pi silicon (BC
 - **The Matrix & Signed Services:** 525 KB compact Pi 2 kernel, Ed25519-signed `.rms` disk services (`desktop`, `tvcal`, `scenes`, `quickjs`, `nexus7`), `N7STATE1` live frame-preserving service swaps, and LZ4 XOR kernel deltas ([matrix-services.md](matrix-services.md)).
 - **Transactional Storage:** 64-bit [REMOXFS v3](remoxfs3.md) with alternating roots, 256 KiB CRC32 records, resumable uploads, background `fs-scrub`, and `.rpg`/`.prg` packages.
 - **Native 4K & 1080p60 Hardware Graphics:** Direct 12-QPU VideoCore IV driver, tear-free HVS scanout confirmation, native `3840×2160 @ 30 Hz` desktop, `torus4k-live`, and `rgb4k` ([torus4k.md](torus4k.md)).
-- **Initial POSIX & Sin City Primitives:** ARMv7 USR MMU domains 1..8, 7 ARM EABI `svc #0` POSIX syscalls (`exit`, `write`, `getpid`, `sched_yield`, `usleep`, `clock_us`, `sched_getcpu`), confused-deputy pointer validation, cumulative WCET fuse (`wcet_hog`), and Sin City fault traps (`rogue_exploit`).
+- **Phase A of The Matrix (Unified POSIX VFS, `/dev/*` Resource Managers & Sin City Tribunal):**
+  - Per-process static capability-bearing FD tables ([posix_vfs.zig](../src/posix_vfs.zig)) with `open`, `close`, `read`, `write`, `lseek`, `fstat`, `poll`, `clock_gettime`, and drift-free `clock_nanosleep(TIMER_ABSTIME)` over ARMv7 `svc #0` — with confused-deputy sandbox + W^X pointer validation and path-traversal blocking (`EACCES`).
+  - QNX-style `/dev/*` resource managers (`/dev/null`, `/dev/zero`, `/dev/console`, `/dev/vsync`, `/dev/clock`, `/dev/urandom`, `/dev/input0`, `/dev/display0`) + read-only REMOXFS v3/v2 file access, verified live on Pi 2B by [posix_rtos.zig](../apps/posix_rtos.zig) (`6/6 ALL PASSED`).
+  - The Judge Thread's Sin City Jurisdiction ([sin_city.zig](../src/sin_city.zig)): recoverable faults (`WCET_OVERRUN`) enter **Probation** with tightened budgets up to 3 strikes (`rehab <name>`), while security attackers (`MMU_DOMAIN_FAULT`, etc.) and 3-strike repeat offenders are **Banished Forever** by `(name, CRC32)` until redeemed by uploading a repaired build.
 
 ### Planned Evolution (Phased & Continuously Verified)
 
-1. **Phase A — Unified POSIX FD/VFS, `/dev/*` Resource Managers & Sin City Rehab/Banish**
-   - Add per-process capability-bearing FD tables (`open`, `openat`, `close`, `read`, `write`, `pread`, `lseek`, `fstat`, `stat`, `getdents`, `ioctl`) backed by REMOXFS v3 and `/dev/null`, `/dev/console`, `/dev/vsync`, `/dev/input0`, `/dev/display0`.
-   - Add `clock_gettime` and drift-free `clock_nanosleep(TIMER_ABSTIME)`.
-   - Upgrade Sin City in The Judge Thread from one-way retirement to the full **Quarantine → Rehabilitation/Probation vs. Permanent Banishment** state machine (strike budgets, clean service restart hooks, image-hash banlist).
-   - Migrate PL0 display apps (`torus4k`, `rgb4k`) off ad-hoc syscalls onto `/dev/display0` + `/dev/vsync`.
-
-2. **Phase B — INTEGRITY Periodic Time Partitions, QNX Pulses & Priority Inheritance**
+1. **Phase B — INTEGRITY Periodic Time Partitions, QNX Pulses & Priority Inheritance**
    - Upgrade `wcet_budget_us` in [sched.zig](../src/sched.zig) to repeating ARINC 653 periodic windows (`period_us`, `budget_us`, frame throttling, deadline-miss counters).
    - Add non-blocking QNX-style **Pulses** wired into `poll()` for microsecond VSync, audio refill, and HID wakeups.
    - Add priority-inheritance mutexes / resource-manager IPC so low-priority background tasks can never stall audio or graphics.
 
-3. **Phase C — Complete Demoscene POSIX Runtime & Hardened User Sandboxes**
-   - Split PL0 `.rapp` memory mappings into strict **W^X** (`RX` code / `RW+XN` data+stack) under Stage-1/Stage-2.
+2. **Phase C — Complete Demoscene POSIX Runtime & Hardened User Sandboxes**
+   - Migrate PL0 display apps (`torus4k`, `rgb4k`) onto `/dev/display0` + `/dev/vsync` Pulses.
    - Add `posix_spawn`, `waitpid`, bounded W^X `mmap`, and capability-gated `shm_open` for zero-copy `/dev/audio0` and `/dev/v3d0` streaming from standalone POSIX C/Zig/Rust demos.
    - Expand authenticated SSH client keys and authenticated REMO-NET control so REMOX can safely operate beyond isolated development LANs.
 
