@@ -429,27 +429,39 @@ pub fn run(stats: *net_mod.LiveStats, net_stack: *net_mod.NetStack) u8 {
         }
 
         if (!bench_mode and net_stack.eth.gamepad.present and (now -% last_fb_us) >= 45_000) {
-            last_fb_us = now;
+            const in_menu_fb = (feedback_bits & (1 << 13)) != 0;
             const hp_i = feedback_bits & 0xFF;
             const wep = (feedback_bits >> 8) & 3;
-            const muzzle = (feedback_bits & (1 << 10)) != 0;
-            const dmg = (feedback_bits & (1 << 11)) != 0;
-            const boom = (feedback_bits & (1 << 12)) != 0;
-            net_stack.eth.setDualSenseFeedback(.{
-                .r = if (boom) 255 else if (dmg or hp_i < 35) 255 else if (wep == 0) 255 else if (wep == 1) 20 else 40,
-                .g = if (boom) 130 else if (dmg or hp_i < 35) 20 else if (wep == 0) 110 else if (wep == 1) 210 else 255,
-                .b = if (boom) 10 else if (dmg or hp_i < 35) 20 else if (wep == 0) 20 else if (wep == 1) 255 else 70,
-                .player_leds = 0x1B,
-                .rumble_right = if (boom) 255 else if (muzzle) 180 else 0,
-                .rumble_left = if (boom) 255 else if (dmg) 220 else if (muzzle and wep != 1) 150 else 0,
-                .r2_mode = if (wep == 1) 0x06 else 0x02,
-                .r2_p0 = if (wep == 1) 28 else 0x24,
-                .r2_p1 = if (wep == 1) 0xB0 else 0x62,
-                .r2_p2 = if (wep == 1) 0x28 else 0xFF,
-                .l2_mode = 0x01,
-                .l2_p0 = 0x30,
-                .l2_p1 = 0x45,
-            }, if (boom) 180 else if (muzzle or dmg) 90 else 0);
+            const muzzle = !in_menu_fb and (feedback_bits & (1 << 10)) != 0;
+            const dmg = !in_menu_fb and (feedback_bits & (1 << 11)) != 0;
+            const boom = !in_menu_fb and (feedback_bits & (1 << 12)) != 0;
+            const state_sig: u32 = (@as(u32, @intFromBool(in_menu_fb)) << 16) |
+                (@as(u32, @intFromBool(hp_i < 35)) << 15) |
+                (wep << 8) |
+                (@as(u32, @intFromBool(muzzle)) << 2) |
+                (@as(u32, @intFromBool(dmg)) << 1) |
+                @as(u32, @intFromBool(boom));
+            const S = struct {
+                var prev_sig: u32 = 0xFFFF_FFFF;
+            };
+            // Only send DualSense USB OUT reports when feedback actually changes (never spam motors at 22 Hz!)
+            if (state_sig != S.prev_sig or boom or muzzle or dmg) {
+                S.prev_sig = state_sig;
+                last_fb_us = now;
+                net_stack.eth.setDualSenseFeedback(.{
+                    .r = if (in_menu_fb) 220 else if (boom) 255 else if (dmg or hp_i < 35) 255 else if (wep == 0) 255 else if (wep == 1) 20 else 40,
+                    .g = if (in_menu_fb) 45 else if (boom) 130 else if (dmg or hp_i < 35) 20 else if (wep == 0) 110 else if (wep == 1) 210 else 255,
+                    .b = if (in_menu_fb) 15 else if (boom) 10 else if (dmg or hp_i < 35) 20 else if (wep == 0) 20 else if (wep == 1) 255 else 70,
+                    .player_leds = 0x1B,
+                    .rumble_right = if (boom) 240 else if (muzzle) 150 else 0,
+                    .rumble_left = if (boom) 240 else if (dmg) 200 else if (muzzle and wep != 1) 120 else 0,
+                    .r2_mode = if (in_menu_fb) 0x00 else 0x02,
+                    .r2_p0 = if (in_menu_fb) 0 else 0x28,
+                    .r2_p1 = if (in_menu_fb) 0 else 0x62,
+                    .r2_p2 = if (in_menu_fb) 0 else 0xB0,
+                    .l2_mode = 0x00,
+                }, if (boom) 160 else if (muzzle or dmg) 75 else 0);
+            }
         }
 
         // 2. Submit directly to all 12 VideoCore IV QPUs + Hardware Bilinear TMU0 + 24-bit Z-Buffer + Early-Z!
