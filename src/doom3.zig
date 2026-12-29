@@ -23,12 +23,15 @@ const smp = @import("smp.zig");
 pub const LaunchMode = enum(u8) {
     play = 0,
     bench = 1,
+    playbench = 2,
+    playbench_vsync = 3,
 };
 
 pub var req_mode: LaunchMode = .play;
 pub var req_width: u32 = 1280;
 pub var req_height: u32 = 720;
 pub var req_mt_qpu: bool = true;
+pub var req_level: u8 = 2; // Default Mars City 2 Invasion (104 areas, 58 real .map monsters!)
 pub var pending_hotload_sz: usize = 0;
 
 fn api() *const abi.Doom3 {
@@ -218,13 +221,22 @@ const host_table: abi.Doom3Host = .{
     .load_level = hostLoadLevel,
 };
 
-// Lock-free Core 1 Async T&L Worker state (Priority 2, non-kernel -> round-robins cleanly with lan9514-rx!)
+// Lock-free Core 1 + Core 2 (Idle-Harvesting) Async T&L Workers:
+// - Core 1 (`doom3-tl`, Prio 2): Even `.proc` areas + even `.md5mesh` monsters + weapon (fair RR with lan9514-rx!)
+// - Core 2 (`doom3-tl2`, Prio 3): Odd `.proc` areas + odd `.md5mesh` monsters + props — STRICTLY BELOW `os2-audio` (Prio 1),
+//   so 250 Hz hard real-time HDMI audio preempts it in ~2 us (0 underruns) while harvesting ~98% idle Core 2 silicon!
 var g_tl_req_seq: u32 align(32) = 0;
 var g_tl_done_seq: u32 align(32) = 0;
 var g_tl_stop: u32 align(32) = 0;
 var g_tl_stopped: u32 align(32) = 0;
 var g_tl_out_tris: u32 align(32) = 0;
 var g_tl_out_us: u32 align(32) = 0;
+
+var g_tl2_done_seq: u32 align(32) = 0;
+var g_tl2_stopped: u32 align(32) = 0;
+var g_tl2_out_tris: u32 align(32) = 0;
+var g_tl2_out_us: u32 align(32) = 0;
+var g_frame_us_hist: [600]u32 = @splat(0);
 
 fn doom3Core1TlWorker(_: usize) callconv(.c) void {
     while (@atomicLoad(u32, &g_tl_stop, .acquire) == 0) {
@@ -244,6 +256,26 @@ fn doom3Core1TlWorker(_: usize) callconv(.c) void {
         }
     }
     @atomicStore(u32, &g_tl_stopped, 1, .release);
+}
+
+fn doom3Core2TlWorker(_: usize) callconv(.c) void {
+    while (@atomicLoad(u32, &g_tl_stop, .acquire) == 0) {
+        if (smp.isParkRequested()) smp.enterParkStub(2);
+        const req = @atomicLoad(u32, &g_tl_req_seq, .acquire);
+        const done = @atomicLoad(u32, &g_tl2_done_seq, .acquire);
+        if (req != done) {
+            const t0 = hw.nowUs();
+            const tris = api().build_frame_c2();
+            hw.dsb();
+            @atomicStore(u32, &g_tl2_out_tris, tris, .release);
+            @atomicStore(u32, &g_tl2_out_us, @truncate(hw.nowUs() -% t0), .release);
+            @atomicStore(u32, &g_tl2_done_seq, req, .release);
+            if (hw.IS_ARMV7) asm volatile ("sev" ::: .{ .memory = true });
+        } else {
+            sched.posixYield();
+        }
+    }
+    @atomicStore(u32, &g_tl2_stopped, 1, .release);
 }
 
 inline fn cleanInvCacheRange(start: usize, byte_len: usize) void {
@@ -287,6 +319,14 @@ pub fn run(stats: *net_mod.LiveStats, net_stack: *net_mod.NetStack) u8 {
     const h = req_height;
     const native_4k = (w == uhd.width and h == uhd.height);
     const bench_mode = (req_mode == .bench);
+    const playbench_mode = (req_mode == .playbench or req_mode == .playbench_vsync);
+    const playbench_vsync = (req_mode == .playbench_vsync);
+    const step_mode_u: u32 = if (bench_mode)
+        1
+    else if (playbench_mode)
+        (@as(u32, @intFromEnum(req_mode)) | (@as(u32, req_level) << 8))
+    else
+        0;
     const mt_qpu = req_mt_qpu;
 
     const svc = api();
@@ -311,9 +351,13 @@ pub fn run(stats: *net_mod.LiveStats, net_stack: *net_mod.NetStack) u8 {
 
     @atomicStore(u32, &g_tl_req_seq, 0, .release);
     @atomicStore(u32, &g_tl_done_seq, 0, .release);
+    @atomicStore(u32, &g_tl2_done_seq, 0, .release);
     @atomicStore(u32, &g_tl_stop, 0, .release);
     @atomicStore(u32, &g_tl_stopped, 0, .release);
+    @atomicStore(u32, &g_tl2_stopped, 0, .release);
     const use_c1_tl: bool = smp.isCoreOnline(1) and (sched.spawn("doom3-tl", doom3Core1TlWorker, 0, 2, 1, false) != 0);
+    const use_c2_tl: bool = use_c1_tl and smp.isCoreOnline(2) and (sched.spawn("doom3-tl2", doom3Core2TlWorker, 0, 3, 2, false) != 0);
+    const step_mode_u_eff: u32 = step_mode_u | (if (use_c2_tl) @as(u32, 1 << 14) else 0);
     var c1_primed = false;
     var c1_in_flight_buf: u32 = 0;
 
@@ -323,15 +367,15 @@ pub fn run(stats: *net_mod.LiveStats, net_stack: *net_mod.NetStack) u8 {
             @atomicStore(u32, &g_tl_stop, 1, .release);
             if (hw.IS_ARMV7) asm volatile ("sev" ::: .{ .memory = true });
             const wt0 = hw.nowUs();
-            while (@atomicLoad(u32, &g_tl_stopped, .acquire) == 0 and (hw.nowUs() -% wt0) < 80_000) hw.delayUs(100);
+            while ((@atomicLoad(u32, &g_tl_stopped, .acquire) == 0 or (use_c2_tl and @atomicLoad(u32, &g_tl2_stopped, .acquire) == 0)) and (hw.nowUs() -% wt0) < 100_000) hw.delayUs(100);
         }
         net_stack.eth.desktop_pad_mouse = true;
         net_stack.eth.setDualSenseFeedback(.{ .r = 0, .g = 195, .b = 255, .player_leds = 0x1B }, 0);
         _ = mailbox.uhdPlane(true);
     }
 
-    log_mod.logFmt("[DOOM3] MARS HELL .rms ONLINE ({d}x{d} -> 4K UHD HVS, 12-QPU HW-Z+EarlyZ, mt_qpu={d}, quads={d}, mode={s})", .{
-        w, h, @intFromBool(mt_qpu), quads, @tagName(req_mode),
+    log_mod.logFmt("[DOOM3] MARS HELL .rms ONLINE ({d}x{d} -> 4K UHD HVS, 12-QPU HW-Z+EarlyZ, mt_qpu={d}, c2_idle_tl={d}, quads={d}, mode={s})", .{
+        w, h, @intFromBool(mt_qpu), @intFromBool(use_c2_tl), quads, @tagName(req_mode),
     });
 
     var prev_us = hw.nowUs();
@@ -345,13 +389,17 @@ pub fn run(stats: *net_mod.LiveStats, net_stack: *net_mod.NetStack) u8 {
     var last_fb_us: u64 = 0;
     var mouse_l = false;
 
-    const bench_frames: u32 = if (native_4k) 120 else 600;
+    const bench_frames: u32 = if (playbench_vsync) 240 else if (playbench_mode) (if (native_4k) 120 else 360) else if (native_4k) 120 else 600;
     var frame_idx: u32 = 0;
-    const bench_t0: u64 = hw.nowUs();
+    var bench_t0: u64 = hw.nowUs();
     var sum_cpu_us: u64 = 0;
     var sum_bin_us: u64 = 0;
     var sum_ren_us: u64 = 0;
+    var sum_hud_us: u64 = 0;
     var sum_tris: u64 = 0;
+    var max_frame_us: u32 = 0;
+    var dropped_30hz: u32 = 0;
+    @memset(&g_frame_us_hist, 0);
     var fps_t0: u64 = prev_us;
     var fps_frames: u32 = 0;
     var live_fps_x10: u32 = 0;
@@ -360,7 +408,8 @@ pub fn run(stats: *net_mod.LiveStats, net_stack: *net_mod.NetStack) u8 {
 
     while (true) {
         multikernel.beat(0);
-        const now = hw.nowUs();
+        const frame_t0 = hw.nowUs();
+        const now = frame_t0;
         const raw_dt = @as(f32, @floatFromInt(@min(now -% prev_us, 100_000))) * 1e-6;
         prev_us = now;
         const dt: f32 = if (bench_mode) (1.0 / 60.0) else std.math.clamp(raw_dt, 0.002, 0.05);
@@ -373,7 +422,7 @@ pub fn run(stats: *net_mod.LiveStats, net_stack: *net_mod.NetStack) u8 {
         var action_flags: u32 = 0; // bit0=toggle_light, bit1=sprint, bit2=restart
         var weapon_req: i32 = -1; // -1=keep, 0..2=set, 10=next, 11=prev
 
-        if (!bench_mode) {
+        if (!bench_mode and !playbench_mode) {
             // Drain all queued HID events this frame so 500 Hz mouse deltas never lag!
             for (0..12) |_| {
                 const hid = net_stack.eth.pollHid();
@@ -471,7 +520,7 @@ pub fn run(stats: *net_mod.LiveStats, net_stack: *net_mod.NetStack) u8 {
 
         if (!use_c1_tl) {
             vtx_buf_idx ^= 1;
-            feedback_bits = svc.step_and_snap(dt, @intFromBool(bench_mode), move_f, move_s, dyaw, dpitch, want_fire, action_flags, weapon_req, vtx_buf_idx);
+            feedback_bits = svc.step_and_snap(dt, step_mode_u_eff, move_f, move_s, dyaw, dpitch, want_fire, action_flags, weapon_req, vtx_buf_idx);
             const t0 = hw.nowUs();
             render_tris = svc.build_frame();
             hw.dsb();
@@ -479,23 +528,46 @@ pub fn run(stats: *net_mod.LiveStats, net_stack: *net_mod.NetStack) u8 {
             render_buf = vtx_buf_idx;
         } else {
             if (!c1_primed) {
-                feedback_bits = svc.step_and_snap(dt, @intFromBool(bench_mode), move_f, move_s, dyaw, dpitch, want_fire, action_flags, weapon_req, 0);
+                feedback_bits = svc.step_and_snap(dt, step_mode_u_eff, move_f, move_s, dyaw, dpitch, want_fire, action_flags, weapon_req, 0);
+                // Reset bench clock AFTER initial on-demand level stream completes on frame 0!
+                if (bench_mode or playbench_mode) {
+                    bench_t0 = hw.nowUs();
+                    hdmi_audio.resetAudioQuality();
+                }
                 const t0 = hw.nowUs();
-                render_tris = svc.build_frame();
+                const c1_t = svc.build_frame();
+                render_tris = if (use_c2_tl) blk: {
+                    _ = svc.build_frame_c2();
+                    break :blk svc.merge_c2(c1_t);
+                } else c1_t;
                 hw.dsb();
                 cpu_us = @truncate(hw.nowUs() -% t0);
                 render_buf = 0;
                 c1_primed = true;
             } else {
                 const target_seq = @atomicLoad(u32, &g_tl_req_seq, .acquire);
-                while (@atomicLoad(u32, &g_tl_done_seq, .acquire) != target_seq) asm volatile ("nop");
+                const wait_t0 = hw.nowUs();
+                while (@atomicLoad(u32, &g_tl_done_seq, .acquire) != target_seq or (use_c2_tl and @atomicLoad(u32, &g_tl2_done_seq, .acquire) != target_seq)) {
+                    if ((hw.nowUs() -% wait_t0) > 150_000) {
+                        log_mod.logFmt("[DOOM3] Core 1/2 T&L worker timeout (>150ms); exiting safely to Desktop!", .{});
+                        return 0;
+                    }
+                    asm volatile ("nop");
+                }
                 render_buf = c1_in_flight_buf;
-                render_tris = @atomicLoad(u32, &g_tl_out_tris, .acquire);
-                cpu_us = @atomicLoad(u32, &g_tl_out_us, .acquire);
+                const c1_t = @atomicLoad(u32, &g_tl_out_tris, .acquire);
+                const c1_u = @atomicLoad(u32, &g_tl_out_us, .acquire);
+                if (use_c2_tl) {
+                    render_tris = svc.merge_c2(c1_t);
+                    cpu_us = @max(c1_u, @atomicLoad(u32, &g_tl2_out_us, .acquire));
+                } else {
+                    render_tris = c1_t;
+                    cpu_us = c1_u;
+                }
             }
             const next_buf: u32 = render_buf ^ 1;
             c1_in_flight_buf = next_buf;
-            feedback_bits = svc.step_and_snap(dt, @intFromBool(bench_mode), move_f, move_s, dyaw, dpitch, want_fire, action_flags, weapon_req, next_buf);
+            feedback_bits = svc.step_and_snap(dt, step_mode_u_eff, move_f, move_s, dyaw, dpitch, want_fire, action_flags, weapon_req, next_buf);
             hw.dsb();
             @atomicStore(u32, &g_tl_req_seq, @atomicLoad(u32, &g_tl_req_seq, .acquire) +% 1, .release);
             if (hw.IS_ARMV7) asm volatile ("sev" ::: .{ .memory = true });
@@ -573,6 +645,7 @@ pub fn run(stats: *net_mod.LiveStats, net_stack: *net_mod.NetStack) u8 {
             const row_bytes: usize = @as(usize, w) * 4;
             const cy = h >> 1;
             const in_menu = (feedback_bits & (1 << 13)) != 0;
+            const hud_t0 = hw.nowUs();
             if (in_menu) {
                 invCacheRange(page_arm, @as(usize, h) * row_bytes);
                 svc.draw_hud(@ptrFromInt(page_arm), w, h, live_fps_x10, cpu_us, v3d.info.last_bin_us + v3d.info.last_ren_us, render_tris);
@@ -586,6 +659,7 @@ pub fn run(stats: *net_mod.LiveStats, net_stack: *net_mod.NetStack) u8 {
                 cleanInvCacheRange(page_arm + @as(usize, h - bot_rows) * row_bytes, @as(usize, bot_rows) * row_bytes);
                 cleanInvCacheRange(page_arm + @as(usize, cy - 16) * row_bytes, 32 * row_bytes);
             }
+            const hud_us: u32 = @truncate(hw.nowUs() -% hud_t0);
 
             svc.pump_audio();
             uhd_second = draw_second;
@@ -594,10 +668,10 @@ pub fn run(stats: *net_mod.LiveStats, net_stack: *net_mod.NetStack) u8 {
             } else {
                 _ = mailbox.setUhdPlaneScaled(page_arm, w, h, w * 4);
             }
-            // Hardware HVS raster-beam VSync lock: guarantees the HVS has 100% latched `page_arm`
-            // and finished scanning the retired buffer before V3D ever clears or renders to it!
-            // Eliminates ALL blinking/tearing on the 4K30 LG OLED display (bench_mode stays uncapped).
-            _ = mailbox.waitVSync();
+            // Hardware HVS raster-beam VSync lock on interactive play + vsync playbench (uncapped playbench skips waitVSync!)
+            if (!playbench_mode or playbench_vsync) {
+                _ = mailbox.waitVSync();
+            }
             stats.fb_arm_addr = page_arm;
             stats.fb_width = w;
             stats.fb_height = h;
@@ -605,6 +679,66 @@ pub fn run(stats: *net_mod.LiveStats, net_stack: *net_mod.NetStack) u8 {
             multikernel.publishFb(page_arm, w, h, w * 4);
             stats.page_flips +%= 1;
             svc.pump_audio();
+
+            if (playbench_mode) {
+                const f_us: u32 = @truncate(hw.nowUs() -% frame_t0);
+                // Ignore frame 0 (level stream startup spike already excluded from bench_t0!)
+                if (frame_idx > 0) {
+                    const hi = @min(frame_idx - 1, g_frame_us_hist.len - 1);
+                    g_frame_us_hist[hi] = f_us;
+                    if (f_us > max_frame_us) max_frame_us = f_us;
+                    if (f_us > 36_000) dropped_30hz += 1;
+                }
+                sum_cpu_us += cpu_us;
+                sum_bin_us += v3d.info.last_bin_us;
+                sum_ren_us += v3d.info.last_ren_us;
+                sum_hud_us += hud_us;
+                sum_tris += render_tris;
+                frame_idx += 1;
+                if (frame_idx >= bench_frames) {
+                    const total_us = @max(hw.nowUs() -% bench_t0, 1);
+                    const fps_x10: u32 = @intCast((@as(u64, bench_frames) * 10_000_000) / total_us);
+                    // Compute 99th-percentile frame time (1%-Low FPS) via partial selection on g_frame_us_hist!
+                    const n_hist: usize = @min(bench_frames - 1, g_frame_us_hist.len);
+                    const k_top: usize = @max(1, n_hist / 100);
+                    for (0..k_top) |ki| {
+                        var best_j = ki;
+                        for (ki + 1..n_hist) |ji| {
+                            if (g_frame_us_hist[ji] > g_frame_us_hist[best_j]) best_j = ji;
+                        }
+                        const tmp = g_frame_us_hist[ki];
+                        g_frame_us_hist[ki] = g_frame_us_hist[best_j];
+                        g_frame_us_hist[best_j] = tmp;
+                    }
+                    const p99_us: u32 = @max(g_frame_us_hist[k_top - 1], 1);
+                    const low1_x10: u32 = @intCast(10_000_000 / @as(u64, p99_us));
+                    const kills: u32 = (feedback_bits >> 16) & 0xFF;
+                    var abuf: [128]u8 = undefined;
+                    const aq = hdmi_audio.formatQuality(&abuf);
+                    log_mod.logFmt("[DOOM3-PLAYBENCH] res={d}x{d}->4K lvl={d} vsync={d} frames={d} | AVG={d}.{d} FPS | 1%-LOW={d}.{d} FPS (p99={d}us max={d}us drop30={d}) | CPU_TL={d}us V3D_BIN={d}us V3D_12QPU={d}us HUD={d}us | avg_tris={d} kills={d} | {s}", .{
+                        w,
+                        h,
+                        req_level,
+                        @intFromBool(playbench_vsync),
+                        bench_frames,
+                        fps_x10 / 10,
+                        fps_x10 % 10,
+                        low1_x10 / 10,
+                        low1_x10 % 10,
+                        p99_us,
+                        max_frame_us,
+                        dropped_30hz,
+                        sum_cpu_us / bench_frames,
+                        sum_bin_us / bench_frames,
+                        sum_ren_us / bench_frames,
+                        sum_hud_us / bench_frames,
+                        sum_tris / bench_frames,
+                        kills,
+                        aq,
+                    });
+                    return 0;
+                }
+            }
         } else {
             sum_cpu_us += cpu_us;
             sum_bin_us += v3d.info.last_bin_us;

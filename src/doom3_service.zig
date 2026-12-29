@@ -1440,7 +1440,7 @@ inline fn shadeProcVertex(cam: *const CamCtx, lights: []const DynLight, p: Vec3,
     };
 }
 
-fn emitProcArea(cam: *CamCtx, lights: []const DynLight, a: MapArea) void {
+fn emitProcAreaSlice(cam: *CamCtx, lights: []const DynLight, a: MapArea, parity: u2) void {
     const inv127: f32 = 1.0 / 127.0;
     const inv128: f32 = 1.0 / 128.0;
     const inv255: f32 = 1.0 / 255.0;
@@ -1471,7 +1471,10 @@ fn emitProcArea(cam: *CamCtx, lights: []const DynLight, a: MapArea) void {
     const kx: f32 = 1.07;
     const ky: f32 = 0.64;
 
-    const tris = g_map_tris[a.first_tri .. a.first_tri + a.num_tris];
+    // Exact 50.0% / 50.0% intra-room triangle split across Core 1 (first half) and Core 2 (second half)!
+    const all_tris = g_map_tris[a.first_tri .. a.first_tri + a.num_tris];
+    const mid = all_tris.len >> 1;
+    const tris = if (parity == 1) all_tris[0..mid] else if (parity == 2) all_tris[mid..] else all_tris;
     for (tris) |tr| {
         if (cam.tri_cnt >= cam.max_tris) return;
         const mv0 = g_map_verts[tr.v0];
@@ -1514,26 +1517,34 @@ fn emitProcArea(cam: *CamCtx, lights: []const DynLight, a: MapArea) void {
     }
 }
 
-fn emitProcMap(cam: *CamCtx, lights: []const DynLight, cur_area: u32) void {
+fn emitProcMapSlice(cam: *CamCtx, lights: []const DynLight, cur_area: u32, parity: u2) void {
     if (g_map_areas.len == 0) return;
     const ca = g_map_areas[@min(cur_area, @as(u32, @intCast(g_map_areas.len - 1)))];
-    // Pass 1: Current room + directly portal-connected rooms (1-hop adj u128) always render 100%!
+    const p2_budget: u32 = if (parity == 0) 5200 else 2800;
+    // Pass 1: Current room + directly portal-connected rooms (1-hop adj u128), split 50/50 inside every room!
     for (g_map_areas, 0..) |a, ai| {
         if (a.num_tris == 0 or !bitTest128(ca.adj_lo, ca.adj_hi, ai)) continue;
-        emitProcArea(cam, lights, a);
+        emitProcAreaSlice(cam, lights, a, parity);
     }
     // Pass 2: 2-hop PVS rooms if vertex budget has headroom!
     const extra_lo = ca.pvs_lo & ~ca.adj_lo;
     const extra_hi = ca.pvs_hi & ~ca.adj_hi;
     for (g_map_areas, 0..) |a, ai| {
-        if (cam.tri_cnt >= 5200) return;
+        if (cam.tri_cnt >= p2_budget) return;
         if (a.num_tris == 0 or !bitTest128(extra_lo, extra_hi, ai)) continue;
-        emitProcArea(cam, lights, a);
+        emitProcAreaSlice(cam, lights, a, parity);
     }
 }
 
-/// Real id Software Doom 3 `.md5mesh` 3D Monster Renderer (Vertex-Cached: transforms each unique vertex ONCE!)
-fn emitMd5Monster(cam: *CamCtx, lights: []const DynLight, model_idx: usize, e: Enemy, tint: Rgb) bool {
+var g_md5_xv_c1: [640]LitVert align(32) = undefined;
+var g_md5_xv_c2: [640]LitVert align(32) = undefined;
+const MAX_C2_TRIS: usize = 4800;
+var g_c2_vtx: [MAX_C2_TRIS * 3]NvVertexTex align(32) = undefined;
+var g_c2_tris: u32 = 0;
+var g_c2_active: bool = false;
+
+/// Real id Software Doom 3 `.md5mesh` 3D Monster Renderer (Vertex-Cached in per-core BSS: 0 stack, 0 locks!)
+fn emitMd5Monster(cam: *CamCtx, lights: []const DynLight, model_idx: usize, e: Enemy, tint: Rgb, xv_buf: *[640]LitVert) bool {
     if (model_idx >= g_md5_recs.len) return false;
     const rec = g_md5_recs[model_idx];
     if (rec.num_tris == 0 or rec.num_verts > 640 or rec.first_vert + rec.num_verts > g_md5_verts.len or rec.first_tri + rec.num_tris > g_md5_tris.len) return false;
@@ -1587,9 +1598,8 @@ fn emitMd5Monster(cam: *CamCtx, lights: []const DynLight, model_idx: usize, e: E
     const inv127: f32 = 1.0 / 127.0;
     const fog = std.math.clamp(1.0 - (cz * cz) * (1.0 / (42.0 * 42.0)), 0.18, 1.0);
 
-    // Transform & shade each unique `.md5mesh` vertex ONCE (6x fewer transforms than per-triangle!)
+    // Transform & shade each unique `.md5mesh` vertex ONCE into per-core BSS buffer (0 bytes on thread stack!)
     const verts = g_md5_verts[rec.first_vert .. rec.first_vert + rec.num_verts];
-    var xv: [640]LitVert = undefined;
     for (verts, 0..) |mv, vi| {
         const wx = e.pos.x + mv.x * c + mv.z * s;
         const wy = e.pos.y + mv.y + bob;
@@ -1604,7 +1614,7 @@ fn emitMd5Monster(cam: *CamCtx, lights: []const DynLight, model_idx: usize, e: E
         const rr = (amb_r + key_r * ndl) * tint.r * fog;
         const rg = (amb_g + key_g * ndl) * tint.g * fog;
         const rb = (amb_b + key_b * ndl) * tint.b * fog;
-        xv[vi] = .{
+        xv_buf[vi] = .{
             .v = vp,
             .r = (rr * 1.35) / (1.0 + rr),
             .g = (rg * 1.35) / (1.0 + rg),
@@ -1617,20 +1627,20 @@ fn emitMd5Monster(cam: *CamCtx, lights: []const DynLight, model_idx: usize, e: E
     const tris = g_md5_tris[rec.first_tri .. rec.first_tri + rec.num_tris];
     for (tris) |tr| {
         if (cam.tri_cnt >= cam.max_tris) return true;
-        const a = xv[tr.v0];
-        const b = xv[tr.v1];
-        const cc = xv[tr.v2];
+        const a = xv_buf[tr.v0];
+        const b = xv_buf[tr.v1];
+        const cc = xv_buf[tr.v2];
         if (a.v.z < 0.35 and b.v.z < 0.35 and cc.v.z < 0.35) continue;
         emitClippedTri(cam, a, b, cc);
     }
     return true;
 }
 
-/// Real id Software Doom 3 `.md5mesh` 1st-Person Viewmodel Weapon Renderer (Vertex-Cached!)
-fn emitMd5Weapon(cam: *CamCtx, model_idx: usize, bob_x: f32, bob_y: f32, kick: f32, rise: f32, muzzle_t: f32, wep: u8) bool {
+/// Real id Software Doom 3 `.md5mesh` 1st-Person Viewmodel Weapon Renderer (Vertex-Cached in Core 1 BSS!)
+fn emitMd5Weapon(cam: *CamCtx, model_idx: usize, bob_x: f32, bob_y: f32, kick: f32, rise: f32, muzzle_t: f32, wep: u8, xv_buf: *[640]LitVert) bool {
     if (model_idx >= g_md5_recs.len) return false;
     const rec = g_md5_recs[model_idx];
-    if (rec.num_tris == 0 or rec.num_verts > 512 or rec.first_vert + rec.num_verts > g_md5_verts.len or rec.first_tri + rec.num_tris > g_md5_tris.len) return false;
+    if (rec.num_tris == 0 or rec.num_verts > 640 or rec.first_vert + rec.num_verts > g_md5_verts.len or rec.first_tri + rec.num_tris > g_md5_tris.len) return false;
     const verts = g_md5_verts[rec.first_vert .. rec.first_vert + rec.num_verts];
     const tris = g_md5_tris[rec.first_tri .. rec.first_tri + rec.num_tris];
     const ox: f32 = 0.22 + bob_x;
@@ -1639,7 +1649,6 @@ fn emitMd5Weapon(cam: *CamCtx, model_idx: usize, bob_x: f32, bob_y: f32, kick: f
     const inv127: f32 = 1.0 / 127.0;
     const flash_boost: f32 = if (muzzle_t > 0.0) 0.55 else 0.0;
 
-    var xv: [512]LitVert = undefined;
     for (verts, 0..) |mv, vi| {
         const vx = mv.x + ox;
         const vy = mv.y + oy;
@@ -1652,14 +1661,14 @@ fn emitMd5Weapon(cam: *CamCtx, model_idx: usize, bob_x: f32, bob_y: f32, kick: f
         const cr: f32 = if (is_glow) std.math.clamp(l * (if (wep == 2) @as(f32, 0.55) else 0.68), 0.0, 1.0) else std.math.clamp(l * 0.96, 0.0, 1.0);
         const cg: f32 = if (is_glow) std.math.clamp(l * (if (wep == 2) @as(f32, 1.15) else 0.94), 0.0, 1.0) else std.math.clamp(l * 0.98, 0.0, 1.0);
         const cb: f32 = if (is_glow) std.math.clamp(l * (if (wep == 2) @as(f32, 0.65) else 1.12), 0.0, 1.0) else std.math.clamp(l * 1.04, 0.0, 1.0);
-        xv[vi] = .{ .v = .{ .x = vx, .y = vy, .z = vz }, .r = cr, .g = cg, .b = cb, .u = mv.u, .tv = mv.v };
+        xv_buf[vi] = .{ .v = .{ .x = vx, .y = vy, .z = vz }, .r = cr, .g = cg, .b = cb, .u = mv.u, .tv = mv.v };
     }
 
     for (tris) |tr| {
         if (cam.tri_cnt >= cam.max_tris) break;
-        const a = xv[tr.v0];
-        const b = xv[tr.v1];
-        const cc = xv[tr.v2];
+        const a = xv_buf[tr.v0];
+        const b = xv_buf[tr.v1];
+        const cc = xv_buf[tr.v2];
         if (a.v.z >= 0.14 and b.v.z >= 0.14 and cc.v.z >= 0.14) emitProjectedTri(cam, a, b, cc);
     }
     if (muzzle_t > 0.0) {
@@ -1832,46 +1841,70 @@ fn emitViewBoxTex(cam: *CamCtx, vcenter: Vec3, half: Vec3, col: Rgb, tid: TexId)
     emitProjectedTri(cam, .{ .v = .{ .x = x1, .y = y0, .z = z0 }, .r = side_c.r, .g = side_c.g, .b = side_c.b, .u = uv.u0, .tv = uv.v1 }, .{ .v = .{ .x = x1, .y = y0, .z = z1 }, .r = side_c.r * 0.8, .g = side_c.g * 0.8, .b = side_c.b * 0.8, .u = uv.u1, .tv = uv.v1 }, .{ .v = .{ .x = x1, .y = y1, .z = z1 }, .r = side_c.r, .g = side_c.g, .b = side_c.b, .u = uv.u1, .tv = uv.v0 });
 }
 
-fn emitEnemiesAndProps(snap: *TlSnap) void {
-    const cam = &snap.cam;
+fn emitEnemiesAndPropsSlice(snap: *const TlSnap, cam: *CamCtx, parity: u2, xv_buf: *[640]LitVert) void {
     const lights = snap.lights[0..snap.num_lights];
     const wt = snap.world_time;
 
-    // 1. Central Rotating Plasma Reactor Core & Hell Portal (built-in corridor mode only!)
-    if (!g_has_proc_map) {
-        const r_ang = wt * 1.4;
-        const pulse = 0.80 + 0.20 * @sin(wt * 6.0);
-        emitDynBoxTex(cam, lights, .{ .x = 0, .y = 3.1, .z = 41.0 }, .{ .x = 0.65, .y = 2.4, .z = 0.65 }, r_ang, .{ .r = pulse, .g = pulse, .b = 1.0 }, 0.0, 0.96, .reactor_core);
-        emitDynBoxTex(cam, lights, .{ .x = 0, .y = 3.1, .z = 41.0 }, .{ .x = 1.15, .y = 0.22, .z = 1.15 }, -r_ang * 1.8, .{ .r = 0.9, .g = 0.95, .b = 1.0 }, 0.9, 0.0, .hazard_rib);
-        emitDynBoxTex(cam, lights, .{ .x = 0, .y = 1.9, .z = 41.0 }, .{ .x = 1.15, .y = 0.18, .z = 1.15 }, r_ang * 2.1, .{ .r = 0.9, .g = 0.95, .b = 1.0 }, 0.9, 0.0, .hazard_rib);
+    // Props/barrels/pickups run on Core 2 when parallel (parity == 2) or Core 1 when single (parity == 0)
+    if (parity == 0 or parity == 2) {
+        // 1. Central Rotating Plasma Reactor Core & Hell Portal (built-in corridor mode only!)
+        if (!g_has_proc_map) {
+            const r_ang = wt * 1.4;
+            const pulse = 0.80 + 0.20 * @sin(wt * 6.0);
+            emitDynBoxTex(cam, lights, .{ .x = 0, .y = 3.1, .z = 41.0 }, .{ .x = 0.65, .y = 2.4, .z = 0.65 }, r_ang, .{ .r = pulse, .g = pulse, .b = 1.0 }, 0.0, 0.96, .reactor_core);
+            emitDynBoxTex(cam, lights, .{ .x = 0, .y = 3.1, .z = 41.0 }, .{ .x = 1.15, .y = 0.22, .z = 1.15 }, -r_ang * 1.8, .{ .r = 0.9, .g = 0.95, .b = 1.0 }, 0.9, 0.0, .hazard_rib);
+            emitDynBoxTex(cam, lights, .{ .x = 0, .y = 1.9, .z = 41.0 }, .{ .x = 1.15, .y = 0.18, .z = 1.15 }, r_ang * 2.1, .{ .r = 0.9, .g = 0.95, .b = 1.0 }, 0.9, 0.0, .hazard_rib);
 
-        const h_pulse = 0.82 + 0.18 * @sin(wt * 8.5);
-        emitDynBoxTex(cam, lights, .{ .x = 0, .y = 3.3, .z = 74.6 }, .{ .x = 2.6, .y = 2.8, .z = 0.18 }, 0.0, .{ .r = 1.0 * h_pulse, .g = 0.45 * h_pulse, .b = 0.35 * h_pulse }, 0.0, 0.98, .lava_flow);
-        emitDynBoxTex(cam, lights, .{ .x = 0, .y = 3.3, .z = 74.1 }, .{ .x = 1.4, .y = 1.5, .z = 0.14 }, wt * 1.6, .{ .r = 1.0, .g = 0.85, .b = 0.45 }, 0.0, 1.0, .reactor_core);
+            const h_pulse = 0.82 + 0.18 * @sin(wt * 8.5);
+            emitDynBoxTex(cam, lights, .{ .x = 0, .y = 3.3, .z = 74.6 }, .{ .x = 2.6, .y = 2.8, .z = 0.18 }, 0.0, .{ .r = 1.0 * h_pulse, .g = 0.45 * h_pulse, .b = 0.35 * h_pulse }, 0.0, 0.98, .lava_flow);
+            emitDynBoxTex(cam, lights, .{ .x = 0, .y = 3.3, .z = 74.1 }, .{ .x = 1.4, .y = 1.5, .z = 0.14 }, wt * 1.6, .{ .r = 1.0, .g = 0.85, .b = 0.45 }, 0.0, 1.0, .reactor_core);
+        }
+
+        // 3. Shootable Explosive Red UAC Fuel Barrels (octagonal silhouette via twin 45-deg boxes!)
+        for (snap.barrels) |b| {
+            if (!b.active) continue;
+            emitDynBoxTex(cam, lights, .{ .x = b.pos.x, .y = b.pos.y + 0.56, .z = b.pos.z }, .{ .x = 0.30, .y = 0.56, .z = 0.30 }, 0.0, .{ .r = 1.0, .g = 1.0, .b = 1.0 }, 0.75, 0.0, .barrel_red);
+            emitDynBoxTex(cam, lights, .{ .x = b.pos.x, .y = b.pos.y + 0.56, .z = b.pos.z }, .{ .x = 0.28, .y = 0.54, .z = 0.28 }, 0.785, .{ .r = 1.0, .g = 1.0, .b = 1.0 }, 0.75, 0.0, .barrel_red);
+        }
+
+        // 4. Glowing Pickups
+        for (snap.pickups) |pk| {
+            if (!pk.active) continue;
+            const bob = pk.pos.y + 0.45 + 0.14 * @sin(wt * 3.8 + pk.pos.z);
+            const col: Rgb = switch (pk.kind) {
+                0 => .{ .r = 0.18, .g = 1.0, .b = 0.40 },
+                1 => .{ .r = 0.15, .g = 0.90, .b = 1.0 },
+                else => .{ .r = 0.85, .g = 0.25, .b = 1.0 },
+            };
+            emitDynBoxTex(cam, lights, .{ .x = pk.pos.x, .y = bob, .z = pk.pos.z }, .{ .x = 0.32, .y = 0.22, .z = 0.32 }, wt * 2.2, col, 0.0, 0.92, .crate_uac);
+        }
+
+        // 6. Glowing In-Flight Plasma Bolts, BFG Orbs & Imp Fireballs!
+        for (snap.projs) |pr| {
+            if (!pr.active) continue;
+            const sz: f32 = if (pr.kind == 2) 0.34 else if (pr.kind == 1) 0.11 else if (pr.kind == 4) 0.09 else 0.18;
+            const col: Rgb = switch (pr.kind) {
+                1 => .{ .r = 0.35, .g = 0.95, .b = 1.0 },
+                2 => .{ .r = 0.25, .g = 1.0, .b = 0.38 },
+                4 => .{ .r = 1.0, .g = 0.15, .b = 0.12 },
+                else => .{ .r = 1.0, .g = 0.65, .b = 0.18 },
+            };
+            emitDynBoxTex(cam, lights, pr.pos, .{ .x = sz, .y = sz, .z = sz }, wt * 9.0, col, 0.0, 1.0, if (pr.kind >= 3) .lava_flow else .reactor_core);
+        }
+
+        // 7. 3D Glowing Sparks & Explosion Embers!
+        for (snap.particles) |pt| {
+            if (!pt.active) continue;
+            const sz = pt.size * std.math.clamp(pt.life * 2.2, 0.2, 1.0);
+            emitDynBoxTex(cam, lights, pt.pos, .{ .x = sz, .y = sz, .z = sz }, wt * 14.0, pt.col, 0.0, 1.0, .white_emissive);
+        }
     }
 
-    // 3. Shootable Explosive Red UAC Fuel Barrels (octagonal silhouette via twin 45-deg boxes!)
-    for (snap.barrels) |b| {
-        if (!b.active) continue;
-        emitDynBoxTex(cam, lights, .{ .x = b.pos.x, .y = b.pos.y + 0.56, .z = b.pos.z }, .{ .x = 0.30, .y = 0.56, .z = 0.30 }, 0.0, .{ .r = 1.0, .g = 1.0, .b = 1.0 }, 0.75, 0.0, .barrel_red);
-        emitDynBoxTex(cam, lights, .{ .x = b.pos.x, .y = b.pos.y + 0.56, .z = b.pos.z }, .{ .x = 0.28, .y = 0.54, .z = 0.28 }, 0.785, .{ .r = 1.0, .g = 1.0, .b = 1.0 }, 0.75, 0.0, .barrel_red);
-    }
-
-    // 4. Glowing Pickups
-    for (snap.pickups) |pk| {
-        if (!pk.active) continue;
-        const bob = pk.pos.y + 0.45 + 0.14 * @sin(wt * 3.8 + pk.pos.z);
-        const col: Rgb = switch (pk.kind) {
-            0 => .{ .r = 0.18, .g = 1.0, .b = 0.40 },
-            1 => .{ .r = 0.15, .g = 0.90, .b = 1.0 },
-            else => .{ .r = 0.85, .g = 0.25, .b = 1.0 },
-        };
-        emitDynBoxTex(cam, lights, .{ .x = pk.pos.x, .y = bob, .z = pk.pos.z }, .{ .x = 0.32, .y = 0.22, .z = 0.32 }, wt * 2.2, col, 0.0, 0.92, .crate_uac);
-    }
-
-    // 5. Real id Software Doom 3 `.md5mesh` Monsters (automatic fallback to sculpted boxes if absent!)
-    for (snap.enemies) |e| {
+    // 5. Real id Software Doom 3 `.md5mesh` Monsters split 50/50 across Core 1 (even) and Core 2 (odd)!
+    for (snap.enemies, 0..) |e, ei| {
         if (!e.alive) continue;
+        if (parity == 1 and (ei & 1) != 0) continue;
+        if (parity == 2 and (ei & 1) == 0) continue;
         const m_idx: usize = switch (e.kind) {
             .trooper => 0,
             .imp => 1,
@@ -1886,7 +1919,7 @@ fn emitEnemiesAndProps(snap: *TlSnap) void {
             .pinky => .{ .r = 1.0, .g = 0.62, .b = 0.58 },
             .hellknight => .{ .r = 1.0, .g = 0.68, .b = 0.55 },
         };
-        if (emitMd5Monster(cam, lights, m_idx, e, m_tint)) continue;
+        if (emitMd5Monster(cam, lights, m_idx, e, m_tint, xv_buf)) continue;
 
         const by = e.pos.y;
         const c = @cos(e.yaw);
@@ -1951,33 +1984,14 @@ fn emitEnemiesAndProps(snap: *TlSnap) void {
         }
     }
 
-    // 6. Glowing In-Flight Plasma Bolts, BFG Orbs & Imp Fireballs!
-    for (snap.projs) |pr| {
-        if (!pr.active) continue;
-        const sz: f32 = if (pr.kind == 2) 0.34 else if (pr.kind == 1) 0.11 else if (pr.kind == 4) 0.09 else 0.18;
-        const col: Rgb = switch (pr.kind) {
-            1 => .{ .r = 0.35, .g = 0.95, .b = 1.0 },
-            2 => .{ .r = 0.25, .g = 1.0, .b = 0.38 },
-            4 => .{ .r = 1.0, .g = 0.15, .b = 0.12 },
-            else => .{ .r = 1.0, .g = 0.65, .b = 0.18 },
-        };
-        emitDynBoxTex(cam, lights, pr.pos, .{ .x = sz, .y = sz, .z = sz }, wt * 9.0, col, 0.0, 1.0, if (pr.kind >= 3) .lava_flow else .reactor_core);
-    }
-
-    // 7. 3D Glowing Sparks & Explosion Embers!
-    for (snap.particles) |pt| {
-        if (!pt.active) continue;
-        const sz = pt.size * std.math.clamp(pt.life * 2.2, 0.2, 1.0);
-        emitDynBoxTex(cam, lights, pt.pos, .{ .x = sz, .y = sz, .z = sz }, wt * 14.0, pt.col, 0.0, 1.0, .white_emissive);
-    }
-
-    // 8. Real id Software Doom 3 `.md5mesh` 1st-Person Viewmodel Weapons (with fallback if absent!)
+    // 8. Real id Software Doom 3 `.md5mesh` 1st-Person Viewmodel Weapons (emitted on Core 1 only!)
+    if (parity == 2) return;
     const bob_x = @sin(snap.walk_bob) * 0.018;
     const bob_y = @abs(@cos(snap.walk_bob)) * 0.016;
     const kick = snap.recoil * 0.09;
     const rise = snap.recoil * 0.032;
 
-    if (emitMd5Weapon(cam, 4 + @as(usize, snap.weapon), bob_x, bob_y, kick, rise, snap.muzzle_t, snap.weapon)) return;
+    if (emitMd5Weapon(cam, 4 + @as(usize, snap.weapon), bob_x, bob_y, kick, rise, snap.muzzle_t, snap.weapon, xv_buf)) return;
 
     if (snap.weapon == 0) {
         // [1] UAC COMBAT SHOTGUN: Twin dark-steel barrels + ribbed tactical pump + amber tritium sight!
@@ -2198,7 +2212,8 @@ fn stepSimulation(dt: f32, fwd: Vec3, bench_mode: bool) void {
 
     // Update Enemies + Target-Lock Crosshair Detection + Boss HP Tracking!
     g_target_locked = false;
-    for (&g_enemies) |*e| {
+    const ai_tick: u32 = @intFromFloat(g_world_time * 60.0);
+    for (&g_enemies, 0..) |*e, ei| {
         if (!e.alive) continue;
         if (e.kind == .hellknight) {
             g_boss_alive = true;
@@ -2213,22 +2228,25 @@ fn stepSimulation(dt: f32, fwd: Vec3, bench_mode: bool) void {
         const edist = @sqrt(@max(to_e.lenSq(), 0.1));
         if (edist < 26.0 and to_e.scale(1.0 / edist).dot(fwd) > 0.965) g_target_locked = true;
 
-        if (dist2 < 620.0) {
+        if (dist2 < 360.0) {
             const dist = @sqrt(@max(dist2, 0.1));
             e.yaw = std.math.atan2(dx, dz);
-            if (!bench_mode) {
+            // Round-robin heavy .proc wall collision across 4 frames (4x lower Core 0 peak, eliminates p99 spikes!)
+            const do_move = !bench_mode and dist < 16.0 and (!g_has_proc_map or ((ai_tick +% @as(u32, @intCast(ei))) & 3) == 0);
+            const move_dt: f32 = if (g_has_proc_map) dt * 4.0 else dt;
+            if (do_move) {
                 if (e.kind == .pinky) {
                     // Cyber-Pinky sprints aggressively into melee bite range!
                     if (dist > 1.55) {
-                        const nx = e.pos.x + (dx / dist) * 4.4 * dt;
-                        const nz = e.pos.z + (dz / dist) * 4.4 * dt;
+                        const nx = e.pos.x + (dx / dist) * 4.4 * move_dt;
+                        const nz = e.pos.z + (dz / dist) * 4.4 * move_dt;
                         if (canStandAt(nx, nz)) {
                             e.pos.x = nx;
                             e.pos.z = nz;
-                            e.anim_t += dt * 1.4;
+                            e.anim_t += move_dt * 1.4;
                         }
                     } else {
-                        e.attack_cd -= dt;
+                        e.attack_cd -= move_dt;
                         if (e.attack_cd <= 0.0) {
                             e.attack_cd = 0.85;
                             g_hp = @max(0.0, g_hp - 15.0);
@@ -2243,13 +2261,13 @@ fn stepSimulation(dt: f32, fwd: Vec3, bench_mode: bool) void {
                     const sx = -dz / dist;
                     const sz = dx / dist;
                     const weave: f32 = if (e.kind == .imp) @sin(g_world_time * 2.2 + e.pos.z) * 1.4 * e.strafe_dir else 0.0;
-                    const step_x = ((if (dist > 3.4) (dx / dist) * spd else 0.0) + sx * weave) * dt;
-                    const step_z = ((if (dist > 3.4) (dz / dist) * spd else 0.0) + sz * weave) * dt;
-                    if (canStandAt(e.pos.x + step_x, e.pos.z)) {
+                    const step_x = ((if (dist > 3.4) (dx / dist) * spd else 0.0) + sx * weave) * move_dt;
+                    const step_z = ((if (dist > 3.4) (dz / dist) * spd else 0.0) + sz * weave) * move_dt;
+                    if (canStandAt(e.pos.x + step_x, e.pos.z + step_z)) {
                         e.pos.x += step_x;
-                        e.anim_t += dt;
+                        e.pos.z += step_z;
+                        e.anim_t += move_dt;
                     }
-                    if (canStandAt(e.pos.x, e.pos.z + step_z)) e.pos.z += step_z;
                 }
             }
             if (e.kind != .pinky) {
@@ -2568,10 +2586,14 @@ fn svcStepAndSnap(
     weapon_req: i32,
     buf_idx: u32,
 ) callconv(.c) u32 {
-    const bench_mode = (bench_mode_u != 0);
-    if (bench_mode) {
+    const mode_code = bench_mode_u & 0xFF;
+    g_c2_active = (bench_mode_u & (1 << 14)) != 0;
+    const bench_mode = (mode_code == 1);
+    const playbench_mode = (mode_code >= 2);
+    const req_lvl: u8 = @intCast((bench_mode_u >> 8) & 0x1F);
+    if (bench_mode or playbench_mode) {
         if (g_in_menu) {
-            startLevel(2); // Benchmark on real Mars City 2 Invasion (104 areas, 58 real .map monsters + .md5mesh!)
+            startLevel(if (playbench_mode) req_lvl else 2);
         }
     } else if (g_in_menu) {
         g_world_time += dt;
@@ -2655,6 +2677,86 @@ fn svcStepAndSnap(
         if (@sin(g_world_time * 5.0) > 0.85) {
             const sf = Vec3{ .x = @sin(g_yaw), .y = @sin(g_pitch), .z = @cos(g_yaw) };
             firePlayerWeapon(sf);
+        }
+    } else if (playbench_mode) {
+        // 100% REAL GAMEPLAY AUTO-PLAYER BOT:
+        // Uses real wall/floor collision (`canStandAt` + `findFloorY`), live enemy chase/strafe/attack AI,
+        // real weapon cycling across all 3 `.md5mesh` weapons (Shotgun / Plasma Rifle / BFG-9000),
+        // real barrel detonations, real player damage, real footsteps, and full 44.1 kHz HDMI audio!
+        g_flashlight_on = true;
+        var best_idx: ?usize = null;
+        var best_d2: f32 = 1e30;
+        for (g_enemies, 0..) |e, ei| {
+            if (!e.alive) continue;
+            const dx = e.pos.x - g_px;
+            const dy = (e.pos.y + 1.1) - g_py;
+            const dz = e.pos.z - g_pz;
+            const d2 = dx * dx + dy * dy + dz * dz;
+            if (d2 < best_d2) {
+                best_d2 = d2;
+                best_idx = ei;
+            }
+        }
+        var bot_f: f32 = 0.85;
+        const bot_s: f32 = @sin(g_world_time * 1.9) * 0.65;
+        var bot_fire = false;
+        if (best_idx) |ei| {
+            const e = g_enemies[ei];
+            const dx = e.pos.x - g_px;
+            const dy = (e.pos.y + 1.15) - g_py;
+            const dz = e.pos.z - g_pz;
+            const dist = @sqrt(@max(best_d2, 0.01));
+            const target_yaw = std.math.atan2(dx, dz);
+            var ydiff = target_yaw - g_yaw;
+            while (ydiff > std.math.pi) ydiff -= 6.283185;
+            while (ydiff < -std.math.pi) ydiff += 6.283185;
+            g_yaw += std.math.clamp(ydiff, -4.2 * dt, 4.2 * dt);
+            const target_pitch = std.math.clamp(std.math.atan2(dy, @sqrt(@max(dx * dx + dz * dz, 0.01))), -0.45, 0.45);
+            g_pitch += std.math.clamp(target_pitch - g_pitch, -2.5 * dt, 2.5 * dt);
+            // Cycle all 3 real .md5mesh weapons realistically based on range & time!
+            const phase: u32 = @as(u32, @intFromFloat(g_world_time * 0.45)) % 3;
+            g_weapon = if (dist < 6.5) 0 else if (phase == 2) 2 else 1;
+            bot_f = if (dist > 6.0) 1.0 else if (dist < 3.2) -0.5 else 0.25;
+            if (@abs(ydiff) < 0.28 and dist < 24.0) bot_fire = true;
+        } else {
+            // Peaceful arrival map (e.g. Mars City 1 Hangar): explore corridor & inspect area!
+            g_yaw += @sin(g_world_time * 0.7) * 0.85 * dt;
+            g_pitch = @sin(g_world_time * 0.5) * 0.08;
+            g_weapon = @intCast(@as(u32, @intFromFloat(g_world_time * 0.4)) % 3);
+        }
+
+        const spd: f32 = 6.2 * dt;
+        const sy = @sin(g_yaw);
+        const cy = @cos(g_yaw);
+        const dx = (sy * bot_f + cy * bot_s) * spd;
+        const dz = (cy * bot_f - sy * bot_s) * spd;
+        const moved_x = canStandAt(g_px + dx, g_pz);
+        const moved_z = canStandAt(g_px, g_pz + dz);
+        if (moved_x) g_px += dx;
+        if (moved_z) g_pz += dz;
+        // If blocked by a corridor wall, steer smoothly around the obstacle!
+        if (!moved_x and !moved_z) g_yaw += 2.2 * dt;
+        if (g_has_proc_map) {
+            g_cur_area = findAreaAt(g_px, g_feet_y + 0.8, g_pz);
+            if (findFloorY(g_cur_area, g_px, g_feet_y + 0.75, g_pz)) |fy| {
+                if (fy >= g_feet_y - 0.12) {
+                    g_feet_y = fy;
+                    g_vel_y = 0.0;
+                } else {
+                    g_vel_y -= 14.0 * dt;
+                    g_feet_y = @max(fy, g_feet_y + g_vel_y * dt);
+                }
+            }
+            g_py = g_feet_y + 1.55;
+        }
+        g_walk_bob += dt * 10.5;
+        const step_sign = @sin(g_walk_bob) >= 0.0;
+        if (step_sign != g_prev_step_sign) {
+            g_prev_step_sign = step_sign;
+            g_sfx.trigger(8);
+        }
+        if (bot_fire) {
+            firePlayerWeapon(.{ .x = sy * @cos(g_pitch), .y = @sin(g_pitch), .z = cy * @cos(g_pitch) });
         }
     } else {
         if ((action_flags & 16) != 0) {
@@ -2759,7 +2861,7 @@ fn svcStepAndSnap(
     g_tl_snap.world_time = g_world_time;
 
     const hp_u: u32 = @intFromFloat(std.math.clamp(g_hp, 0.0, 100.0));
-    return hp_u | (@as(u32, g_weapon) << 8) | (@as(u32, @intFromBool(g_muzzle_t > 0.0)) << 10) | (@as(u32, @intFromBool(g_damage_flash > 0.1)) << 11) | (@as(u32, @intFromBool(g_boom_t > 0.15)) << 12);
+    return hp_u | (@as(u32, g_weapon) << 8) | (@as(u32, @intFromBool(g_muzzle_t > 0.0)) << 10) | (@as(u32, @intFromBool(g_damage_flash > 0.1)) << 11) | (@as(u32, @intFromBool(g_boom_t > 0.15)) << 12) | (@as(u32, @min(g_kills, 255)) << 16);
 }
 
 fn svcBuildFrame() callconv(.c) u32 {
@@ -2769,13 +2871,53 @@ fn svcBuildFrame() callconv(.c) u32 {
         return g_tl_snap.cam.tri_cnt;
     }
     const lights = g_tl_snap.lights[0..g_tl_snap.num_lights];
+    const parity: u2 = if (g_c2_active) 1 else 0;
     if (g_has_proc_map) {
-        emitProcMap(&g_tl_snap.cam, lights, g_tl_snap.cur_area);
+        emitProcMapSlice(&g_tl_snap.cam, lights, g_tl_snap.cur_area, parity);
     } else {
-        for (g_quads[0..g_num_quads]) |*q| emitWorldQuad(&g_tl_snap.cam, lights, q);
+        for (g_quads[0..g_num_quads], 0..) |*q, qi| {
+            if (parity == 1 and (qi & 1) != 0) continue;
+            emitWorldQuad(&g_tl_snap.cam, lights, q);
+        }
     }
-    emitEnemiesAndProps(&g_tl_snap);
+    emitEnemiesAndPropsSlice(&g_tl_snap, &g_tl_snap.cam, parity, &g_md5_xv_c1);
     return g_tl_snap.cam.tri_cnt;
+}
+
+/// Core 2 Priority-3 Idle-Time Parallel Geometry Worker (preempted in ~2 us by Core 2 250 Hz HDMI audio!)
+fn svcBuildFrameC2() callconv(.c) u32 {
+    g_c2_tris = 0;
+    if (g_tl_snap.in_menu or !g_c2_active) return 0;
+    var c2_cam = g_tl_snap.cam;
+    c2_cam.vdst = @ptrCast(&g_c2_vtx[0]);
+    c2_cam.tri_cnt = 0;
+    c2_cam.max_tris = MAX_C2_TRIS;
+    const lights = g_tl_snap.lights[0..g_tl_snap.num_lights];
+    if (g_has_proc_map) {
+        emitProcMapSlice(&c2_cam, lights, g_tl_snap.cur_area, 2);
+    } else {
+        for (g_quads[0..g_num_quads], 0..) |*q, qi| {
+            if ((qi & 1) == 0) continue;
+            emitWorldQuad(&c2_cam, lights, q);
+        }
+    }
+    emitEnemiesAndPropsSlice(&g_tl_snap, &c2_cam, 2, &g_md5_xv_c2);
+    g_c2_tris = c2_cam.tri_cnt;
+    return c2_cam.tri_cnt;
+}
+
+/// Lock-free Core 0 merge of Core 2's odd-slice vertices right behind Core 1's even-slice vertices!
+fn svcMergeC2(c1_tris: u32) callconv(.c) u32 {
+    const c2_t = g_c2_tris;
+    if (c2_t == 0) return c1_tris;
+    const avail = g_tl_snap.cam.max_tris -| c1_tris;
+    const take = @min(c2_t, avail);
+    const dst = g_tl_snap.cam.vdst + @as(usize, c1_tris) * 3;
+    const n_verts: usize = @as(usize, take) * 3;
+    for (0..n_verts) |i| {
+        dst[i] = g_c2_vtx[i];
+    }
+    return c1_tris + take;
 }
 
 inline fn blendPixel(dst: u32, sr: u32, sg: u32, sb: u32, a: u32) u32 {
@@ -3002,6 +3144,8 @@ export const service_api: abi.Doom3 linksection(".service_api") = .{
     .init = svcInit,
     .step_and_snap = svcStepAndSnap,
     .build_frame = svcBuildFrame,
+    .build_frame_c2 = svcBuildFrameC2,
+    .merge_c2 = svcMergeC2,
     .draw_hud = svcDrawHud,
     .pump_audio = svcPumpAudio,
 };

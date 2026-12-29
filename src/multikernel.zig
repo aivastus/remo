@@ -629,17 +629,33 @@ pub fn core3ImmortalDebuggerMain(_: usize) callconv(.c) void {
 
         // Core 3 Independent Network Guard: even if Core 0 or a Core 1 app worker starves `lan9514-rx`,
         // Core 3 autonomously terminates runaway unprotected Core 1 workers after 4s so SSH/hotload NEVER jams!
+        // If `lan9514-rx` stays dead across 3 consecutive 4s windows (12s total, e.g. stack corruption),
+        // halt Core 3 so PL2 stops renewing the BCM2836 hardware watchdog and auto-reboots back onto Ethernet!
         const now_ms = nowMs32();
         {
             const net_mod = @import("net.zig");
             const usb_eth = @import("usb_eth.zig");
+            const S = struct {
+                var prev_rx_ms: u32 = 0;
+                var dead_strikes: u32 = 0;
+            };
             if (@atomicLoad(u32, &net_mod.net_online, .acquire) != 0 and @atomicLoad(u32, &usb_eth.lan_rx_online, .acquire) != 0) {
                 const last_rx = @atomicLoad(u32, &usb_eth.last_rx_worker_ms, .acquire);
-                if (last_rx != 0 and (now_ms -% last_rx) > 4_000) {
+                if (last_rx != S.prev_rx_ms) {
+                    S.prev_rx_ms = last_rx;
+                    S.dead_strikes = 0;
+                } else if (last_rx != 0 and (now_ms -% last_rx) > 4_000) {
+                    S.dead_strikes += 1;
                     @atomicStore(u32, &usb_eth.last_rx_worker_ms, now_ms, .release);
+                    S.prev_rx_ms = now_ms;
                     const killed = @import("sched.zig").killUnprotectedOnCore(1);
                     if (killed > 0) {
                         log_mod.logFmt("[OS-3 NET-GUARD] Core 1 lan9514-rx starved >4s -> terminated {d} runaway worker(s)!", .{killed});
+                    }
+                    if (S.dead_strikes >= 3) {
+                        @atomicStore(u32, &rescue_active, 1, .release);
+                        hw.uartPuts("[OS-3 NET-GUARD] Core 1 lan9514-rx dead >12s; halting for hardware watchdog auto-reboot.\n");
+                        while (true) asm volatile ("wfe");
                     }
                 }
             }

@@ -312,6 +312,23 @@ pub fn execute(cmdline: []const u8, ctx: *const ShellCtx, out: []u8) ShellResult
             d3.req_width = 1280;
             d3.req_height = 720;
         }
+        d3.req_level = 2;
+        if (std.mem.indexOf(u8, rest, "lvl=")) |pos| {
+            var idx: u32 = 0;
+            for (rest[pos + 4 ..]) |ch| {
+                if (ch < '0' or ch > '9') break;
+                idx = idx * 10 + (ch - '0');
+            }
+            if (idx <= 27) d3.req_level = @intCast(idx);
+        }
+        if (std.mem.indexOf(u8, rest, "playbench") != null) {
+            const is_vsync = (std.mem.indexOf(u8, rest, "vsync") != null);
+            d3.req_mode = if (is_vsync) .playbench_vsync else .playbench;
+            const s = std.fmt.bufPrint(out, "Launching DOOM 3 REAL-GAMEPLAY timedemo benchmark ({d}x{d}->4K HVS, lvl={d}, vsync={d}, full AI+physics+weapons+HUD+audio)!\n", .{
+                d3.req_width, d3.req_height, d3.req_level, @intFromBool(is_vsync),
+            }) catch out[0..0];
+            return .{ .text = s, .effect = .{ .set_app = 13 } };
+        }
         if (std.mem.indexOf(u8, rest, "bench") != null) {
             d3.req_mode = .bench;
             const s = std.fmt.bufPrint(out, "Launching REMOX: MARS HELL (Doom 3 12-QPU Hardware 3D) UNCAPPED 600-frame benchmark ({d}x{d}->4K HVS, mt_qpu={d})!\n", .{

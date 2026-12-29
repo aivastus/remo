@@ -178,6 +178,8 @@ pub const Doom3 = extern struct {
     init: *const fn (*const Doom3Host, u32, u32, u32, u32) callconv(.c) u32,
     step_and_snap: *const fn (f32, u32, f32, f32, f32, f32, u32, u32, i32, u32) callconv(.c) u32,
     build_frame: *const fn () callconv(.c) u32,
+    build_frame_c2: *const fn () callconv(.c) u32,
+    merge_c2: *const fn (u32) callconv(.c) u32,
     draw_hud: *const fn ([*]u32, u32, u32, u32, u32, u32, u32) callconv(.c) void,
     pump_audio: *const fn () callconv(.c) void,
 };

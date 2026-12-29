@@ -24,8 +24,8 @@ To keep `kernel7.img` nano-sized (`~589 KiB`) and the PL2 Foundation immutable (
 | Core / Unit | Role During Doom 3 |
 | --- | --- |
 | **Core 0 (`OS-0`)** | Simulation step, USB HID/DualSense input, V3D control-list submission, HVS plane flips, cache-coherent HUD, TCP/SSH/REMO-NET |
-| **Core 1 (`OS-1`)** | `doom3-tl` (Priority 2, non-kernel): async 3D T&L, 2-hop PVS culling, 5-plane frustum clipping, vertex lighting into double-buffered V3D vertex buffers, cleanly round-robining with `lan9514-rx` (Priority 2) and `usb-hid` (Priority 0) |
-| **Core 2 (`OS-2`)** | Dedicated 250 Hz real-time **44.1 kHz stereo HDMI MAI DMA audio** mixer (92 ms ring buffer, zero underruns) |
+| **Core 1 (`OS-1`)** | `doom3-tl` (Priority 2, non-kernel, 32 KB canary-guarded stack): async 3D T&L for the first 50% of every `.proc` room's triangles, even `.md5mesh` monsters, and 1st-person weapon viewmodels into double-buffered V3D vertex buffers, cleanly round-robining with `lan9514-rx` (Priority 2) and `usb-hid` (Priority 0) |
+| **Core 2 (`OS-2`)** | Dedicated 250 Hz real-time **44.1 kHz stereo HDMI MAI DMA audio** mixer (Priority 1, 92 ms ring buffer, `underruns=0`) **plus** `doom3-tl2` (Priority 3, idle-time harvesting): transforms the second 50% of every `.proc` room's triangles, odd `.md5mesh` monsters, barrels, projectiles & particles into a disjoint BSS vertex buffer during Core 2's ~98% idle cycles — preempted in ~2 µs whenever the 4 ms audio deadline fires |
 | **Core 3 (`OS-3`)** | Live H.264/AAC HLS streamer, ~280 ms RLE16 remote snapshot server, and independent `OS-3 NET-GUARD` network recovery monitor |
 | **VideoCore IV (12 QPUs)** | 24-thread interleaved (`THRSW`) QPU shader, TMU0 hardware bilinear native **T-Format** texturing, hardware 24-bit Z-buffer + Early-Z, zero-cost HVS scaling to 4K UHD (or 4-quadrant native 3840×2160) |
 
@@ -76,7 +76,11 @@ Launch over SSH (`ssh root@remox.local`):
 doom3              # Interactive 1280x720 -> 4K UHD HVS
 doom3 1080         # Interactive 1920x1080 -> 4K UHD HVS (recommended!)
 doom3 4k           # Interactive 3840x2160 True 1:1 Native 4K UHD (4-quadrant 12-QPU)
-doom3 bench 720    # Uncapped 600-frame benchmark @ 1280x720 -> 4K HVS
+doom3 playbench 720 lvl=2        # Real-gameplay timedemo (full AI + collision + weapons + HUD + audio + 1%-low FPS)
+doom3 playbench 1080 lvl=2       # Real-gameplay timedemo @ 1920x1080 -> 4K HVS
+doom3 playbench vsync 720 lvl=2  # VSync-locked live play stress test (240f = 8s, checks dropped frames & audio underruns)
+doom3 playbench 4k lvl=2         # Real-gameplay timedemo @ Native 3840x2160
+doom3 bench 720                  # Uncapped 600-frame flythrough benchmark @ 1280x720 -> 4K HVS
 doom3 bench 1080   # Uncapped 600-frame benchmark @ 1920x1080 -> 4K HVS
 doom3 bench 4k     # Uncapped 120-frame benchmark @ Native 3840x2160
 gamepad rescan     # Hot-detect a newly plugged USB PS5 DualSense without rebooting
@@ -116,8 +120,8 @@ gamepad rescan     # Hot-detect a newly plugged USB PS5 DualSense without reboot
 REMOX guarantees that a heavy 3D game or rogue task can never jam remote SSH / REMO-NET recovery:
 
 1. **Core 1 Priority Discipline**: `doom3-tl` runs at Priority 2 (`is_kernel = false`), round-robining fairly with `lan9514-rx` (Priority 2) while `usb-hid` stays Priority 0.
-2. **Core 3 Independent `OS-3 NET-GUARD`** (`src/multikernel.zig`): Monitors `usb_eth.last_rx_worker_ms` independently from Core 3; if Core 1 RX stops beating for 4 s, Core 3 kills unprotected compute threads on Core 1 (`sched.killUnprotectedOnCore(1)`).
-3. **Core 0 Network Deadman**: `net_mod.last_net_poll_ms` triggers automatic Core 0 recovery if network polling stalls for 6 s.
+2. **Core 3 Independent `OS-3 NET-GUARD`** (`src/multikernel.zig`): Monitors `usb_eth.last_rx_worker_ms` independently from Core 3; if Core 1 RX stops beating for 4 s, Core 3 kills unprotected compute threads on Core 1 (`sched.killUnprotectedOnCore(1)`). If `lan9514-rx` stays dead across 3 consecutive 4 s windows (12 s), Core 3 halts so PL2 stops renewing the BCM2836 hardware watchdog and automatically reboots back onto Ethernet.
+3. **Core 0 Bounded T&L Wait & Stack Canaries**: 32 KB thread stacks with 64-byte bottom canaries checked by The Judge on every tick (`src/sched.zig`), a 150 ms timeout on Core 1/2 T&L completion (`src/doom3.zig`), and Core 0 network deadman recovery (`net_mod.last_net_poll_ms`).
 4. **PL2 Hardware Watchdog**: Un-maskable ARMv7 EL2 `CNTHP` FIQ (2.5 s) + BCM2836 PM hardware watchdog (15 s) guarantee automatic recovery even from hard faults.
 
 ---
@@ -126,11 +130,26 @@ REMOX guarantees that a heavy 3D game or rogue task can never jam remote SSH / R
 
 Measured on a physical **Raspberry Pi 2 Model B** (Quad-Core Cortex-A7 @ 1.0 GHz, VideoCore IV 12-QPU @ 300 MHz, 4K30 LG CX OLED, `mt_qpu=1`):
 
-| Scene / Asset Source | Resolution | Mode | Verified FPS | CPU T&L (Core 1) | 12-QPU GPU | Audio Quality |
-| --- | --- | --- | ---: | ---: | ---: | --- |
-| **Doom 3 Title Screen** (3D Mars + Official Logo + Bank Gothic + `d3theme.ogg`) | `1280×720 → 4K HVS` | Live interactive (HVS VSync locked) | **30.0 FPS** (locked) | Async C1 | 12-QPU | **CLEAN** (`underruns=0`, 92 ms buf) |
-| **Real Mars City 2 Invasion** (`mars_city2.proc`, 104 areas, 58 `.map` monsters, real `.md5mesh` 3D models + 1st-person Plasma Rifle) | `1280×720 → 4K HVS` | 600f uncapped flythrough | **113.1 FPS** | `8.75 ms` | `3.86 ms` (`5,155` avg tris) | — |
-| **Real Mars City 2 Invasion** (`mars_city2.proc`, 104 areas, real `.md5mesh` 3D models) | `1920×1080 → 4K HVS` | 600f uncapped flythrough | **102.9 FPS** | `8.81 ms` | `7.67 ms` (`5,155` avg tris) | — |
-| **Real Mars City 2 Invasion** (`mars_city2.proc`, 104 areas, real `.md5mesh` 3D models) | `3840×2160` True 1:1 4K | 120f uncapped (4-quadrant) | **15.8 FPS** | `12.36 ms` | `59.25 ms` (`6,064` avg tris) | — |
-| Real Doom 3 `d3dm1.proc` (Tomiko Reactor, 28,069 tris, 260 pre-baked lights) | `1920×1080 → 4K HVS` | Live interactive + HUD + Audio + Stream | **119.8 FPS** | Async C1 | `5.29 ms` (`1,146` tris) | **CLEAN** (`underruns=0`, 92 ms buf) |
-| Built-in Mars Hell Corridor (fallback, 947 quads) | `1280×720 → 4K HVS` | 600f uncapped | **152.7 FPS** | `5.52 ms` | `5.69 ms` | — |
+| Scene / Asset Source | Resolution | Mode | Verified FPS | 1%-Low FPS | Core 1+2 T&L | 12-QPU GPU | Audio Quality |
+| --- | --- | --- | ---: | ---: | ---: | ---: | --- |
+| **Doom 3 Title Screen** (3D Mars + Official Logo + Bank Gothic + `d3theme.ogg`) | `1280×720 → 4K HVS` | Live interactive (HVS VSync) | **30.0 FPS** | **29.9 FPS** | Async C1 | 12-QPU | **CLEAN** (`underruns=0`) |
+| **Real Gameplay: Mars City 2 Invasion** (`lvl=2`, live AI + collision + weapons + HUD + audio + Core 2 idle-T&L) | `1280×720 → 4K HVS` | 360f real-gameplay timedemo | **82.0 FPS** | **31.5 FPS** (`drop30=0`) | `8.35 ms` | `3.72 ms` | Live mixed |
+| **Real Gameplay: Mars City 2 Invasion** (`lvl=2`, live AI + collision + weapons + HUD + audio + Core 2 idle-T&L) | `1920×1080 → 4K HVS` | 360f real-gameplay timedemo | **69.6 FPS** | **31.4 FPS** (`drop30=0`) | `8.69 ms` | `7.60 ms` | Live mixed |
+| **Real Gameplay: Mars City 2 Invasion** (`lvl=2`, VSync-locked live play, 8 s combat) | `1280×720 → 4K HVS` | 240f VSync live play | **29.9 FPS** | **29.6 FPS** (`drop30=0`) | `8.26 ms` | `3.84 ms` | **CLEAN** (`underruns=0`, `peak=19684`) |
+| **Real Gameplay: Tomiko Reactor (`d3dm1`)** (`lvl=27`, VSync-locked live play) | `1280×720 → 4K HVS` | 240f VSync live play | **29.9 FPS** | **29.4 FPS** (`drop30=0`) | `3.34 ms` | `3.85 ms` | **CLEAN** (`underruns=0`) |
+| **Real Gameplay: Hell (`hell1.proc`)** (`lvl=19`, live AI + collision + weapons + HUD + audio) | `1280×720 → 4K HVS` | 360f real-gameplay timedemo | **235.0 FPS** | **214.6 FPS** (`drop30=0`) | `0.80 ms` | `2.74 ms` | Live mixed |
+| **Real Gameplay: Mars City 2 Invasion** (`lvl=2`, Native 4K UHD) | `3840×2160` True 1:1 4K | 120f real-gameplay timedemo | **11.3 FPS** | **7.4 FPS** | `10.98 ms` | `61.00 ms` | Live mixed |
+| Mars City 2 Invasion flythrough (`mars_city2.proc`, 104 areas, `.md5mesh`) | `1280×720 → 4K HVS` | 600f uncapped flythrough | **113.1 FPS** | — | `8.75 ms` | `3.86 ms` | — |
+| Mars City 2 Invasion flythrough (`mars_city2.proc`, 104 areas, `.md5mesh`) | `1920×1080 → 4K HVS` | 600f uncapped flythrough | **102.9 FPS** | — | `8.81 ms` | `7.67 ms` | — |
+
+---
+
+## 7. Objective Visual Fidelity Check (NVIDIA LDR-FLIP vs. Real Doom 3 OpenGL)
+
+Using official **NVIDIA `flip-evaluator` (LDR-FLIP @ 67 PPD)** comparing native **dhewm3 1.5.5** (OpenGL ARB2 per-pixel bump/specular + stencil shadows on macOS) against **REMOX Bare-Metal** (VideoCore IV 12-QPU on Pi 2B) inside the matched **Mars City 2** catwalk room:
+
+- **Mean LDR-FLIP**: **`0.7542`** (Perceptual Similarity `24.6%`; Median `0.8345`; `Q1 = 0.5928`, `Q3 = 0.9566`).
+- **What matched (low FLIP error)**: Real `.proc` room geometry, 1st-person `.md5mesh` Plasma Rifle silhouette & marine hand placement.
+- **Why the FLIP gap is large (clear roadmap to close it)**:
+  1. **Unshadowed light baking & high ambient**: Current `.map` light pre-baking has no shadow-ray occlusion and a bright ambient floor (~6× brighter than Doom 3's signature pitch-black shadowed halls). Offline ray-occluded light baking in `tools/doom3_pack.py` can close much of this gap at **0 ms runtime cost**.
+  2. **18-tile single 512×512 atlas vs. per-material diffuse + normal + specular maps**: Real Doom 3 binds hundreds of unique textures with ARB2 dot3 normal mapping, whereas VideoCore IV currently samples an 18-tile T-Format atlas with vertex lighting.

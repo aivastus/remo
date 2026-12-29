@@ -20,7 +20,7 @@ const rt = @import("rt_partition.zig");
 const posix_shm = @import("posix_shm.zig");
 
 pub const MAX_PROCS: usize = 16;
-const STACK_SIZE: usize = 16384; // 16 KB stack per process
+const STACK_SIZE: usize = 32768; // 32 KB stack per process (+ 64-byte bottom guard canary!)
 
 pub const ProcState = enum(u8) {
     unused = 0,
@@ -400,6 +400,9 @@ pub fn exitCurrentProcess(code: i32) noreturn {
 ///   [sp + 272..327] r0..r12,lr  (14 words: r0 = arg, lr_svc = procExitTrampoline)
 ///   [sp + 328..335] pc, cpsr    (2 words: 0x53 = SVC kernel, 0x50 = isolated USR mode!)
 fn craftInitialStackEx(slot: usize, entry_addr: usize, arg: usize, is_user: bool, sp_usr: usize, lr_usr: usize) usize {
+    // Stamp 64-byte stack-overflow canary at the bottom of every thread's stack!
+    const canary: [*]u32 = @ptrCast(@alignCast(&proc_stacks[slot][0]));
+    for (0..16) |ci| canary[ci] = 0xDEAD_BEEF ^ @as(u32, @intCast(slot));
     const top = (@intFromPtr(&proc_stacks[slot][0]) + STACK_SIZE) & ~@as(usize, 7);
     const frame_words: usize = 84; // 336 bytes (8-byte aligned!)
     const sp = top - frame_words * 4;
@@ -864,6 +867,16 @@ fn accountBlinkLocked(cid: u32, now_us: u64) u64 {
 
     const cur_slot = cs.cur_slot;
     const is_idle = (cur_slot >= 1 and cur_slot <= 3);
+    if (!is_idle and cur_slot < MAX_PROCS) {
+        const p = &procs[cur_slot];
+        if (!p.is_kernel) {
+            const canary: [*]const u32 = @ptrCast(@alignCast(&proc_stacks[cur_slot][0]));
+            if (canary[0] != (0xDEAD_BEEF ^ @as(u32, @intCast(cur_slot)))) {
+                p.state = .zombie;
+                sec_faults_blocked +%= 1;
+            }
+        }
+    }
     if (!is_idle) {
         cs.win_busy_us +%= dt_us;
     }
