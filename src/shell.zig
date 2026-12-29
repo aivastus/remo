@@ -300,6 +300,12 @@ pub fn execute(cmdline: []const u8, ctx: *const ShellCtx, out: []u8) ShellResult
         d3.req_width = 1280;
         d3.req_height = 720;
         d3.req_mt_qpu = (std.mem.indexOf(u8, rest, "st") == null);
+        if (std.mem.indexOf(u8, rest, "demo") != null) {
+            d3.req_mode = .demo;
+            d3.req_skip_intro = true;
+            const s = std.fmt.bufPrint(out, "Launching DOOM 3 LIVE TWO-ACT GAMEPLAY DEMO (1280x720->1080p60: Mars City Hangar + Tomiko Reactor Combat)!\n", .{}) catch out[0..0];
+            return .{ .text = s, .effect = .{ .set_app = 13 } };
+        }
         if (std.mem.indexOf(u8, rest, "intro") != null and !d3.req_skip_intro) {
             const is_b = (std.mem.indexOf(u8, rest, "bench") != null);
             d3.req_mode = if (is_b) .intro_bench else .intro;

@@ -205,6 +205,8 @@ var g_cooper_talked: bool = false;
 var g_cooper_sub_t: f32 = 0.0;
 var g_prev_fire_btn: bool = false;
 var g_show_telemetry: bool = false;
+var g_demo_t: f32 = 0.0;
+var g_demo_act: u8 = 0;
 var g_cur_area: u32 = 0;
 var g_feet_y: f32 = 0.0;
 var g_vel_y: f32 = 0.0;
@@ -2139,8 +2141,9 @@ fn emitEnemiesAndPropsSlice(snap: *const TlSnap, cam: *CamCtx, parity: u2, xv_bu
         }
     }
 
-    // 7b. Friendly UAC NPCs (Officer R. Cooper in Mars City Hangar!) using real id Software `.md5mesh`!
+    // 7b. Friendly UAC NPCs (Officer R. Cooper in Mars City Hangar!) using real id Software `security.md5mesh`!
     if (parity == 0 or parity == 1) {
+        const sec_model: usize = if (g_md5_recs.len > 7) 7 else 0;
         for (snap.npcs) |np| {
             if (!np.active) continue;
             const fake_e = Enemy{
@@ -2150,8 +2153,8 @@ fn emitEnemiesAndPropsSlice(snap: *const TlSnap, cam: *CamCtx, parity: u2, xv_bu
                 .yaw = np.yaw,
                 .anim_t = 0.0,
             };
-            const sec_tint: Rgb = .{ .r = 0.54, .g = 0.58, .b = 0.64 };
-            _ = emitMd5Monster(cam, lights, 0, fake_e, sec_tint, xv_buf);
+            const sec_tint: Rgb = .{ .r = 0.72, .g = 0.76, .b = 0.80 };
+            _ = emitMd5Monster(cam, lights, sec_model, fake_e, sec_tint, xv_buf);
         }
     }
 
@@ -2791,6 +2794,8 @@ fn svcInit(callbacks: *const abi.Doom3Host, w: u32, h: u32, native_4k: u32, use_
     g_briefing_active = false;
     g_briefing_t = 0.0;
     g_show_telemetry = false;
+    g_demo_t = 0.0;
+    g_demo_act = 0;
     resetGameplay();
     return @intCast(g_num_quads);
 }
@@ -2917,11 +2922,25 @@ fn svcStepAndSnap(
     const bench_mode = (mode_code == 1);
     const playbench_mode = (mode_code == 2 or mode_code == 3);
     const cam_mode = (mode_code == 4);
+    const demo_mode = (mode_code == 5);
     const req_lvl: u8 = @intCast((bench_mode_u >> 8) & 0x1F);
     g_show_telemetry = (bench_mode or playbench_mode);
     if (cam_mode) {
         g_in_menu = false;
         g_briefing_active = false;
+    } else if (demo_mode) {
+        g_in_menu = false;
+        g_briefing_active = false;
+        if (g_demo_act == 0) {
+            // Act 1: Mars City Hangar Arrival (Photoreal D3M5 + Officer R. Cooper interaction!)
+            g_demo_act = 1;
+            g_demo_t = 0.0;
+            startLevel(0);
+            g_px = 1267.0 * 0.025;
+            g_pz = -1501.0 * 0.025;
+            g_yaw = (std.math.pi * 0.5) - 165.0 * (std.math.pi / 180.0);
+            g_pitch = 0.02;
+        }
     } else if (bench_mode or playbench_mode) {
         if (g_in_menu) {
             g_briefing_active = false;
@@ -3263,6 +3282,117 @@ fn svcStepAndSnap(
         g_recoil = 0.0;
         g_shake_t = 0.0;
         g_cur_area = findAreaAt(g_px, g_py, g_pz);
+    } else if (demo_mode) {
+        // LIVE TWO-ACT CINEMATIC GAMEPLAY DEMO (1080p60):
+        //   Act 1 (0..12s):  Mars City Hangar — walk along walkway -> approach Officer R. Cooper (TIP + voice!) -> walk to orange Airlock!
+        //   Act 2 (12..26s): Tomiko Reactor (d3dm1 Photoreal D3M5) — stride through Spawn Hall into Reactor Arena, cycle Shotgun/Plasma/BFG & fight demons!
+        g_demo_t += dt;
+        // Any keypress / button press cleanly exits demo back to Desktop/Menu
+        if ((action_flags & (4 | 8 | 32 | 64)) != 0) return 100 | (1 << 14);
+
+        const DemoWp = struct { t: f32, ix: f32, iy: f32, iz: f32, yaw_deg: f32, pit_deg: f32 };
+        if (g_demo_act == 1) {
+            const wps = [_]DemoWp{
+                .{ .t = 0.0, .ix = 1267, .iy = -1501, .iz = 64, .yaw_deg = 166, .pit_deg = -2 },
+                .{ .t = 3.2, .ix = 1095, .iy = -1452, .iz = 64, .yaw_deg = 162, .pit_deg = 0 },
+                .{ .t = 4.6, .ix = 1055, .iy = -1435, .iz = 64, .yaw_deg = 162, .pit_deg = 1 },
+                .{ .t = 7.4, .ix = 1055, .iy = -1435, .iz = 64, .yaw_deg = 160, .pit_deg = 0 },
+                .{ .t = 9.4, .ix = 1085, .iy = -1345, .iz = 64, .yaw_deg = 98, .pit_deg = -2 },
+                .{ .t = 12.0, .ix = 1118, .iy = -1210, .iz = 64, .yaw_deg = 90, .pit_deg = 0 },
+            };
+            var seg: usize = 0;
+            while (seg + 2 < wps.len and g_demo_t >= wps[seg + 1].t) : (seg += 1) {}
+            const a = wps[seg];
+            const b = wps[seg + 1];
+            const span = @max(b.t - a.t, 0.01);
+            const u = std.math.clamp((g_demo_t - a.t) / span, 0.0, 1.0);
+            const sm = u * u * (3.0 - 2.0 * u);
+            g_px = (a.ix + (b.ix - a.ix) * sm) * 0.025;
+            g_pz = (a.iy + (b.iy - a.iy) * sm) * 0.025;
+            const ydeg = a.yaw_deg + (b.yaw_deg - a.yaw_deg) * sm;
+            const pdeg = a.pit_deg + (b.pit_deg - a.pit_deg) * sm;
+            g_yaw = (std.math.pi * 0.5) - ydeg * (std.math.pi / 180.0);
+            g_pitch = -pdeg * (std.math.pi / 180.0);
+            g_cur_area = findAreaAt(g_px, g_feet_y + 0.8, g_pz);
+            if (findFloorY(g_cur_area, g_px, g_feet_y + 0.75, g_pz)) |fy| g_feet_y = fy;
+            g_py = g_feet_y + 1.55;
+            const moving = (g_demo_t < 4.5 or g_demo_t > 7.5);
+            if (moving) {
+                g_walk_bob += dt * 9.5;
+                const ss = @sin(g_walk_bob) >= 0.0;
+                if (ss != g_prev_step_sign) {
+                    g_prev_step_sign = ss;
+                    g_sfx.trigger(8);
+                }
+            }
+            if (g_demo_t >= 5.6 and !g_cooper_talked) {
+                g_cooper_talked = true;
+                g_cooper_sub_t = 6.5;
+                g_sfx.trigger(12); // Officer R. Cooper real Hangar welcome voice!
+            }
+            if (g_demo_t >= 12.2) {
+                // Transition smoothly to Act 2: Tomiko Reactor (`d3dm1` Photoreal D3M5 Combat!)
+                g_demo_act = 2;
+                g_demo_t = 0.0;
+                startLevel(27);
+                g_holstered = false;
+                g_flashlight_on = false;
+                g_weapon = 1; // Plasma Rifle
+                g_px = -1132.0 * 0.025;
+                g_pz = 396.0 * 0.025;
+                g_feet_y = -326.0 * 0.025;
+                g_py = g_feet_y + 1.55;
+                g_yaw = (std.math.pi * 0.5) - 25.0 * (std.math.pi / 180.0);
+                g_pitch = 0.0;
+            }
+        } else {
+            // Act 2 (Tomiko Reactor `d3dm1` Photoreal D3M5): Walk down Spawn Hall -> open Combat Arena -> fire Plasma, Shotgun, BFG-9000!
+            const wps = [_]DemoWp{
+                .{ .t = 0.0, .ix = -1132, .iy = 396, .iz = -264, .yaw_deg = 25, .pit_deg = 0 },
+                .{ .t = 3.5, .ix = -860, .iy = 510, .iz = -264, .yaw_deg = 12, .pit_deg = -2 },
+                .{ .t = 7.0, .ix = -560, .iy = 540, .iz = -264, .yaw_deg = -15, .pit_deg = -4 },
+                .{ .t = 10.5, .ix = -420, .iy = 360, .iz = -264, .yaw_deg = -65, .pit_deg = -2 },
+                .{ .t = 14.0, .ix = -640, .iy = 240, .iz = -264, .yaw_deg = -150, .pit_deg = 0 },
+            };
+            var seg: usize = 0;
+            while (seg + 2 < wps.len and g_demo_t >= wps[seg + 1].t) : (seg += 1) {}
+            const a = wps[seg];
+            const b = wps[seg + 1];
+            const span = @max(b.t - a.t, 0.01);
+            const u = std.math.clamp((g_demo_t - a.t) / span, 0.0, 1.0);
+            const sm = u * u * (3.0 - 2.0 * u);
+            g_px = (a.ix + (b.ix - a.ix) * sm) * 0.025;
+            g_pz = (a.iy + (b.iy - a.iy) * sm) * 0.025;
+            var ydeg = a.yaw_deg + (b.yaw_deg - a.yaw_deg) * sm;
+            const pdeg = a.pit_deg + (b.pit_deg - a.pit_deg) * sm;
+            g_yaw = (std.math.pi * 0.5) - ydeg * (std.math.pi / 180.0);
+            g_pitch = -pdeg * (std.math.pi / 180.0);
+            g_cur_area = findAreaAt(g_px, g_feet_y + 0.8, g_pz);
+            if (findFloorY(g_cur_area, g_px, g_feet_y + 0.75, g_pz)) |fy| g_feet_y = fy;
+            g_py = g_feet_y + 1.55;
+            g_walk_bob += dt * 10.0;
+            const ss = @sin(g_walk_bob) >= 0.0;
+            if (ss != g_prev_step_sign) {
+                g_prev_step_sign = ss;
+                g_sfx.trigger(8);
+            }
+            // Cycle all 3 real .md5mesh weapons & fire dramatic bursts!
+            g_weapon = if (g_demo_t < 5.0) 1 else if (g_demo_t < 9.5) 0 else 2;
+            const sy_d = @sin(g_yaw);
+            const cy_d = @cos(g_yaw);
+            if ((g_demo_t > 1.8 and g_demo_t < 4.5 and @sin(g_demo_t * 5.0) > 0.2) or
+                (g_demo_t > 5.5 and g_demo_t < 9.0 and @sin(g_demo_t * 2.5) > 0.65) or
+                (g_demo_t > 10.0 and g_demo_t < 13.0 and @sin(g_demo_t * 1.8) > 0.75))
+            {
+                firePlayerWeapon(.{ .x = sy_d * @cos(g_pitch), .y = @sin(g_pitch), .z = cy_d * @cos(g_pitch) });
+            }
+            // Loop cleanly back to Act 1 if left running, or exit after 14.5s!
+            if (g_demo_t >= 14.5) {
+                g_demo_act = 0;
+                return 100 | (1 << 14);
+            }
+            _ = &ydeg;
+        }
     } else if (bench_mode) {
         if (g_has_proc_map and g_map_ents.len >= 2) {
             const seg_f = g_world_time * 0.45;

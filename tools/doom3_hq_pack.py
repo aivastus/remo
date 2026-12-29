@@ -113,6 +113,14 @@ def parse_all_materials(paks):
                 body = txt[brace_start : j - 1]
                 i = j
 
+                body_l = body.lower()
+                is_decal_or_trans = (
+                    "decal_macro" in body_l
+                    or "blend filter" in body_l
+                    or "blend gl_dst_color" in body_l
+                    or ("translucent" in body_l and "diffusemap" not in body_l)
+                    or ("blend blend" in body_l and "diffusemap" not in body_l)
+                )
                 info = {
                     "diffuse": None,
                     "bump": None,
@@ -121,8 +129,11 @@ def parse_all_materials(paks):
                     "add_rgb": (1.0, 1.0, 1.0),
                     "diffuse_rgb": (1.0, 1.0, 1.0),
                     "emissive": False,
-                    "noshadows": ("noshadows" in body.lower()),
-                    "nodraw": ("nodraw" in body.lower() and "diffusemap" not in body.lower() and "blend" not in body.lower()),
+                    "noshadows": ("noshadows" in body_l),
+                    "nodraw": (
+                        ("nodraw" in body_l and "diffusemap" not in body_l and "blend" not in body_l)
+                        or is_decal_or_trans
+                    ),
                 }
 
                 # Shorthand top-level `diffusemap path`, `bumpmap path`, `specularmap path`
@@ -238,13 +249,13 @@ def build_material_texture(paks, mat_name: str, mat_db: dict):
         a_arr[:, :, 0] *= add_rgb[0]
         a_arr[:, :, 1] *= add_rgb[1]
         a_arr[:, :, 2] *= add_rgb[2]
-        # If the additive map is mostly bright (light fixture!), mark emissive
-        if float(np.mean(a_arr)) > 30.0:
-            em_strength = 180
-        arr[:, :, :3] = np.clip(arr[:, :, :3] + a_arr * 0.85, 0.0, 255.0)
+        # Boost glowing UAC LED strips, airlock trims, and overhead floodlights!
+        if float(np.mean(a_arr)) > 22.0 or float(np.max(a_arr)) > 175.0:
+            em_strength = 220
+        arr[:, :, :3] = np.clip(arr[:, :, :3] + a_arr * 1.15, 0.0, 255.0)
     elif is_emissive or "light" in mat_name.lower() or "flare" in mat_name.lower():
-        if float(np.mean(arr[:, :, :3])) > 80.0:
-            em_strength = 210
+        if float(np.mean(arr[:, :, :3])) > 72.0 or float(np.max(arr[:, :, :3])) > 200.0:
+            em_strength = 220
 
     out_im = Image.fromarray(np.clip(arr, 0, 255).astype(np.uint8), "RGBA")
     return out_im, em_strength
@@ -687,49 +698,29 @@ def compile_hq_d3m5(paks, mat_db, map_rel: str, max_edge: float = 0.65, max_subd
         r"/\* surface \d+ \*/ \{\s*\"([^\"]+)\"\s*/\* numVerts = \*/\s*(\d+)\s*/\* numIndexes = \*/\s*(\d+)([\s\S]*?)\n\}"
     )
 
-    mat_to_id = {}
-    tex_key_to_id = {}
-    mat_textures = []  # list of bytes (65536 B each), slot = idx + 1
-    mat_emissive = {}
-
-    def get_mat_id(mat_name: str):
+    def should_skip_mat(mat_name: str):
         ml = mat_name.lower()
-        if ml in mat_to_id:
-            return mat_to_id[ml], mat_emissive[ml]
+        if any(ml.startswith(p) for p in SKIP_MAT_PREFIXES):
+            return True
+        if ml.startswith("textures/decals/") or ml.startswith("textures/glass/") or ml.startswith("textures/sfx/"):
+            return True
         minfo = mat_db.get(ml)
-        tkey = (
-            (minfo["diffuse"].lower() if (minfo and minfo["diffuse"]) else ml),
-            (minfo["add_map"].lower() if (minfo and minfo["add_map"]) else ""),
-            (minfo["add_rgb"] if minfo else (1.0, 1.0, 1.0)),
-        )
-        if tkey in tex_key_to_id:
-            slot, em_u8 = tex_key_to_id[tkey]
-            mat_to_id[ml] = slot
-            mat_emissive[ml] = em_u8
-            return slot, em_u8
-        if len(mat_textures) >= 254:
-            return 1, 0
-        im, em_u8 = build_material_texture(paks, mat_name, mat_db)
-        slot = len(mat_textures) + 1
-        mat_textures.append(swizzle_rgba_to_tformat128(im))
-        tex_key_to_id[tkey] = (slot, em_u8)
-        mat_to_id[ml] = slot
-        mat_emissive[ml] = em_u8
-        return slot, em_u8
+        if minfo and minfo["nodraw"]:
+            return True
+        return False
 
     occl_tris = []  # Un-subdivided opaque triangles for fast exact ray-tracing!
-
+    # Pass 1: Collect triangles with raw `mat_name` strings so we can allocate the 254 texture slots
+    #         by priority (spawn area + LWO2 props + high triangle count) instead of area-0 order!
     def parse_model_tris(mb, xform=None):
         mb = mb.split("\nshadowModel")[0]
         tris_out = []
         for sm in surf_re.finditer(mb):
             mat = sm.group(1)
             ml = mat.lower()
-            if any(ml.startswith(p) for p in SKIP_MAT_PREFIXES) or ml.startswith("textures/decals/"):
+            if should_skip_mat(mat):
                 continue
             minfo = mat_db.get(ml)
-            if minfo and minfo["nodraw"]:
-                continue
             body = sm.group(4)
             raw_verts = []
             last_end = 0
@@ -750,9 +741,9 @@ def compile_hq_d3m5(paks, mat_db, map_rel: str, max_edge: float = 0.65, max_subd
             if len(raw_verts) < 3:
                 continue
             idxs = [int(tok) for tok in body[last_end:].split() if tok.isdigit()]
-            mat_id, em_u8 = get_mat_id(mat)
             no_occl = any(k in ml for k in ("glass", "grate", "grill", "light", "flare", "decal", "trimlight", "glow"))
-            casts_shadow = not (minfo and minfo["noshadows"]) and (em_u8 == 0) and not no_occl
+            is_em_hint = bool(minfo and (minfo["emissive"] or minfo["add_map"]))
+            casts_shadow = not (minfo and minfo["noshadows"]) and not is_em_hint and not no_occl
             for ti in range(0, len(idxs) - 2, 3):
                 i0, i1, i2 = idxs[ti], idxs[ti + 1], idxs[ti + 2]
                 if i0 >= len(raw_verts) or i1 >= len(raw_verts) or i2 >= len(raw_verts):
@@ -763,7 +754,7 @@ def compile_hq_d3m5(paks, mat_db, map_rel: str, max_edge: float = 0.65, max_subd
                 for sa, sb, sc in subdivide_by_edge(va, vb, vc, max_edge, 0, max_subdiv):
                     ny_avg = (sa[6] + sb[6] + sc[6]) / 3.0
                     flags = 1 if ny_avg > 0.65 else (2 if abs(ny_avg) <= 0.65 else 0)
-                    tris_out.append((sa, sb, sc, mat_id, em_u8, 60, flags))
+                    tris_out.append((sa, sb, sc, mat, 0, 60, flags))
         return tris_out
 
     area_geoms = {}
@@ -834,13 +825,8 @@ def compile_hq_d3m5(paks, mat_db, map_rel: str, max_edge: float = 0.65, max_subd
         if best_aid is None:
             continue
         for mat_name, tris in surfs:
-            ml = mat_name.lower()
-            if any(ml.startswith(p) for p in SKIP_MAT_PREFIXES) or ml.startswith("textures/decals/"):
+            if should_skip_mat(mat_name):
                 continue
-            minfo = mat_db.get(ml)
-            if minfo and minfo["nodraw"]:
-                continue
-            mat_id, em_u8 = get_mat_id(mat_name)
             for tri in tris:
                 xformed = []
                 for (x, y, z, u, v, nx, ny, nz) in tri:
@@ -854,10 +840,77 @@ def compile_hq_d3m5(paks, mat_db, map_rel: str, max_edge: float = 0.65, max_subd
                 sa, sb, sc = xformed[0], xformed[1], xformed[2]
                 ny_avg = (sa[6] + sb[6] + sc[6]) / 3.0
                 flags = 1 if ny_avg > 0.65 else (2 if abs(ny_avg) <= 0.65 else 0)
-                area_geoms[best_aid].append((sa, sb, sc, mat_id, em_u8, 60, flags))
+                area_geoms[best_aid].append((sa, sb, sc, mat_name, 1, 60, flags))
                 lwo_tris_added += 1
     if lwo_tris_added:
         print(f"    [LWO2 Props] Added {lwo_tris_added:,} real .lwo triangles from {len(lwo_ents)} map props", flush=True)
+
+    # Pass 2: Prioritized 254-slot texture allocation (LWO2 props & Hangar/high-usage surfaces first,
+    #         nearest-RGB color match for any tail > 254 — NEVER blindly collapsing to slot 1!)
+    def mat_tkey(mat_name: str):
+        ml = mat_name.lower()
+        minfo = mat_db.get(ml)
+        return (
+            (minfo["diffuse"].lower() if (minfo and minfo["diffuse"]) else ml),
+            (minfo["add_map"].lower() if (minfo and minfo["add_map"]) else ""),
+            (minfo["add_rgb"] if minfo else (1.0, 1.0, 1.0)),
+        )
+
+    tkey_weight = {}
+    tkey_rep_mat = {}
+    for aid, tlist in area_geoms.items():
+        for t in tlist:
+            mname = t[3]
+            is_lwo = (t[4] == 1)
+            tk = mat_tkey(mname)
+            ml = mname.lower()
+            w = 1
+            if is_lwo:
+                w += 15
+            if any(k in ml for k in ("hangar", "shipping", "jumbodoor", "mcity", "diamondbox", "rail", "light")):
+                w += 30
+            tkey_weight[tk] = tkey_weight.get(tk, 0) + w
+            if tk not in tkey_rep_mat:
+                tkey_rep_mat[tk] = mname
+
+    ranked_tkeys = sorted(tkey_weight.keys(), key=lambda k: tkey_weight[k], reverse=True)
+    tex_key_to_id = {}
+    mat_textures = []
+    slot_means = []  # (r, g, b) mean color for nearest-color fallback beyond 254!
+    for tk in ranked_tkeys[:254]:
+        rep = tkey_rep_mat[tk]
+        im, em_u8 = build_material_texture(paks, rep, mat_db)
+        arr = np.asarray(im.convert("RGB"), dtype=np.float32)
+        mean_rgb = (float(arr[:, :, 0].mean()), float(arr[:, :, 1].mean()), float(arr[:, :, 2].mean()))
+        slot = len(mat_textures) + 1
+        mat_textures.append(swizzle_rgba_to_tformat128(im))
+        slot_means.append((slot, em_u8, mean_rgb))
+        tex_key_to_id[tk] = (slot, em_u8)
+
+    # Map any tail material beyond 254 to its nearest-RGB existing slot (never broken glass!)
+    for tk in ranked_tkeys[254:]:
+        rep = tkey_rep_mat[tk]
+        im, em_u8 = build_material_texture(paks, rep, mat_db)
+        arr = np.asarray(im.convert("RGB"), dtype=np.float32)
+        mr, mg, mb = float(arr[:, :, 0].mean()), float(arr[:, :, 1].mean()), float(arr[:, :, 2].mean())
+        best_slot, best_em, best_d = 1, em_u8, 1e30
+        for s, sem, (sr, sg, sb) in slot_means:
+            d = (mr - sr) ** 2 + (mg - sg) ** 2 + (mb - sb) ** 2
+            if d < best_d:
+                best_d = d
+                best_slot = s
+                best_em = sem
+        tex_key_to_id[tk] = (best_slot, best_em)
+
+    print(f"    [Materials] {len(ranked_tkeys)} unique materials -> {len(mat_textures)} real 128x128 GL_REPEAT slots ({max(0, len(ranked_tkeys)-254)} nearest-RGB matched)", flush=True)
+
+    # Resolve mat_name strings -> (mat_id, em_u8) on all collected triangles
+    for aid in list(area_geoms.keys()):
+        resolved = []
+        for sa, sb, sc, mname, _, sp, fl in area_geoms[aid]:
+            mid, em_u8 = tex_key_to_id[mat_tkey(mname)]
+            resolved.append((sa, sb, sc, mid, em_u8, sp, fl))
+        area_geoms[aid] = resolved
 
     num_areas = (max(area_geoms.keys()) + 1) if area_geoms else 0
     all_verts = []

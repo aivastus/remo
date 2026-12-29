@@ -860,6 +860,7 @@ def compile_md5_models(paks) -> bytes:
         ("shotgun",    "models/md5/weapons/shotgun_view/viewshotgun.md5mesh",          "models/md5/weapons/shotgun_view/idle.md5anim",              13,  0.026, True,  0.72),
         ("plasmagun",  "models/md5/weapons/plasmagun_view/viewplasmagun.md5mesh",      "models/md5/weapons/plasmagun_view/idle.md5anim",            13,  0.028, True,  0.66),
         ("bfg",        "models/md5/weapons/bfg_view/viewbfg.md5mesh",                  "models/md5/weapons/bfg_view/idle.md5anim",                  13,  0.032, True,  0.74),
+        ("security",   "models/md5/chars/security.md5mesh",                            "models/md5/chars/pda_idle.md5anim",                          9,  0.068, False, 1.88),
     ]
     all_v = []
     all_t = []

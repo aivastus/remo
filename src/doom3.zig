@@ -29,6 +29,7 @@ pub const LaunchMode = enum(u8) {
     cam = 4,
     intro = 5,
     intro_bench = 6,
+    demo = 7,
 };
 
 pub var req_mode: LaunchMode = .play;
@@ -431,8 +432,11 @@ pub fn run(stats: *net_mod.LiveStats, net_stack: *net_mod.NetStack) u8 {
     const playbench_mode = (req_mode == .playbench or req_mode == .playbench_vsync);
     const playbench_vsync = (req_mode == .playbench_vsync);
     const cam_mode = (req_mode == .cam);
+    const demo_mode = (req_mode == .demo);
     const step_mode_u: u32 = if (bench_mode)
         1
+    else if (demo_mode)
+        5
     else if (playbench_mode or cam_mode)
         (@as(u32, @intFromEnum(req_mode)) | (@as(u32, req_level) << 8))
     else
@@ -814,7 +818,7 @@ pub fn run(stats: *net_mod.LiveStats, net_stack: *net_mod.NetStack) u8 {
         var batch_cnt: u32 = 0;
         const in_briefing = (feedback_bits & (1 << 24)) != 0;
         const used_roq_bg = in_briefing and menu_roq.active and !native_4k and menu_roq.stepAndBlit(@ptrFromInt(page_arm), w, h);
-        const ok = if (used_roq_bg)
+        const ok = if (used_roq_bg or render_tris == 0)
             true
         else if (native_4k)
             v3d.renderDirectUhd4K(page_bus, render_buf, render_tris, true, mt_qpu, true)
