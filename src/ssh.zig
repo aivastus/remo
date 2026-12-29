@@ -5,11 +5,40 @@
 //!   - Transport    : chacha20-poly1305@openssh.com (OpenSSH's #1 preferred AEAD cipher!)
 //!   - Auth & Shell : seamless LAN login -> interactive ANSI `remox> ` shell & `exec` one-liners!
 
+const builtin = @import("builtin");
 const std = @import("std");
-const hw = @import("hw.zig");
-const tcp = @import("tcp.zig");
-const shell = @import("shell.zig");
-const log_mod = @import("log.zig");
+const hw = if (builtin.is_test) struct {} else @import("hw.zig");
+const tcp = if (builtin.is_test) struct {
+    pub const MAX_CONNS = 1;
+    pub const SSH_PORT = 22;
+    pub const TcpConn = struct {
+        state: enum { closed, established } = .closed,
+        just_accepted: bool = false,
+        local_port: u16 = 22,
+        pub fn writeTx(_: *@This(), _: []const u8) usize {
+            return 0;
+        }
+        pub fn rxSlice(_: *@This()) []const u8 {
+            return &.{};
+        }
+        pub fn consumeRx(_: *@This(), _: usize) void {}
+        pub fn close(_: *@This()) void {}
+    };
+    pub const TcpStack = struct { conns: [1]TcpConn = .{.{}} };
+} else @import("tcp.zig");
+const shell = if (builtin.is_test) struct {
+    pub const ShellCtx = struct {};
+    pub const ShellEffect = union(enum) { none, reboot, exit_session, crash_core0, set_app: u8 };
+    pub fn banner(_: *const ShellCtx, _: []u8) []const u8 {
+        return "";
+    }
+    pub fn execute(_: []const u8, _: *const ShellCtx, _: []u8) struct { text: []const u8, effect: ShellEffect } {
+        return .{ .text = "", .effect = .none };
+    }
+} else @import("shell.zig");
+const log_mod = if (builtin.is_test) struct {
+    pub fn logFmt(comptime _: []const u8, _: anytype) void {}
+} else @import("log.zig");
 
 const X25519 = std.crypto.dh.X25519;
 const Ed25519 = std.crypto.sign.Ed25519;
@@ -30,7 +59,9 @@ const MSG_NEWKEYS: u8 = 21;
 const MSG_KEX_ECDH_INIT: u8 = 30;
 const MSG_KEX_ECDH_REPLY: u8 = 31;
 const MSG_USERAUTH_REQUEST: u8 = 50;
+const MSG_USERAUTH_FAILURE: u8 = 51;
 const MSG_USERAUTH_SUCCESS: u8 = 52;
+const MSG_USERAUTH_PK_OK: u8 = 60;
 const MSG_CHANNEL_OPEN: u8 = 90;
 const MSG_CHANNEL_OPEN_CONFIRMATION: u8 = 91;
 const MSG_CHANNEL_WINDOW_ADJUST: u8 = 93;
@@ -162,6 +193,89 @@ fn deriveKey64(mpint_k: []const u8, h_val: *const [32]u8, letter: u8, session_id
     @memcpy(out[0..32], &k1);
     @memcpy(out[32..64], &k2);
     return out;
+}
+
+/// Parse a single OpenSSH `authorized_keys` line (`ssh-ed25519 <base64-blob> [comment]`)
+/// and return the raw 32-byte Ed25519 public key, or null if invalid/non-Ed25519.
+pub fn parseAuthorizedEd25519Line(line: []const u8) ?[32]u8 {
+    const trimmed = std.mem.trim(u8, line, " \t\r\n");
+    if (trimmed.len == 0 or trimmed[0] == '#') return null;
+    var it = std.mem.tokenizeAny(u8, trimmed, " \t");
+    const alg = it.next() orelse return null;
+    if (!std.mem.eql(u8, alg, "ssh-ed25519")) return null;
+    const b64 = it.next() orelse return null;
+    var blob_buf: [128]u8 = undefined;
+    const dec_len = std.base64.standard.Decoder.calcSizeForSlice(b64) catch return null;
+    if (dec_len == 0 or dec_len > blob_buf.len) return null;
+    std.base64.standard.Decoder.decode(blob_buf[0..dec_len], b64) catch return null;
+    return extractEd25519KeyFromBlob(blob_buf[0..dec_len]);
+}
+
+/// Extract raw 32-byte Ed25519 public key from an SSH wire key blob (`string "ssh-ed25519" || string key32`).
+pub fn extractEd25519KeyFromBlob(blob: []const u8) ?[32]u8 {
+    var r: BufReader = .{ .buf = blob };
+    const alg = r.readStr() orelse return null;
+    if (!std.mem.eql(u8, alg, "ssh-ed25519")) return null;
+    const key_bytes = r.readStr() orelse return null;
+    if (key_bytes.len != 32 or r.pos != blob.len) return null;
+    return key_bytes[0..32].*;
+}
+
+/// Check if `key` appears in an OpenSSH `authorized_keys` file buffer; also returns total valid keys found.
+pub fn checkAuthorizedKeys(auth_file: []const u8, candidate: *const [32]u8) struct { any_keys: bool, matched: bool } {
+    var any_keys = false;
+    var it = std.mem.splitScalar(u8, auth_file, '\n');
+    while (it.next()) |line| {
+        if (parseAuthorizedEd25519Line(line)) |k| {
+            any_keys = true;
+            if (std.crypto.timing_safe.eql([32]u8, k, candidate.*)) {
+                return .{ .any_keys = true, .matched = true };
+            }
+        }
+    }
+    return .{ .any_keys = any_keys, .matched = false };
+}
+
+/// Verify an RFC 4252 §7 SSH-2 `publickey` Ed25519 userauth signature over:
+///   string session_id || byte 50 || string user || string service || string "publickey"
+///   || boolean TRUE || string "ssh-ed25519" || string pubkey_blob
+pub fn verifyPublicKeyProof(
+    session_id: *const [32]u8,
+    user: []const u8,
+    service: []const u8,
+    pubkey_blob: []const u8,
+    sig_blob: []const u8,
+) bool {
+    const raw_key = extractEd25519KeyFromBlob(pubkey_blob) orelse return false;
+    var sr: BufReader = .{ .buf = sig_blob };
+    const sig_alg = sr.readStr() orelse return false;
+    if (!std.mem.eql(u8, sig_alg, "ssh-ed25519")) return false;
+    const sig_bytes = sr.readStr() orelse return false;
+    if (sig_bytes.len != 64 or sr.pos != sig_blob.len) return false;
+
+    var signed_buf: [512]u8 = undefined;
+    var w: BufWriter = .{ .buf = &signed_buf };
+    w.putStr(session_id);
+    w.putU8(MSG_USERAUTH_REQUEST);
+    w.putStr(user);
+    w.putStr(service);
+    w.putStr("publickey");
+    w.putU8(1);
+    w.putStr("ssh-ed25519");
+    w.putStr(pubkey_blob);
+    if (w.pos >= signed_buf.len) return false;
+
+    const pk = Ed25519.PublicKey.fromBytes(raw_key) catch return false;
+    const sig = Ed25519.Signature.fromBytes(sig_bytes[0..64].*);
+    sig.verify(w.slice(), pk) catch return false;
+    return true;
+}
+
+fn loadAuthorizedKeysFile(out: []u8) ?[]const u8 {
+    if (builtin.is_test) return null;
+    const storage = @import("remoxfs.zig");
+    const n = storage.readFile("etc/authorized_keys", out) orelse return null;
+    return out[0..n];
 }
 
 pub const SshSession = struct {
@@ -478,12 +592,67 @@ pub const SshSession = struct {
                 return .none;
             },
             MSG_USERAUTH_REQUEST => {
-                // Seamless passwordless LAN OS auth: accept none / publickey / password immediately!
-                self.authed = true;
-                self.sendPacket(conn, &[_]u8{MSG_USERAUTH_SUCCESS});
+                var r: BufReader = .{ .buf = body };
+                const user = r.readStr() orelse return .none;
+                const svc = r.readStr() orelse return .none;
+                const method = r.readStr() orelse return .none;
+
+                var ak_buf: [2048]u8 = undefined;
+                const ak_opt = loadAuthorizedKeysFile(&ak_buf);
+                const dummy_key: [32]u8 = @splat(0);
+                const enforce_pk = if (ak_opt) |ak| checkAuthorizedKeys(ak, &dummy_key).any_keys else false;
+
+                if (!enforce_pk) {
+                    // Isolated dev-LAN mode when `/etc/authorized_keys` is not provisioned yet.
+                    self.authed = true;
+                    log_mod.logFmt("SSH: dev-LAN auth accepted for '{s}' (install /etc/authorized_keys to enforce ssh-ed25519)", .{user});
+                    self.sendPacket(conn, &[_]u8{MSG_USERAUTH_SUCCESS});
+                    return .none;
+                }
+
+                // Strict RFC 4252 §7 `ssh-ed25519` publickey enforcement!
+                if (std.mem.eql(u8, method, "publickey")) {
+                    const has_sig = (r.readU8() orelse 0) != 0;
+                    const alg = r.readStr() orelse "";
+                    const blob = r.readStr() orelse "";
+                    if (std.mem.eql(u8, alg, "ssh-ed25519")) {
+                        if (extractEd25519KeyFromBlob(blob)) |raw_key| {
+                            if (checkAuthorizedKeys(ak_opt.?, &raw_key).matched) {
+                                if (!has_sig) {
+                                    // Probe succeeded -> tell client to sign with private key (SSH_MSG_USERAUTH_PK_OK)
+                                    var pk_buf: [160]u8 = undefined;
+                                    var pw: BufWriter = .{ .buf = &pk_buf };
+                                    pw.putU8(MSG_USERAUTH_PK_OK);
+                                    pw.putStr(alg);
+                                    pw.putStr(blob);
+                                    self.sendPacket(conn, pw.slice());
+                                    return .none;
+                                }
+                                const sig_blob = r.readStr() orelse "";
+                                if (self.has_session_id and verifyPublicKeyProof(&self.session_id, user, svc, blob, sig_blob)) {
+                                    self.authed = true;
+                                    log_mod.logFmt("SSH: Ed25519 publickey auth verified for '{s}'", .{user});
+                                    self.sendPacket(conn, &[_]u8{MSG_USERAUTH_SUCCESS});
+                                    return .none;
+                                }
+                            }
+                        }
+                    }
+                }
+                // Reject unauthenticated / invalid signature with SSH_MSG_USERAUTH_FAILURE ("publickey")
+                var fail_buf: [32]u8 = undefined;
+                var fw: BufWriter = .{ .buf = &fail_buf };
+                fw.putU8(MSG_USERAUTH_FAILURE);
+                fw.putStr("publickey");
+                fw.putU8(0); // partial_success = false
+                self.sendPacket(conn, fw.slice());
                 return .none;
             },
             MSG_CHANNEL_OPEN => {
+                if (!self.authed) {
+                    conn.close();
+                    return .none;
+                }
                 var r: BufReader = .{ .buf = body };
                 _ = r.readStr() orelse return .none; // "session"
                 const sender_chan = r.readU32() orelse return .none;
@@ -501,6 +670,10 @@ pub const SshSession = struct {
                 return .none;
             },
             MSG_CHANNEL_REQUEST => {
+                if (!self.authed) {
+                    conn.close();
+                    return .none;
+                }
                 var r: BufReader = .{ .buf = body };
                 _ = r.readU32() orelse return .none; // recipient channel
                 const req_type = r.readStr() orelse return .none;
@@ -531,6 +704,10 @@ pub const SshSession = struct {
                 return .none;
             },
             MSG_CHANNEL_DATA => {
+                if (!self.authed) {
+                    conn.close();
+                    return .none;
+                }
                 var r: BufReader = .{ .buf = body };
                 _ = r.readU32() orelse return .none;
                 const data = r.readStr() orelse return .none;
@@ -765,3 +942,51 @@ pub const SshServer = struct {
         return .none;
     }
 };
+
+test "SSH RFC 4252 Ed25519 authorized_keys parsing and publickey proof verification" {
+    const t = std.testing;
+    const seed: [32]u8 = @splat(0x37);
+    const kp = try Ed25519.KeyPair.generateDeterministic(seed);
+    var blob_buf: [64]u8 = undefined;
+    var bw: BufWriter = .{ .buf = &blob_buf };
+    bw.putStr("ssh-ed25519");
+    bw.putStr(&kp.public_key.bytes);
+    const pub_blob = bw.slice();
+
+    // Format as standard OpenSSH `authorized_keys` line
+    var b64_buf: [128]u8 = undefined;
+    const b64 = std.base64.standard.Encoder.encode(&b64_buf, pub_blob);
+    var ak_line: [200]u8 = undefined;
+    const ak = try std.fmt.bufPrint(&ak_line, "# comment\nssh-ed25519 {s} remox@test\n", .{b64});
+
+    const chk_ok = checkAuthorizedKeys(ak, &kp.public_key.bytes);
+    try t.expect(chk_ok.any_keys and chk_ok.matched);
+    var wrong_key = kp.public_key.bytes;
+    wrong_key[0] ^= 0xFF;
+    const chk_bad = checkAuthorizedKeys(ak, &wrong_key);
+    try t.expect(chk_bad.any_keys and !chk_bad.matched);
+
+    // Construct valid RFC 4252 §7 signed payload & Ed25519 signature
+    const sid: [32]u8 = @splat(0x5A);
+    var msg_buf: [256]u8 = undefined;
+    var mw: BufWriter = .{ .buf = &msg_buf };
+    mw.putStr(&sid);
+    mw.putU8(MSG_USERAUTH_REQUEST);
+    mw.putStr("remox");
+    mw.putStr("ssh-connection");
+    mw.putStr("publickey");
+    mw.putU8(1);
+    mw.putStr("ssh-ed25519");
+    mw.putStr(pub_blob);
+    const sig = try kp.sign(mw.slice(), null);
+
+    var sig_buf: [96]u8 = undefined;
+    var sw: BufWriter = .{ .buf = &sig_buf };
+    sw.putStr("ssh-ed25519");
+    sw.putStr(&sig.toBytes());
+    try t.expect(verifyPublicKeyProof(&sid, "remox", "ssh-connection", pub_blob, sw.slice()));
+
+    // Tamper 1 bit in signature -> must reject!
+    sig_buf[sw.pos - 1] ^= 0x01;
+    try t.expect(!verifyPublicKeyProof(&sid, "remox", "ssh-connection", pub_blob, sig_buf[0..sw.pos]));
+}

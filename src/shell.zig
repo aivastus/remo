@@ -438,6 +438,19 @@ pub fn execute(cmdline: []const u8, ctx: *const ShellCtx, out: []u8) ShellResult
         return .{ .text = s };
     }
 
+    if (std.mem.eql(u8, cmd, "fs-gc") or std.mem.eql(u8, cmd, "fs-reclaim")) {
+        return .{ .text = remoxfs.reclaimSpace(out) };
+    }
+
+    if (std.mem.eql(u8, cmd, "fs-rmsnap")) {
+        if (rest.len == 0) return .{ .text = copyOut(out, "Usage: fs-rmsnap <snapshot-name>\n") };
+        if (remoxfs.deleteSnapshot(rest)) {
+            const s = std.fmt.bufPrint(out, "Deleted REMOXFS v3 snapshot '@{s}' (txg={d})\n", .{ rest, remoxfs.currentTxg() }) catch out[0..0];
+            return .{ .text = s };
+        }
+        return .{ .text = copyOut(out, "Failed deleting snapshot (not found or pending transfer)\n") };
+    }
+
     if (std.mem.eql(u8, cmd, "vchiq")) {
         _ = vchiq.probeAndOpenMmal();
         return .{ .text = vchiq.formatInfo(out) };

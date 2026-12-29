@@ -261,6 +261,110 @@ pub fn Volume(comptime Disk: type) type {
             r.files = snap.saved;
             try v.commit(r);
         }
+        pub fn deleteSnapshot(v: *Self, path: []const u8) !void {
+            if (v.root.name_len != 0) return error.Busy;
+            const old = try v.lookup(path, true) orelse return error.NotFound;
+            var r = v.root;
+            try v.omit(&r, old.name(), true);
+            try v.commit(r);
+        }
+
+        pub const ReclaimStats = struct {
+            before_sectors: u64,
+            after_sectors: u64,
+            reclaimed_sectors: u64,
+            live_files: u64,
+        };
+
+        fn writeRecordAt(v: *Self, sector: u64, data: []const u8) !void {
+            const crc = Crc.hash(data);
+            const n: usize = @intCast(sectorsFor(data.len) * 512);
+            const io = v.buf.io[0..n];
+            @memcpy(io[0..data.len], data);
+            @memset(io[data.len..], 0);
+            std.mem.writeInt(u32, io[n - 512 ..][0..4], crc, .little);
+            std.mem.writeInt(u64, io[n - 504 ..][0..8], sector, .little);
+            const check = v.buf.verify[0..n];
+            if (!v.disk.write(sector, io) or !v.disk.read(sector, check) or !std.mem.eql(u8, io, check)) return error.DataIO;
+        }
+
+        fn relocateLiveTree(v: *Self, dst_start: u64) !Root {
+            var r = v.root;
+            r.next = dst_start;
+            r.files = .{};
+            // 1. Preserve host identity sector outside snapshots/files!
+            if (v.root.identity_sector != 0) {
+                if (r.next >= r.sectors) return error.NoSpace;
+                var id_page: Sector = undefined;
+                var id_chk: Sector = undefined;
+                defer {
+                    std.crypto.secureZero(u8, &id_page);
+                    std.crypto.secureZero(u8, &id_chk);
+                }
+                if (!v.disk.read(v.root.identity_sector, &id_page) or Crc.hash(&id_page) != v.root.identity_crc) return error.InvalidIdentity;
+                if (!v.disk.write(r.next, &id_page) or !v.disk.read(r.next, &id_chk) or !std.mem.eql(u8, &id_page, &id_chk)) return error.IdentityIO;
+                r.identity_sector = r.next;
+                r.next += 1;
+            }
+            // 2. Relocate every live file's records & metadata node contiguously starting at `r.next`!
+            var src = v.root.files;
+            while (try v.pop(&src)) |e| {
+                const need = sectorsFor(e.size);
+                if (need >= r.sectors - r.next) return error.NoSpace;
+                const new_start = r.next;
+                var off: u64 = 0;
+                while (off < e.size) {
+                    const chunk_len: usize = @intCast(@min(record_size, e.size - off));
+                    // Read + CRC-verify old record into a temporary slice of `v.buf.io`, then write with updated sector trailer!
+                    const old_sector = e.start + off / record_size * stride;
+                    const old_n: usize = @intCast(sectorsFor(chunk_len) * 512);
+                    const old_buf = v.buf.verify[0..old_n];
+                    if (!v.disk.read(old_sector, old_buf) or std.mem.readInt(u64, old_buf[old_n - 504 ..][0..8], .little) != old_sector or
+                        Crc.hash(old_buf[0..chunk_len]) != std.mem.readInt(u32, old_buf[old_n - 512 ..][0..4], .little)) return error.BadRecord;
+                    const new_sector = new_start + off / record_size * stride;
+                    try v.writeRecordAt(new_sector, old_buf[0..chunk_len]);
+                    off += chunk_len;
+                }
+                var ne = e;
+                ne.start = new_start;
+                r.next = new_start + need;
+                try v.push(&r, ne, false);
+            }
+            return r;
+        }
+
+        /// Crash-safe two-phase CoW space reclamation / compaction:
+        ///   Phase 1: Relocate all live files + host identity to tail staging at `v.root.next` and commit root.
+        ///   Phase 2: Compact cleanly down to sector 2 and commit BOTH alternating roots.
+        /// Refuses if a transfer is pending (`Busy`) or snapshots are pinned (`SnapshotsPresent`).
+        pub fn reclaim(v: *Self) !ReclaimStats {
+            if (v.root.name_len != 0) return error.Busy;
+            if (v.root.snaps.count != 0) return error.SnapshotsPresent;
+            const before = v.root.next;
+            // Compute exact live sector footprint
+            var live_sectors: u64 = if (v.root.identity_sector != 0) 1 else 0;
+            var scan_c = v.root.files;
+            while (try v.pop(&scan_c)) |e| {
+                live_sectors += sectorsFor(e.size) + 1;
+            }
+            if (before <= 2 + live_sectors) {
+                return .{ .before_sectors = before, .after_sectors = before, .reclaimed_sectors = 0, .live_files = v.root.files.count };
+            }
+            if (live_sectors > v.root.sectors - before) return error.NoSpace;
+            // Phase 1: Atomic tail stage (old [2..before) untouched until commit succeeds)
+            const staged = try v.relocateLiveTree(before);
+            try v.commit(staged);
+            // Phase 2: Atomic compact to sector 2 (tail stage untouched until both roots commit!)
+            const compact = try v.relocateLiveTree(2);
+            try v.commit(compact);
+            try v.commit(v.root);
+            return .{
+                .before_sectors = before,
+                .after_sectors = v.root.next,
+                .reclaimed_sectors = before - v.root.next,
+                .live_files = v.root.files.count,
+            };
+        }
         pub fn clearDirectoryForImport(v: *Self) !void {
             var r = v.root;
             r.files = .{};
@@ -512,4 +616,47 @@ test "large volume arithmetic and a random read past 4 GiB on a sparse adapter" 
     try std.testing.expectEqualStrings("tail", &out);
     try std.testing.expectError(error.InvalidOffset, v.readAt(&e, frontier + 1, &out));
     try std.testing.expect(sectorsFor(std.math.maxInt(u64)) > frontier);
+}
+
+test "reclaim compacts overwritten and deleted files while preserving identity and snapshot safety" {
+    const bytes = try std.testing.allocator.alloc(u8, 4 << 20);
+    defer std.testing.allocator.free(bytes);
+    var buf: Buffers = undefined;
+    const disk = FakeDisk{ .bytes = bytes, .sectors = bytes.len / 512 };
+    const V = Volume(FakeDisk);
+    var v = try V.create(disk, &buf, 1);
+    const seed: [32]u8 = @splat(0xA5);
+    try v.installIdentity(&seed);
+
+    // Repeatedly overwrite and delete files so the CoW append frontier grows substantially
+    const payload = &@as([4096]u8, @splat(0x42));
+    for (0..30) |i| {
+        var pbuf: [32]u8 = undefined;
+        const p = try std.fmt.bufPrint(&pbuf, "tmp/churn_{d}", .{i % 3});
+        try v.put(try Entry.init(p, payload.len, Crc.hash(payload), 0), payload);
+    }
+    try v.remove("tmp/churn_1");
+    try v.remove("tmp/churn_2");
+    try v.createSnapshot("pin", v.root.txg);
+    try std.testing.expectError(error.SnapshotsPresent, v.reclaim());
+
+    // Delete pinned snapshot -> reclaim compacts all dead extents back to sector 2!
+    try v.deleteSnapshot("pin");
+    const st = try v.reclaim();
+    try std.testing.expect(st.reclaimed_sectors > 200);
+    try std.testing.expectEqual(@as(u64, 1), st.live_files);
+    try std.testing.expect(st.after_sectors < 20);
+
+    // Remount from disk, verify surviving file + host identity + full Scrub pass!
+    v = try V.open(disk, &buf);
+    var got_seed: [32]u8 = undefined;
+    try std.testing.expect(try v.loadIdentity(&got_seed));
+    try std.testing.expectEqualSlices(u8, &seed, &got_seed);
+    const surviving = (try v.lookup("tmp/churn_0", false)).?;
+    var check_data: [4096]u8 = undefined;
+    try v.readAt(&surviving, 0, &check_data);
+    try std.testing.expectEqualSlices(u8, payload, &check_data);
+    var scan = Scrub.init(&v.root);
+    while (!try scan.step(&v)) {}
+    try std.testing.expectEqual(@as(u64, 1), scan.checked);
 }

@@ -1572,10 +1572,53 @@ inline fn shadeProcVertex(cam: *const CamCtx, lights: []const DynLight, p: Vec3,
     };
 }
 
-fn emitProcAreaSlice(cam: *CamCtx, lights: []const DynLight, a: MapArea, parity: u2) void {
+const ProcVcEntry = struct {
+    tag: u64 = 0, // (epoch << 32) | v_idx (tagged with emissive/spec!)
+    lv: LitVert = undefined,
+};
+const PROC_VC_SIZE: usize = 512;
+const PROC_VC_MASK: usize = PROC_VC_SIZE - 1;
+var g_proc_vc_c1: [PROC_VC_SIZE]ProcVcEntry align(32) = @splat(.{});
+var g_proc_vc_c2: [PROC_VC_SIZE]ProcVcEntry align(32) = @splat(.{});
+var g_proc_vc_epoch_c1: u32 = 1;
+var g_proc_vc_epoch_c2: u32 = 1;
+
+inline fn fetchProcLitVert(
+    cam: *const CamCtx,
+    alights: []const DynLight,
+    vc: *[PROC_VC_SIZE]ProcVcEntry,
+    epoch_hi: u64,
+    v_idx: u32,
+    em_u8: u8,
+    sp_u8: u8,
+) LitVert {
+    const slot = @as(usize, v_idx) & PROC_VC_MASK;
+    const tag = epoch_hi | (@as(u64, em_u8) << 24) | (@as(u64, v_idx) & 0x00FF_FFFF);
+    if (vc[slot].tag == tag) return vc[slot].lv;
     const inv127: f32 = 1.0 / 127.0;
     const inv128: f32 = 1.0 / 128.0;
     const inv255: f32 = 1.0 / 255.0;
+    const mv = g_map_verts[v_idx];
+    const p = Vec3{ .x = mv.x, .y = mv.y, .z = mv.z };
+    const n = Vec3{
+        .x = @as(f32, @floatFromInt(mv.nx)) * inv127,
+        .y = @as(f32, @floatFromInt(mv.ny)) * inv127,
+        .z = @as(f32, @floatFromInt(mv.nz)) * inv127,
+    };
+    const vp = worldToView(cam, p);
+    const baked: Rgb = .{
+        .r = @as(f32, @floatFromInt(mv.lr)) * inv128,
+        .g = @as(f32, @floatFromInt(mv.lg)) * inv128,
+        .b = @as(f32, @floatFromInt(mv.lb)) * inv128,
+    };
+    const col = shadeProcVertex(cam, alights, p, n, baked, @as(f32, @floatFromInt(sp_u8)) * inv255, @as(f32, @floatFromInt(em_u8)) * inv255);
+    const lv = LitVert{ .v = vp, .r = col.r, .g = col.g, .b = col.b, .u = mv.u, .tv = mv.v };
+    vc[slot] = .{ .tag = tag, .lv = lv };
+    return lv;
+}
+
+fn emitProcAreaSlice(cam: *CamCtx, lights: []const DynLight, a: MapArea, parity: u2) void {
+    const inv127: f32 = 1.0 / 127.0;
     const ac = Vec3{ .x = (a.min_x + a.max_x) * 0.5, .y = (a.min_y + a.max_y) * 0.5, .z = (a.min_z + a.max_z) * 0.5 };
     const hx = (a.max_x - a.min_x) * 0.5;
     const hy = (a.max_y - a.min_y) * 0.5;
@@ -1605,6 +1648,13 @@ fn emitProcAreaSlice(cam: *CamCtx, lights: []const DynLight, a: MapArea, parity:
     const kx: f32 = 1.42;
     const ky: f32 = 0.82;
 
+    // Per-core lock-free direct-mapped vertex transform & lighting cache (shared across 4-6 adjacent tris!)
+    const vc = if (parity == 2) &g_proc_vc_c2 else &g_proc_vc_c1;
+    const ep_ptr = if (parity == 2) &g_proc_vc_epoch_c2 else &g_proc_vc_epoch_c1;
+    ep_ptr.* +%= 1;
+    if (ep_ptr.* == 0) ep_ptr.* = 1;
+    const epoch_hi: u64 = @as(u64, ep_ptr.*) << 32;
+
     // Exact 50.0% / 50.0% intra-room triangle split across Core 1 (first half) and Core 2 (second half)!
     const all_tris = g_map_tris[a.first_tri .. a.first_tri + a.num_tris];
     const mid = all_tris.len >> 1;
@@ -1612,43 +1662,23 @@ fn emitProcAreaSlice(cam: *CamCtx, lights: []const DynLight, a: MapArea, parity:
     for (tris) |tr| {
         if (cam.tri_cnt >= cam.max_tris) return;
         const mv0 = g_map_verts[tr.v0];
-        const p0 = Vec3{ .x = mv0.x, .y = mv0.y, .z = mv0.z };
-        const n0 = Vec3{ .x = @as(f32, @floatFromInt(mv0.nx)) * inv127, .y = @as(f32, @floatFromInt(mv0.ny)) * inv127, .z = @as(f32, @floatFromInt(mv0.nz)) * inv127 };
-        if (cam.pos.sub(p0).dot(n0) <= -0.05) continue;
+        const n0x = @as(f32, @floatFromInt(mv0.nx)) * inv127;
+        const n0y = @as(f32, @floatFromInt(mv0.ny)) * inv127;
+        const n0z = @as(f32, @floatFromInt(mv0.nz)) * inv127;
+        if ((cam.pos.x - mv0.x) * n0x + (cam.pos.y - mv0.y) * n0y + (cam.pos.z - mv0.z) * n0z <= -0.05) continue;
 
-        const mv1 = g_map_verts[tr.v1];
-        const mv2 = g_map_verts[tr.v2];
-        const p1 = Vec3{ .x = mv1.x, .y = mv1.y, .z = mv1.z };
-        const p2 = Vec3{ .x = mv2.x, .y = mv2.y, .z = mv2.z };
-        const vp0 = worldToView(cam, p0);
-        const vp1 = worldToView(cam, p1);
-        const vp2 = worldToView(cam, p2);
-        if (vp0.z < 0.12 and vp1.z < 0.12 and vp2.z < 0.12) continue;
-        if (vp0.z > 56.0 and vp1.z > 56.0 and vp2.z > 56.0) continue;
-        // Early 4-plane frustum reject BEFORE running per-vertex dynamic lighting!
-        if ((vp0.x < -vp0.z * kx and vp1.x < -vp1.z * kx and vp2.x < -vp2.z * kx) or
-            (vp0.x > vp0.z * kx and vp1.x > vp1.z * kx and vp2.x > vp2.z * kx) or
-            (vp0.y < -vp0.z * ky and vp1.y < -vp1.z * ky and vp2.y < -vp2.z * ky) or
-            (vp0.y > vp0.z * ky and vp1.y > vp1.z * ky and vp2.y > vp2.z * ky)) continue;
+        const lv0 = fetchProcLitVert(cam, alights, vc, epoch_hi, tr.v0, tr.emissive, tr.spec);
+        const lv1 = fetchProcLitVert(cam, alights, vc, epoch_hi, tr.v1, tr.emissive, tr.spec);
+        const lv2 = fetchProcLitVert(cam, alights, vc, epoch_hi, tr.v2, tr.emissive, tr.spec);
+        if (lv0.v.z < 0.12 and lv1.v.z < 0.12 and lv2.v.z < 0.12) continue;
+        if (lv0.v.z > 56.0 and lv1.v.z > 56.0 and lv2.v.z > 56.0) continue;
+        if ((lv0.v.x < -lv0.v.z * kx and lv1.v.x < -lv1.v.z * kx and lv2.v.x < -lv2.v.z * kx) or
+            (lv0.v.x > lv0.v.z * kx and lv1.v.x > lv1.v.z * kx and lv2.v.x > lv2.v.z * kx) or
+            (lv0.v.y < -lv0.v.z * ky and lv1.v.y < -lv1.v.z * ky and lv2.v.y < -lv2.v.z * ky) or
+            (lv0.v.y > lv0.v.z * ky and lv1.v.y > lv1.v.z * ky and lv2.v.y > lv2.v.z * ky)) continue;
 
-        const n1 = Vec3{ .x = @as(f32, @floatFromInt(mv1.nx)) * inv127, .y = @as(f32, @floatFromInt(mv1.ny)) * inv127, .z = @as(f32, @floatFromInt(mv1.nz)) * inv127 };
-        const n2 = Vec3{ .x = @as(f32, @floatFromInt(mv2.nx)) * inv127, .y = @as(f32, @floatFromInt(mv2.ny)) * inv127, .z = @as(f32, @floatFromInt(mv2.nz)) * inv127 };
-        const em = @as(f32, @floatFromInt(tr.emissive)) * inv255;
-        const sp = @as(f32, @floatFromInt(tr.spec)) * inv255;
-
-        const b0: Rgb = .{ .r = @as(f32, @floatFromInt(mv0.lr)) * inv128, .g = @as(f32, @floatFromInt(mv0.lg)) * inv128, .b = @as(f32, @floatFromInt(mv0.lb)) * inv128 };
-        const b1: Rgb = .{ .r = @as(f32, @floatFromInt(mv1.lr)) * inv128, .g = @as(f32, @floatFromInt(mv1.lg)) * inv128, .b = @as(f32, @floatFromInt(mv1.lb)) * inv128 };
-        const b2: Rgb = .{ .r = @as(f32, @floatFromInt(mv2.lr)) * inv128, .g = @as(f32, @floatFromInt(mv2.lg)) * inv128, .b = @as(f32, @floatFromInt(mv2.lb)) * inv128 };
-        const c0 = shadeProcVertex(cam, alights, p0, n0, b0, sp, em);
-        const c1 = shadeProcVertex(cam, alights, p1, n1, b1, sp, em);
-        const c2 = shadeProcVertex(cam, alights, p2, n2, b2, sp, em);
         cam.cur_mat = if (g_is_d3m5) tr.tex_id else 0;
-        emitClippedTri(
-            cam,
-            .{ .v = vp0, .r = c0.r, .g = c0.g, .b = c0.b, .u = mv0.u, .tv = mv0.v },
-            .{ .v = vp1, .r = c1.r, .g = c1.g, .b = c1.b, .u = mv1.u, .tv = mv1.v },
-            .{ .v = vp2, .r = c2.r, .g = c2.g, .b = c2.b, .u = mv2.u, .tv = mv2.v },
-        );
+        emitClippedTri(cam, lv0, lv1, lv2);
     }
 }
 

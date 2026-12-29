@@ -226,13 +226,32 @@ pub fn fileCount() u64 {
     return if (live) |*v| v.root.files.count else 0;
 }
 
-/// Return the byte size of a file on REMOXFS v3, or null if absent.
-pub fn statFileSize(name: []const u8) ?u32 {
+pub const FileMeta = struct {
+    size: u32 = 0,
+    crc: u32 = 0,
+    txg: u64 = 0,
+
+    pub fn eql(a: FileMeta, b: FileMeta) bool {
+        return a.size == b.size and a.crc == b.crc and a.txg == b.txg;
+    }
+};
+
+/// Return size, CRC32, and committing transaction group of a file on REMOXFS v3, or null if absent.
+pub fn statFileMeta(name: []const u8) ?FileMeta {
     const flags = posix_fs_lock.lockIrqSave();
     defer posix_fs_lock.unlockIrqRestore(flags);
     const v = if (live) |*vol| vol else return null;
     const e = (v.lookup(name, false) catch return null) orelse return null;
-    return @intCast(@min(e.size, 0xFFFF_FFFF));
+    return .{
+        .size = @intCast(@min(e.size, 0xFFFF_FFFF)),
+        .crc = e.crc,
+        .txg = e.txg,
+    };
+}
+
+/// Return the byte size of a file on REMOXFS v3, or null if absent.
+pub fn statFileSize(name: []const u8) ?u32 {
+    return if (statFileMeta(name)) |m| m.size else null;
 }
 
 /// Read up to `dst.len` bytes starting at `offset` from a REMOXFS v3 file.
@@ -292,6 +311,27 @@ pub fn rollbackSnapshot(name: []const u8) bool {
     const v = if (live) |*vol| vol else return false;
     v.rollback(name) catch return false;
     return true;
+}
+
+pub fn deleteSnapshot(name: []const u8) bool {
+    const flags = posix_fs_lock.lockIrqSave();
+    defer posix_fs_lock.unlockIrqRestore(flags);
+    const v = if (live) |*vol| vol else return false;
+    v.deleteSnapshot(name) catch return false;
+    return true;
+}
+
+/// Run crash-safe two-phase CoW space reclamation on the mounted REMOXFS v3 volume.
+pub fn reclaimSpace(out: []u8) []const u8 {
+    const flags = posix_fs_lock.lockIrqSave();
+    defer posix_fs_lock.unlockIrqRestore(flags);
+    const v = if (live) |*vol| vol else return "REMOXFS v3 not mounted\n";
+    const st = v.reclaim() catch |err| {
+        return std.fmt.bufPrint(out, "REMOXFS v3 reclaim failed: {s} (hint: prune snapshots via fs-rmsnap first)\n", .{@errorName(err)}) catch out[0..0];
+    };
+    return std.fmt.bufPrint(out, "REMOXFS v3 reclaimed {d} KiB ({d} -> {d} KiB used, {d} live files, txg={d})\n", .{
+        st.reclaimed_sectors / 2, st.before_sectors / 2, st.after_sectors / 2, st.live_files, v.root.txg,
+    }) catch out[0..0];
 }
 
 pub fn seedUnixHierarchy() bool {
@@ -396,8 +436,12 @@ test "pure REMOXFS v3 native format, write, remount, read, snapshot, and rollbac
     const earlier = &@as([1200]u8, @splat(1));
     const later = &@as([1200]u8, @splat(2));
     try t.expect(writeFile("etc/a", earlier, .text, "me"));
+    const m1 = statFileMeta("etc/a").?;
     try t.expect(createSnapshot("prior"));
     try t.expect(writeFile("etc/a", later, .text, "me"));
+    const m2 = statFileMeta("etc/a").?;
+    try t.expectEqual(m1.size, m2.size);
+    try t.expect(!m1.eql(m2)); // Same-size replacement MUST change CRC32 & txg for cache invalidation!
     try t.expect(mount());
     try t.expect(live != null);
     var dst: [2048]u8 = undefined;

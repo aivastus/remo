@@ -100,10 +100,10 @@ const ROQ_INTROID_MAX: usize = 10 * 1024 * 1024;
 const ROQ_LOOP_ADDR: usize = 0x2710_0000; // 625 MiB mark (10 MiB in-RAM cache for usr/share/doom3-introloop.roq)
 const ROQ_LOOP_MAX: usize = 10 * 1024 * 1024;
 var d3p_loaded_len: u32 = 0;
-var d3p_loaded_pkg_sz: u32 = 0;
+var d3p_loaded_meta: remoxfs.FileMeta = .{};
 var d3l_loaded_idx: u32 = 0xFFFF_FFFF;
 var d3l_loaded_len: u32 = 0;
-var d3l_loaded_pkg_sz: u32 = 0;
+var d3l_loaded_meta: remoxfs.FileMeta = .{};
 var roq_idlogo_len: u32 = 0;
 var roq_introid_len: u32 = 0;
 var roq_loop_len: u32 = 0;
@@ -168,17 +168,18 @@ const CAMPAIGN_LEVELS = [_][]const u8{
 fn ensureAssetPackLoaded() void {
     const dst_ptr: [*]u8 = @ptrFromInt(D3P_RAM_ADDR);
     // 1. Primary path: Native REMOX Package (`usr/share/doom3-data.rpg` -> member `doom3.d3p`, XZ + per-chunk CRC32!)
-    if (remoxfs.statFileSize("usr/share/doom3-data.rpg")) |pkg_sz| {
-        if (pkg_sz > 0 and d3p_loaded_len > 0 and d3p_loaded_pkg_sz == pkg_sz) return;
+    //    Keyed on (size, CRC32, txg) so even a same-size package replacement invalidates the RAM cache!
+    if (remoxfs.statFileMeta("usr/share/doom3-data.rpg")) |meta| {
+        if (meta.size > 0 and d3p_loaded_len > 0 and d3p_loaded_meta.eql(meta)) return;
         const t0 = hw.nowUs();
         const scratch_ptr: [*]u8 = @ptrFromInt(D3P_SCRATCH_ADDR);
         multikernel.beat(0);
         if (rpg.loadMember("usr/share/doom3-data.rpg", "doom3.d3p", scratch_ptr[0..D3P_SCRATCH_BYTES], dst_ptr[0..D3P_MAX_BYTES])) |unpacked| {
             d3p_loaded_len = @intCast(unpacked.len);
-            d3p_loaded_pkg_sz = pkg_sz;
+            d3p_loaded_meta = meta;
             const ms = (hw.nowUs() -% t0) / 1000;
-            log_mod.logFmt("[DOOM3] Unpacked usr/share/doom3-data.rpg ({d} B -> {d} B, CRC32 OK) @ 0x{X:0>8} in {d} ms", .{
-                pkg_sz, unpacked.len, D3P_RAM_ADDR, ms,
+            log_mod.logFmt("[DOOM3] Unpacked usr/share/doom3-data.rpg ({d} B -> {d} B, CRC32={X:0>8} txg={d}) @ 0x{X:0>8} in {d} ms", .{
+                meta.size, unpacked.len, meta.crc, meta.txg, D3P_RAM_ADDR, ms,
             });
             return;
         } else |err| {
@@ -187,9 +188,10 @@ fn ensureAssetPackLoaded() void {
     }
 
     // 2. Fallback path: raw `assets/doom3.d3p`
-    const total_sz = remoxfs.statFileSize("assets/doom3.d3p") orelse return;
+    const raw_meta = remoxfs.statFileMeta("assets/doom3.d3p") orelse return;
+    const total_sz = raw_meta.size;
     if (total_sz == 0 or total_sz > D3P_MAX_BYTES) return;
-    if (d3p_loaded_len == total_sz and d3p_loaded_pkg_sz == 0) return;
+    if (d3p_loaded_len == total_sz and d3p_loaded_meta.eql(raw_meta)) return;
     const t0 = hw.nowUs();
     var off: usize = 0;
     const chunk: usize = 256 * 1024;
@@ -205,7 +207,7 @@ fn ensureAssetPackLoaded() void {
     }
     if (off != total_sz) return;
     d3p_loaded_len = total_sz;
-    d3p_loaded_pkg_sz = 0;
+    d3p_loaded_meta = raw_meta;
     const ms = (hw.nowUs() -% t0) / 1000;
     log_mod.logFmt("[DOOM3] Cached real Doom 3 pack assets/doom3.d3p ({d} B) @ 0x{X:0>8} in {d} ms", .{
         total_sz, D3P_RAM_ADDR, ms,
@@ -229,9 +231,9 @@ fn hostLoadLevel(level_idx: u32, out_len: *u32) callconv(.c) ?[*]const u8 {
     const dst_ptr: [*]u8 = @ptrFromInt(D3L_RAM_ADDR);
     const scratch_ptr: [*]u8 = @ptrFromInt(D3P_SCRATCH_ADDR);
     // 1. Prefer High-Fidelity Photoreal D3M5 package (`usr/share/doom3-hq.rpg`) when present for this level!
-    if (remoxfs.statFileSize("usr/share/doom3-hq.rpg")) |hq_sz| {
+    if (remoxfs.statFileMeta("usr/share/doom3-hq.rpg")) |hq_meta| {
         const hq_key = level_idx | 0x8000_0000;
-        if (d3l_loaded_idx == hq_key and d3l_loaded_len > 0 and d3l_loaded_pkg_sz == hq_sz) {
+        if (d3l_loaded_idx == hq_key and d3l_loaded_len > 0 and d3l_loaded_meta.eql(hq_meta)) {
             out_len.* = d3l_loaded_len;
             return dst_ptr;
         }
@@ -241,21 +243,21 @@ fn hostLoadLevel(level_idx: u32, out_len: *u32) callconv(.c) ?[*]const u8 {
         if (rpg.loadMember("usr/share/doom3-hq.rpg", member, scratch_ptr[0..D3P_SCRATCH_BYTES], dst_ptr[0..D3L_MAX_BYTES])) |unpacked| {
             d3l_loaded_idx = hq_key;
             d3l_loaded_len = @intCast(unpacked.len);
-            d3l_loaded_pkg_sz = hq_sz;
+            d3l_loaded_meta = hq_meta;
             const ms = (hw.nowUs() -% t0) / 1000;
-            log_mod.logFmt("[DOOM3] Streamed PHOTOREAL HQ level #{d} ({s}: {d} B, CRC32 OK) in {d} ms", .{
-                level_idx, member, unpacked.len, ms,
+            log_mod.logFmt("[DOOM3] Streamed PHOTOREAL HQ level #{d} ({s}: {d} B, CRC32={X:0>8} txg={d}) in {d} ms", .{
+                level_idx, member, unpacked.len, hq_meta.crc, hq_meta.txg, ms,
             });
             out_len.* = d3l_loaded_len;
             return dst_ptr;
         } else |_| {}
     }
     // 2. Standard 28-level campaign package (`usr/share/doom3-campaign.rpg`)
-    const pkg_sz = remoxfs.statFileSize("usr/share/doom3-campaign.rpg") orelse {
+    const pkg_meta = remoxfs.statFileMeta("usr/share/doom3-campaign.rpg") orelse {
         out_len.* = 0;
         return null;
     };
-    if (d3l_loaded_idx == level_idx and d3l_loaded_len > 0 and d3l_loaded_pkg_sz == pkg_sz) {
+    if (d3l_loaded_idx == level_idx and d3l_loaded_len > 0 and d3l_loaded_meta.eql(pkg_meta)) {
         out_len.* = d3l_loaded_len;
         return dst_ptr;
     }
@@ -265,10 +267,10 @@ fn hostLoadLevel(level_idx: u32, out_len: *u32) callconv(.c) ?[*]const u8 {
     if (rpg.loadMember("usr/share/doom3-campaign.rpg", member, scratch_ptr[0..D3P_SCRATCH_BYTES], dst_ptr[0..D3L_MAX_BYTES])) |unpacked| {
         d3l_loaded_idx = level_idx;
         d3l_loaded_len = @intCast(unpacked.len);
-        d3l_loaded_pkg_sz = pkg_sz;
+        d3l_loaded_meta = pkg_meta;
         const ms = (hw.nowUs() -% t0) / 1000;
-        log_mod.logFmt("[DOOM3] Streamed campaign level #{d} ({s}: {d} B, CRC32 OK) in {d} ms", .{
-            level_idx, member, unpacked.len, ms,
+        log_mod.logFmt("[DOOM3] Streamed campaign level #{d} ({s}: {d} B, CRC32={X:0>8} txg={d}) in {d} ms", .{
+            level_idx, member, unpacked.len, pkg_meta.crc, pkg_meta.txg, ms,
         });
         out_len.* = d3l_loaded_len;
         return dst_ptr;
@@ -526,6 +528,7 @@ pub fn run(stats: *net_mod.LiveStats, net_stack: *net_mod.NetStack) u8 {
     const drop_thresh_us: u32 = if (is_hd60) 19_000 else 36_000;
     var frame_idx: u32 = 0;
     var bench_t0: u64 = hw.nowUs();
+    var prev_bench_frame_t0: u64 = bench_t0;
     var sum_cpu_us: u64 = 0;
     var sum_bin_us: u64 = 0;
     var sum_ren_us: u64 = 0;
@@ -722,6 +725,7 @@ pub fn run(stats: *net_mod.LiveStats, net_stack: *net_mod.NetStack) u8 {
                 // Reset bench clock AFTER initial on-demand level stream completes on frame 0!
                 if (bench_mode or playbench_mode) {
                     bench_t0 = hw.nowUs();
+                    prev_bench_frame_t0 = bench_t0;
                     hdmi_audio.resetAudioQuality();
                 }
                 const t0 = hw.nowUs();
@@ -896,7 +900,11 @@ pub fn run(stats: *net_mod.LiveStats, net_stack: *net_mod.NetStack) u8 {
             svc.pump_audio();
 
             if (playbench_mode) {
-                const f_us: u32 = @truncate(hw.nowUs() -% frame_t0);
+                // Measure COMPLETE wall-clock frame interval (including net_stack.poll, step_and_snap,
+                // Core 1/2 T&L sync, merge_c2, V3D 12-QPU, HUD, and HVS VSync!) for honest 1%-low FPS!
+                const now_done = hw.nowUs();
+                const f_us: u32 = @truncate(now_done -% prev_bench_frame_t0);
+                prev_bench_frame_t0 = now_done;
                 // Ignore frame 0 (level stream startup spike already excluded from bench_t0!)
                 if (frame_idx > 0) {
                     const hi = @min(frame_idx - 1, g_frame_us_hist.len - 1);

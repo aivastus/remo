@@ -75,6 +75,63 @@ pub fn build(b: *std.Build) void {
     b.getInstallStep().dependOn(&b.addInstallBinFile(ada_nav_rapp, "ada_nav.rapp").step);
     b.getInstallStep().dependOn(&b.addInstallBinFile(stress_rapp, "smp_stress.rapp").step);
     b.getInstallStep().dependOn(&b.addInstallBinFile(exploit_rapp, "rogue_exploit.rapp").step);
+
+    // Unified `zig build test` target: runs all host Zig unit tests + Python package tests!
+    const test_step = b.step("test", "Run all Zig unit tests and Python package verification");
+    const host_target = b.standardTargetOptions(.{});
+    const host_cfg = b.addOptions();
+    host_cfg.addOption(bool, "corridor", false);
+    host_cfg.addOption([]const u8, "kernel_name", "kernel7");
+    host_cfg.addOption(bool, "is_armv7", true);
+    host_cfg.addOption(u32, "periph_base", 0x3F00_0000);
+    const host_cfg_mod = host_cfg.createModule();
+
+    const unit_test_files = [_][]const u8{
+        "src/aac.zig",
+        "src/cta.zig",
+        "src/display_profile.zig",
+        "src/edge_preview.zig",
+        "src/foundation_abi.zig",
+        "src/foundation_crypto.zig",
+        "src/foundation_policy.zig",
+        "src/io_queue.zig",
+        "src/kernel_delta.zig",
+        "src/mailbox_crc.zig",
+        "src/outline.zig",
+        "src/player_scene.zig",
+        "src/pointer.zig",
+        "src/posix_shm.zig",
+        "src/posix_vfs.zig",
+        "src/remoxfs.zig",
+        "src/remoxfs3.zig",
+        "src/rgb_pattern.zig",
+        "src/rotation.zig",
+        "src/rpg.zig",
+        "src/rt_partition.zig",
+        "src/service_image.zig",
+        "src/sin_city.zig",
+        "src/ssh.zig",
+        "src/tandem.zig",
+        "src/testcard.zig",
+        "src/torus_scene.zig",
+        "src/uhd.zig",
+        "src/vector.zig",
+    };
+    inline for (unit_test_files) |src_path| {
+        const tmod = b.createModule(.{
+            .root_source_file = b.path(src_path),
+            .target = host_target,
+            .optimize = .Debug,
+            .imports = &.{
+                .{ .name = "build_config", .module = host_cfg_mod },
+            },
+        });
+        const texe = b.addTest(.{ .root_module = tmod });
+        const trun = b.addRunArtifact(texe);
+        test_step.dependOn(&trun.step);
+    }
+    const py_rpg = b.addSystemCommand(&.{ "python3", "tools/test_rpg.py" });
+    test_step.dependOn(&py_rpg.step);
 }
 
 fn addAdaRappApp(

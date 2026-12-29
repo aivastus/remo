@@ -1,0 +1,36 @@
+name: REMOX CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  build-and-verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install QEMU ARM & Python cryptography
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y qemu-system-arm binutils-arm-none-eabi python3-cryptography
+
+      - name: Setup Zig 0.17.1
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+
+      - name: Run unified Zig unit tests + Python RPG tests
+        run: zig build test
+
+      - name: Build Pi 2 kernel, all 7 signed Matrix services, and .rapp apps
+        run: zig build -Dpi2-only
+
+      - name: Audit PL2 Foundation (<= 16 KiB, 0 VFP/NEON, 0 indirect calls)
+        run: python3 tools/check_hyp.py zig-out/bin/kernel7.elf
+
+      - name: Verify 4-core EL2 HYP + Stage-2 W^X + peripheral fences in QEMU
+        run: python3 tools/test-hyp.py
