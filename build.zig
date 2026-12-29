@@ -4,6 +4,7 @@ pub fn build(b: *std.Build) void {
     // Default to ReleaseFast (-O3) so bare-metal Pi 1 runs full-speed without extra flags.
     const debug_mode = b.option(bool, "debug", "Build unoptimized Debug kernels") orelse false;
     const optimize: std.builtin.OptimizeMode = if (debug_mode) .Debug else .ReleaseFast;
+    const with_nexus7 = b.option(bool, "nexus7", "Build optional Nexus 7 service (requires ../nexus7)") orelse hasNexus7(b);
 
     if (!(b.option(bool, "pi2-only", "Skip the legacy ARMv6 image and its embedded assets") orelse false)) {
         // kernel.img — Raspberry Pi 1 (A/B/A+/B+) & Pi Zero / Zero W (BCM2835, ARM1176JZF-S ARMv6 + VFPv2)
@@ -20,6 +21,7 @@ pub fn build(b: *std.Build) void {
             .start_asm = "src/start_v6.S",
             .is_armv7 = false,
             .periph_base = 0x2000_0000,
+            .with_nexus7 = true,
         });
 
         b.getInstallStep().dependOn(&b.addInstallBinFile(rpi1_bin, "kernel.img").step);
@@ -39,6 +41,7 @@ pub fn build(b: *std.Build) void {
         .start_asm = "src/start_v7.S",
         .is_armv7 = true,
         .periph_base = 0x3F00_0000,
+        .with_nexus7 = with_nexus7,
     });
 
     b.getInstallStep().dependOn(&b.addInstallBinFile(rpi2_bin, "kernel7.img").step);
@@ -226,7 +229,13 @@ const KernelSpec = struct {
     start_asm: []const u8,
     is_armv7: bool,
     periph_base: u32,
+    with_nexus7: bool,
 };
+
+fn hasNexus7(b: *std.Build) bool {
+    b.root.root_dir.handle.access(b.graph.io, "../nexus7/src/engine/root.zig", .{}) catch return false;
+    return true;
+}
 
 fn addRpiKernel(b: *std.Build, spec: KernelSpec) std.Build.LazyPath {
     const corridor = spec.is_armv7 and (b.option(bool, "corridor", "Build the P2D3 corridor from the sibling working tree") orelse false);
@@ -236,7 +245,7 @@ fn addRpiKernel(b: *std.Build, spec: KernelSpec) std.Build.LazyPath {
     cfg_opts.addOption(bool, "is_armv7", spec.is_armv7);
     cfg_opts.addOption(u32, "periph_base", spec.periph_base);
 
-    const engine_mod = createNexus7EngineModule(b, spec);
+    const engine_mod: ?*std.Build.Module = if (!spec.is_armv7 or spec.with_nexus7) createNexus7EngineModule(b, spec) else null;
 
     const compact = spec.is_armv7 and spec.optimize != .debug and (b.option(bool, "compact", "Optimize the Pi 2 resident image for size") orelse true);
     const kernel_mod = b.createModule(.{
@@ -252,7 +261,7 @@ fn addRpiKernel(b: *std.Build, spec: KernelSpec) std.Build.LazyPath {
         .stack_protector = false,
         .sanitize_c = .off,
     });
-    if (!spec.is_armv7) kernel_mod.addImport("engine", engine_mod);
+    if (!spec.is_armv7) kernel_mod.addImport("engine", engine_mod.?);
     var corridor_module: ?*std.Build.Module = null;
     if (corridor) {
         const root = b.option([]const u8, "p2d3", "Path to the P2D3 working tree") orelse "../p2d3";
@@ -275,33 +284,36 @@ fn addRpiKernel(b: *std.Build, spec: KernelSpec) std.Build.LazyPath {
         kernel_mod.addAnonymousImport("service.pub", .{ .root_source_file = key });
         const services = b.step("services", "Build signed Matrix disk services");
         inline for (.{ "quickjs", "nexus7", "tvcal", "desktop", "scenes", "quake", "doom3" }) |name| {
-            const js = comptime std.mem.eql(u8, name, "quickjs");
-            const qk = comptime std.mem.eql(u8, name, "quake");
-            const module = b.createModule(.{
-                .root_source_file = b.path(if (js) "src/js_service.zig" else if (comptime std.mem.eql(u8, name, "nexus7")) "src/player_service.zig" else "src/" ++ name ++ "_service.zig"),
-                .target = spec.target,
-                .optimize = spec.optimize,
-                .single_threaded = false,
-                .stack_check = false,
-                .stack_protector = false,
-                .sanitize_c = .off,
-            });
-            module.addImport("build_config", cfg_opts.createModule());
-            if (comptime std.mem.eql(u8, name, "scenes")) {
-                if (corridor_module) |scene| module.addImport("p2d3", scene);
+            const is_nexus7 = comptime std.mem.eql(u8, name, "nexus7");
+            if (!is_nexus7 or spec.with_nexus7) {
+                const js = comptime std.mem.eql(u8, name, "quickjs");
+                const qk = comptime std.mem.eql(u8, name, "quake");
+                const module = b.createModule(.{
+                    .root_source_file = b.path(if (js) "src/js_service.zig" else if (is_nexus7) "src/player_service.zig" else "src/" ++ name ++ "_service.zig"),
+                    .target = spec.target,
+                    .optimize = spec.optimize,
+                    .single_threaded = false,
+                    .stack_check = false,
+                    .stack_protector = false,
+                    .sanitize_c = .off,
+                });
+                module.addImport("build_config", cfg_opts.createModule());
+                if (comptime std.mem.eql(u8, name, "scenes")) {
+                    if (corridor_module) |scene| module.addImport("p2d3", scene);
+                }
+                if (js) addQuickJs(b, module) else if (qk) addQuake(b, module) else if (is_nexus7) module.addImport("engine", engine_mod.?);
+                const service = b.addExecutable(.{ .name = name ++ ".elf", .root_module = module, .linkage = .static });
+                service.entry = .{ .symbol_name = "service_api" };
+                service.setLinkerScript(b.path("services/" ++ name ++ ".ld"));
+                const sign = b.addSystemCommand(&.{"python3"});
+                sign.addFileArg(tool);
+                sign.addArgs(&.{ "sign", name });
+                sign.addFileArg(service.getEmittedBin());
+                sign.addFileArg(key);
+                const install = b.addInstallBinFile(sign.addOutputFileArg(name ++ ".rms"), name ++ ".rms");
+                services.dependOn(&install.step);
+                b.getInstallStep().dependOn(&install.step);
             }
-            if (js) addQuickJs(b, module) else if (qk) addQuake(b, module) else if (comptime std.mem.eql(u8, name, "nexus7")) module.addImport("engine", engine_mod);
-            const service = b.addExecutable(.{ .name = name ++ ".elf", .root_module = module, .linkage = .static });
-            service.entry = .{ .symbol_name = "service_api" };
-            service.setLinkerScript(b.path("services/" ++ name ++ ".ld"));
-            const sign = b.addSystemCommand(&.{"python3"});
-            sign.addFileArg(tool);
-            sign.addArgs(&.{ "sign", name });
-            sign.addFileArg(service.getEmittedBin());
-            sign.addFileArg(key);
-            const install = b.addInstallBinFile(sign.addOutputFileArg(name ++ ".rms"), name ++ ".rms");
-            services.dependOn(&install.step);
-            b.getInstallStep().dependOn(&install.step);
         }
     }
 

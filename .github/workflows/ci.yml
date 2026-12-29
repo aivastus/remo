@@ -10,13 +10,19 @@ jobs:
   build-and-verify:
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
+      - name: Checkout SHA-256 repository
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          git init --object-format=sha256 .
+          git remote add origin "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          git fetch --depth=1 origin "${GITHUB_SHA}" || git fetch --depth=1 origin "${GITHUB_REF}"
+          git checkout --detach FETCH_HEAD
 
-      - name: Install QEMU ARM & Python cryptography
+      - name: Install QEMU ARM, ARM binutils, and OpenSSL
         run: |
           sudo apt-get update
-          sudo apt-get install -y qemu-system-arm binutils-arm-none-eabi python3-cryptography
+          sudo apt-get install -y qemu-system-arm binutils-arm-none-eabi openssl
 
       - name: Setup Zig 0.17.1
         uses: mlugg/setup-zig@v2
@@ -26,8 +32,8 @@ jobs:
       - name: Run unified Zig unit tests + Python RPG tests
         run: zig build test
 
-      - name: Build Pi 2 kernel, all 7 signed Matrix services, and .rapp apps
-        run: zig build -Dpi2-only
+      - name: Build Pi 2 kernel, signed Matrix services, and .rapp apps
+        run: zig build -Dpi2-only -Dnexus7=false
 
       - name: Audit PL2 Foundation (<= 16 KiB, 0 VFP/NEON, 0 indirect calls)
         run: python3 tools/check_hyp.py zig-out/bin/kernel7.elf
