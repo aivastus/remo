@@ -59,6 +59,8 @@ pub fn build(b: *std.Build) void {
     const rtos_rapp = addRappApp(b, rpi2_target, optimize, "posix_rtos", "apps/posix_rtos.zig");
     const child_rapp = addRappApp(b, rpi2_target, optimize, "posix_child", "apps/posix_child.zig");
     const cert_rapp = addRappApp(b, rpi2_target, optimize, "rtos_cert", "apps/rtos_cert.zig");
+    const gauntlet_rapp = addRappApp(b, rpi2_target, .ReleaseFast, "rtos_gauntlet", "apps/rtos_gauntlet.zig");
+    const gwork_rapp = addRappApp(b, rpi2_target, .ReleaseFast, "gauntlet_worker", "apps/gauntlet_worker.zig");
     const ada_hello_rapp = addAdaRappApp(b, rpi2_target, optimize, "ada_hello", "apps/ada_hello.adb", "Ada 2012 Hello");
     const ada_nav_rapp = addAdaRappApp(b, rpi2_target, optimize, "ada_nav", "apps/ada_nav.adb", "Ada Tandem Nav");
     const stress_rapp = addRappApp(b, rpi2_target, optimize, "smp_stress", "apps/smp_stress.zig");
@@ -67,6 +69,8 @@ pub fn build(b: *std.Build) void {
     b.getInstallStep().dependOn(&b.addInstallBinFile(rtos_rapp, "posix_rtos.rapp").step);
     b.getInstallStep().dependOn(&b.addInstallBinFile(child_rapp, "posix_child.rapp").step);
     b.getInstallStep().dependOn(&b.addInstallBinFile(cert_rapp, "rtos_cert.rapp").step);
+    b.getInstallStep().dependOn(&b.addInstallBinFile(gauntlet_rapp, "rtos_gauntlet.rapp").step);
+    b.getInstallStep().dependOn(&b.addInstallBinFile(gwork_rapp, "gauntlet_worker.rapp").step);
     b.getInstallStep().dependOn(&b.addInstallBinFile(ada_hello_rapp, "ada_hello.rapp").step);
     b.getInstallStep().dependOn(&b.addInstallBinFile(ada_nav_rapp, "ada_nav.rapp").step);
     b.getInstallStep().dependOn(&b.addInstallBinFile(stress_rapp, "smp_stress.rapp").step);

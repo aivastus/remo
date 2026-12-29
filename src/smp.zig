@@ -122,9 +122,41 @@ pub fn installVectors() void {
     hw.isb();
 }
 
-/// Enable the ARM Generic Physical Timer (CNTP) 100 Hz IRQ on the current core!
+/// Enable ARMv7 Cortex-A7 1-cycle hardware PMU Cycle Counter (`PMCCNTR`) for BOTH PL1 & PL0!
+pub inline fn initCorePmu() void {
+    if (!hw.IS_ARMV7) return;
+    asm volatile (
+        \\mov r0, #1
+        \\mcr p15, 0, r0, c9, c14, 0   @ PMUSERENR.EN = 1 (allow PL0 read of PMCCNTR)
+        \\mov r0, #0x80000000
+        \\mcr p15, 0, r0, c9, c12, 1   @ PMCNTENSET.C = 1 (enable cycle counter)
+        \\mov r0, #5
+        \\mcr p15, 0, r0, c9, c12, 0   @ PMCR: E=1, C=1 (reset & start 1:1 cycle counter)
+        ::: .{ .r0 = true, .memory = true });
+    hw.isb();
+}
+
+/// Read Cortex-A7 32-bit hardware CPU cycle counter (`PMCCNTR`, ~1 ns resolution @ 1 GHz).
+pub inline fn readPmccntr() u32 {
+    if (!hw.IS_ARMV7) return 0;
+    return asm volatile ("mrc p15, 0, %[r], c9, c13, 0"
+        : [r] "=r" (-> u32),
+    );
+}
+
+/// Read signed `CNTP_TVAL` countdown register (negative value on IRQ entry = exact hardware IRQ latency!).
+pub inline fn readCntpTval() i32 {
+    if (!hw.IS_ARMV7) return 0;
+    const raw = asm volatile ("mrc p15, 0, %[r], c14, c2, 0"
+        : [r] "=r" (-> u32),
+    );
+    return @bitCast(raw);
+}
+
+/// Enable the ARM Generic Physical Timer (CNTP) 100 Hz IRQ + PMU Cycle Counter on the current core!
 pub fn initCoreTimer(cid: u32) void {
     if (!hw.IS_ARMV7) return;
+    initCorePmu();
     // Route Non-Secure Physical Timer IRQ (bit 1 = nCNTPNSIRQ) to this core's IRQ line
     // while preserving EL2's un-maskable CNTHP FIQ bit (bit 6 = 0x40)!
     const cur = hw.read32(CORE_TIMER_IRQCNTL_BASE + cid * 4);
@@ -144,15 +176,15 @@ pub fn initCoreTimer(cid: u32) void {
 pub var input_period: u32 = 0;
 
 /// Program THIS core's ARM Generic Physical Timer (`CNTP_TVAL`) for an exact microsecond one-shot
-/// wakeup (`delta_us`), clamped cleanly to `[10 us .. quantum_ms]` (tickless hard-RT scheduling!).
+/// wakeup (`delta_us`), rounded UP with +1 us crystal margin to eliminate double-IRQ early wakeups!
 pub inline fn armCoreTimerUs(cid: u32, delta_us: u32) void {
     if (!hw.IS_ARMV7) return;
     const hz: u64 = if (timer_freq_hz != 0) timer_freq_hz else 19_200_000;
-    const req_ticks: u64 = (@as(u64, delta_us) * hz) / 1_000_000;
+    const req_ticks: u64 = ((@as(u64, delta_us) + 1) * hz + 999_999) / 1_000_000;
     var ticks: u32 = @intCast(@min(req_ticks, @as(u64, quantum_ticks)));
     const input_ticks = @atomicLoad(u32, &input_period, .acquire);
     if (input_ticks != 0 and cid == 1) ticks = @min(ticks, input_ticks);
-    // Floor at ~10 us (200 ticks @ 19.2 MHz) to prevent zero-countdown IRQ storms.
+    // Floor at ~10 us (192 ticks @ 19.2 MHz) to prevent zero-countdown IRQ storms.
     const min_ticks: u32 = @intCast(@max((hz * 10) / 1_000_000, 128));
     if (ticks < min_ticks) ticks = min_ticks;
     asm volatile ("mcr p15, 0, %[t], c14, c2, 0"

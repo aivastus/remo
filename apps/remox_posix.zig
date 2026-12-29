@@ -67,6 +67,7 @@ pub const SYS_PI_MUTEX: u32 = 352;
 pub const SYS_POSIX_SPAWN: u32 = 353;
 pub const SYS_SHM_OPEN: u32 = 354;
 pub const SYS_TANDEM_VOTE: u32 = 355;
+pub const SYS_SET_PRIO: u32 = 356;
 
 pub const O_CREAT: u32 = 0x40;
 pub const PROT_READ: u32 = 1;
@@ -313,6 +314,23 @@ pub inline fn munmap(addr: u32, len: u32) i32 {
           [a1] "{r1}" (len),
           [a2] "{r2}" (@as(u32, 0)),
         : .{ .r3 = true, .r12 = true, .lr = true, .memory = true }
+    );
+}
+
+pub inline fn set_prio(prio: u32, core_pin: u32) i32 {
+    return asm volatile ("svc #0"
+        : [ret] "={r0}" (-> i32),
+        : [n] "{r7}" (SYS_SET_PRIO),
+          [a0] "{r0}" (prio),
+          [a1] "{r1}" (core_pin),
+        : .{ .r2 = true, .r3 = true, .r12 = true, .lr = true, .memory = true }
+    );
+}
+
+/// Read Cortex-A7 1-cycle hardware PMU Cycle Counter (`PMCCNTR`) directly from PL0 (~1 ns resolution)!
+pub inline fn read_pmccntr() u32 {
+    return asm volatile ("mrc p15, 0, %[r], c9, c13, 0"
+        : [r] "=r" (-> u32),
     );
 }
 

@@ -229,6 +229,7 @@ pub const SYS_PI_MUTEX: u32 = 352;
 pub const SYS_POSIX_SPAWN: u32 = 353;
 pub const SYS_SHM_OPEN: u32 = 354;
 pub const SYS_TANDEM_VOTE: u32 = 355;
+pub const SYS_SET_PRIO: u32 = 356;
 
 // POSIX-callable wrappers (invoke real ARM `svc #0` on ARMv7!)
 pub fn posixWrite(fd: u32, buf: []const u8) i32 {
@@ -929,8 +930,32 @@ fn rearmTicklessTimerLocked(cid: u32, now_us: u64) void {
     smp.armCoreTimerUs(cid, best_us);
 }
 
+// Exact silicon hardware Timer IRQ response latency stats per core (from -CNTP_TVAL in 19.2 MHz ticks!)
+pub const IrqLatStats = struct {
+    min_ticks: u32 = 0xFFFF_FFFF,
+    max_ticks: u32 = 0,
+    sum_ticks: u64 = 0,
+    samples: u32 = 0,
+};
+pub var irq_lat_stats: [4]IrqLatStats = @splat(.{});
+
 /// Preemptive Timer IRQ Scheduler Entry (called from `remox_irq_entry` in start_v7.S!).
 export fn remoxIrqPreempt(cid: u32, cur_sp: usize) callconv(.c) usize {
+    // 0. Sample EXACT hardware timer IRQ latency (-CNTP_TVAL) BEFORE re-arming!
+    //    Include `tv == 0` (sub-1-tick / <1us hardware IRQ response!) so fast entries aren't excluded.
+    if (hw.IS_ARMV7 and cid < 4 and initialized) {
+        const tv = smp.readCntpTval();
+        if (tv <= 0) {
+            const lag: u32 = @intCast(-tv);
+            if (lag < 50_000) {
+                const st = &irq_lat_stats[cid];
+                if (lag < st.min_ticks) st.min_ticks = lag;
+                if (lag > st.max_ticks) st.max_ticks = lag;
+                st.sum_ticks +%= lag;
+                st.samples +%= 1;
+            }
+        }
+    }
     // 1. Re-arm THIS core's ARM Generic Physical Timer (refined to tickless one-shot below for Cores 1/2!)
     smp.rearmCoreTimer();
 
@@ -1483,24 +1508,32 @@ export fn remoxSvcDispatch(nr: u32, a0: u32, a1: u32, a2: u32) callconv(.c) i32 
             const slot = core_stats[cid].cur_slot;
             if (slot >= MAX_PROCS) return posix_vfs.EBADF;
             const target_pid: u32 = if (a0 == 0) procs[slot].pid else a0;
-            const fl = sched_lock.lockIrqSave();
-            defer sched_lock.unlockIrqRestore(fl);
-            for (4..MAX_PROCS) |idx| {
-                if (procs[idx].pid == target_pid and procs[idx].state != .unused and procs[idx].state != .zombie and procs[idx].state != .sin_city) {
-                    procs[idx].pulses.push(.{
-                        .code = @truncate(a1),
-                        .priority = pi_table.eff_prio[slot],
-                        .value = a2,
-                        .timestamp_us = hw.nowUs(),
-                    });
-                    if (procs[idx].state == .sleeping and pi_table.waiting_on[idx] < 0 and !procs[idx].part.isThrottled(hw.nowUs())) {
-                        procs[idx].wake_us = 0;
-                        procs[idx].state = .ready;
+            var woke_higher = false;
+            {
+                const fl = sched_lock.lockIrqSave();
+                defer sched_lock.unlockIrqRestore(fl);
+                for (4..MAX_PROCS) |idx| {
+                    if (procs[idx].pid == target_pid and procs[idx].state != .unused and procs[idx].state != .zombie and procs[idx].state != .sin_city) {
+                        procs[idx].pulses.push(.{
+                            .code = @truncate(a1),
+                            .priority = pi_table.eff_prio[slot],
+                            .value = a2,
+                            .timestamp_us = hw.nowUs(),
+                        });
+                        if (procs[idx].state == .sleeping and pi_table.waiting_on[idx] < 0 and !procs[idx].part.isThrottled(hw.nowUs())) {
+                            procs[idx].wake_us = 0;
+                            procs[idx].state = .ready;
+                            if (pi_table.eff_prio[idx] < pi_table.eff_prio[slot]) woke_higher = true;
+                        }
+                        break;
                     }
-                    return 0;
-                }
+                } else return posix_vfs.ENOENT;
             }
-            return posix_vfs.ENOENT;
+            if (woke_higher and cid != 0 and hw.IS_ARMV7) {
+                const remox_yield_now = @extern(*const fn () callconv(.c) void, .{ .name = "remox_yield_now" });
+                remox_yield_now();
+            }
+            return 0;
         },
         SYS_PI_MUTEX => {
             const slot = core_stats[cid].cur_slot;
@@ -1508,9 +1541,14 @@ export fn remoxSvcDispatch(nr: u32, a0: u32, a1: u32, a2: u32) callconv(.c) i32 
             const mid: usize = a1;
             if (mid >= rt.MAX_PI_MUTEXES) return posix_vfs.EINVAL;
             switch (a0) {
-                0 => { // lock (blocking with Priority Inheritance!)
+                0 => { // lock (blocking with Priority Inheritance & atomic ownership handoff!)
+                    var waited = false;
                     while (true) {
                         const fl = sched_lock.lockIrqSave();
+                        if (waited and pi_table.mutexes[mid].owner_slot == @as(i16, @intCast(slot))) {
+                            sched_lock.unlockIrqRestore(fl);
+                            return 0;
+                        }
                         const res = pi_table.tryLockOrBoost(slot, mid, true);
                         sched_lock.unlockIrqRestore(fl);
                         switch (res) {
@@ -1518,6 +1556,7 @@ export fn remoxSvcDispatch(nr: u32, a0: u32, a1: u32, a2: u32) callconv(.c) i32 
                             .deadlock => return posix_vfs.EINVAL,
                             .invalid => return posix_vfs.EINVAL,
                             .would_block => {
+                                waited = true;
                                 if (cid != 0 and hw.IS_ARMV7) {
                                     const remox_yield_now = @extern(*const fn () callconv(.c) void, .{ .name = "remox_yield_now" });
                                     remox_yield_now();
@@ -1536,20 +1575,26 @@ export fn remoxSvcDispatch(nr: u32, a0: u32, a1: u32, a2: u32) callconv(.c) i32 
                         .invalid => posix_vfs.EINVAL,
                     };
                 },
-                2 => { // unlock (restores priority & wakes highest-priority waiter!)
+                2 => { // unlock (restores priority & immediately preempts to higher-priority waiter!)
                     const fl = sched_lock.lockIrqSave();
                     const owner_ok = pi_table.mutexes[mid].owner_slot == @as(i16, @intCast(slot));
                     if (!owner_ok) {
                         sched_lock.unlockIrqRestore(fl);
                         return posix_vfs.EPERM;
                     }
+                    var woke_higher = false;
                     if (pi_table.unlock(slot, mid)) |w| {
                         if (procs[w].state == .sleeping) {
                             procs[w].wake_us = 0;
                             procs[w].state = .ready;
                         }
+                        if (pi_table.eff_prio[w] < pi_table.eff_prio[slot]) woke_higher = true;
                     }
                     sched_lock.unlockIrqRestore(fl);
+                    if (woke_higher and cid != 0 and hw.IS_ARMV7) {
+                        const remox_yield_now = @extern(*const fn () callconv(.c) void, .{ .name = "remox_yield_now" });
+                        remox_yield_now();
+                    }
                     return 0;
                 },
                 else => return posix_vfs.EINVAL,
@@ -1629,6 +1674,36 @@ export fn remoxSvcDispatch(nr: u32, a0: u32, a1: u32, a2: u32) callconv(.c) i32 
             const child_pid = app_loader.launchWithBudgetParent(app_slot, a1, null, a2, p.pid);
             if (child_pid == 0) return posix_vfs.EAGAIN;
             return @intCast(child_pid);
+        },
+        SYS_SET_PRIO => {
+            // set_prio(prio 0..2, core_pin: 0=keep, 1=any, 2=core1, 3=core2)
+            const slot = core_stats[cid].cur_slot;
+            if (slot < 4 or slot >= MAX_PROCS) return posix_vfs.EPERM;
+            if (a0 > 2 or a1 > 3) return posix_vfs.EINVAL;
+            var need_migrate = false;
+            {
+                const fl = sched_lock.lockIrqSave();
+                defer sched_lock.unlockIrqRestore(fl);
+                procs[slot].priority = @truncate(a0);
+                pi_table.base_prio[slot] = @truncate(a0);
+                if (pi_table.eff_prio[slot] > @as(u8, @truncate(a0))) {
+                    pi_table.eff_prio[slot] = @truncate(a0);
+                }
+                if (a1 == 1) {
+                    procs[slot].core_affinity = -1;
+                } else if (a1 == 2) {
+                    procs[slot].core_affinity = 1;
+                    if (cid != 1) need_migrate = true;
+                } else if (a1 == 3) {
+                    procs[slot].core_affinity = 2;
+                    if (cid != 2) need_migrate = true;
+                }
+            }
+            if (need_migrate and cid != 0 and hw.IS_ARMV7) {
+                const remox_yield_now = @extern(*const fn () callconv(.c) void, .{ .name = "remox_yield_now" });
+                remox_yield_now();
+            }
+            return 0;
         },
         SYS_TANDEM_VOTE => {
             // tandem_vote(seq, words_ptr, word_count) -> Dual-Core Lockstep Voter (Core 1 <-> Core 2)!
@@ -1866,4 +1941,72 @@ pub fn formatRt(out: []u8) []const u8 {
         pos += line.len;
     }
     return out[0..pos];
+}
+
+pub fn resetGauntletHw() void {
+    const fl = sched_lock.lockIrqSave();
+    defer sched_lock.unlockIrqRestore(fl);
+    irq_lat_stats = @splat(.{});
+    pi_table.mutexes[3].boosts = 0;
+}
+
+/// Hardware-level microkernel & interrupt latency report (`gauntlet-hw` shell command):
+///   1. Real calibrated Cortex-A7 clock speed via ARMv7 PMU `PMCCNTR`
+///   2. Exact PL1 -> PL2 Foundation `HVC` hypercall round-trip cycles (`1000 x callHvcAttest`)
+///   3. Exact silicon Hardware Timer IRQ entry latency (`-CNTP_TVAL` in ns & cycles across Cores 0..3)
+pub fn formatGauntletHw(out: []u8) []const u8 {
+    if (!hw.IS_ARMV7) {
+        return std.fmt.bufPrint(out, "GAUNTLET_HW armv7=0\n", .{}) catch out[0..0];
+    }
+    // 1. Calibrate real CPU clock frequency via PMCCNTR over 2 ms
+    const c_cal0 = smp.readPmccntr();
+    hw.delayUs(2000);
+    const c_cal1 = smp.readPmccntr();
+    const cpu_mhz: u32 = @max((c_cal1 -% c_cal0) / 2000, 1);
+
+    // 2. Measure 1,000 x PL1 -> PL2 Foundation HVC hypercall round-trips in exact CPU cycles!
+    const hyp_el2 = @import("hyp_el2.zig");
+    var hvc_cyc: u32 = 0;
+    if (hyp_el2.isActive()) {
+        // Warm I-cache
+        _ = hyp_el2.callHvcAttest();
+        const h0 = smp.readPmccntr();
+        var k: u32 = 0;
+        while (k < 1000) : (k += 1) {
+            _ = hyp_el2.callHvcAttest();
+        }
+        const h1 = smp.readPmccntr();
+        hvc_cyc = (h1 -% h0) / 1000;
+    }
+    const hvc_ns: u32 = (hvc_cyc * 1000) / cpu_mhz;
+
+    // 3. Report exact silicon Hardware Timer IRQ entry latency (-CNTP_TVAL) on Core 1 (RT worker) & Core 0
+    const hz: u64 = if (smp.timer_freq_hz != 0) smp.timer_freq_hz else 19_200_000;
+    const s1 = irq_lat_stats[1];
+    const min_ns: u32 = if (s1.samples > 0) @intCast((@as(u64, s1.min_ticks) * 1_000_000_000) / hz) else 0;
+    const avg_ns: u32 = if (s1.samples > 0) @intCast(((s1.sum_ticks / s1.samples) * 1_000_000_000) / hz) else 0;
+    const max_ns: u32 = if (s1.samples > 0) @intCast((@as(u64, s1.max_ticks) * 1_000_000_000) / hz) else 0;
+    const s2 = irq_lat_stats[2];
+    const c2_min_ns: u32 = if (s2.samples > 0) @intCast((@as(u64, s2.min_ticks) * 1_000_000_000) / hz) else 0;
+    const c2_avg_ns: u32 = if (s2.samples > 0) @intCast(((s2.sum_ticks / s2.samples) * 1_000_000_000) / hz) else 0;
+    const c2_max_ns: u32 = if (s2.samples > 0) @intCast((@as(u64, s2.max_ticks) * 1_000_000_000) / hz) else 0;
+
+    return std.fmt.bufPrint(
+        out,
+        "[GAUNTLET-HW] cpu_mhz={d} hvc_cyc={d} hvc_ns={d} irq_c1_min_ns={d} irq_c1_avg_ns={d} irq_c1_max_ns={d} irq_c1_samples={d} irq_c2_min_ns={d} irq_c2_avg_ns={d} irq_c2_max_ns={d} irq_c2_samples={d} pi_boosts={d}\n",
+        .{
+            cpu_mhz,
+            hvc_cyc,
+            hvc_ns,
+            min_ns,
+            avg_ns,
+            max_ns,
+            s1.samples,
+            c2_min_ns,
+            c2_avg_ns,
+            c2_max_ns,
+            s2.samples,
+            pi_table.mutexes[3].boosts,
+        },
+    ) catch out[0..0];
 }

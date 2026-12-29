@@ -272,6 +272,13 @@ pub fn execute(cmdline: []const u8, ctx: *const ShellCtx, out: []u8) ShellResult
     }
 
     if (std.mem.eql(u8, cmd, "hardware")) return .{ .text = @import("board_status.zig").format(out) };
+    if (std.mem.eql(u8, cmd, "gauntlet-hw")) {
+        if (std.mem.eql(u8, rest, "reset")) {
+            sched.resetGauntletHw();
+            return .{ .text = copyOut(out, "[GAUNTLET-HW] counters reset\n") };
+        }
+        return .{ .text = sched.formatGauntletHw(out) };
+    }
     if (std.mem.eql(u8, cmd, "gollum")) {
         const core: ?u2 = if (rest.len == 0) null else std.fmt.parseInt(u2, rest, 10) catch return .{ .text = copyOut(out, "gollum [0..3]\n") };
         return .{ .text = @import("gollum.zig").formatStatus(out, core) };
