@@ -372,6 +372,19 @@ inline fn cleanInvCacheRange(start: usize, byte_len: usize) void {
     hw.dsb();
 }
 
+inline fn cleanCacheRange(start: usize, byte_len: usize) void {
+    if (!hw.IS_ARMV7) return;
+    var a: usize = start & ~@as(usize, 63);
+    const end: usize = start + byte_len;
+    while (a < end) : (a += 64) {
+        asm volatile ("mcr p15, 0, %[addr], c7, c10, 1"
+            :
+            : [addr] "r" (a),
+            : .{ .memory = true });
+    }
+    hw.dsb();
+}
+
 inline fn invCacheRange(start: usize, byte_len: usize) void {
     if (!hw.IS_ARMV7) return;
     var a: usize = start & ~@as(usize, 63);
@@ -391,7 +404,7 @@ pub fn run(stats: *net_mod.LiveStats, net_stack: *net_mod.NetStack) u8 {
         net_stack.eth.desktop_pad_mouse = false;
         defer {
             net_stack.eth.desktop_pad_mouse = true;
-            _ = mailbox.uhdPlane(true);
+            _ = mailbox.uhdPlane(mailbox.scanoutSize()[0] == uhd.width);
         }
         playIntroCinematics(stats, net_stack, req_mode == .intro_bench);
         return 0;
@@ -449,9 +462,13 @@ pub fn run(stats: *net_mod.LiveStats, net_stack: *net_mod.NetStack) u8 {
     }
     if (!bench_mode) svc.pump_audio();
     hdmi_audio.resetAudioQuality();
+    const scan_sz = mailbox.scanoutSize();
+    const is_hd60 = !native_4k and (scan_sz[0] <= 1920);
     stats.testcard_on = false;
     stats.stage_label = if (native_4k)
         "REMOX: MARS HELL .rms NATIVE 4K UHD (3840x2160, 12-QPU)"
+    else if (is_hd60)
+        "REMOX: MARS HELL .rms 1080p60 (60Hz HVS + 12-QPU)"
     else
         "REMOX: MARS HELL .rms (Live-Swappable Matrix Service + 12-QPU)";
 
@@ -477,11 +494,11 @@ pub fn run(stats: *net_mod.LiveStats, net_stack: *net_mod.NetStack) u8 {
         }
         net_stack.eth.desktop_pad_mouse = true;
         net_stack.eth.setDualSenseFeedback(.{ .r = 0, .g = 195, .b = 255, .player_leds = 0x1B }, 0);
-        _ = mailbox.uhdPlane(true);
+        _ = mailbox.uhdPlane(mailbox.scanoutSize()[0] == uhd.width);
     }
 
-    log_mod.logFmt("[DOOM3] MARS HELL .rms ONLINE ({d}x{d} -> 4K UHD HVS, 12-QPU HW-Z+EarlyZ, mt_qpu={d}, c2_idle_tl={d}, quads={d}, mode={s})", .{
-        w, h, @intFromBool(mt_qpu), @intFromBool(use_c2_tl), quads, @tagName(req_mode),
+    log_mod.logFmt("[DOOM3] MARS HELL .rms ONLINE ({d}x{d} -> {s} HVS, 12-QPU HW-Z+EarlyZ, mt_qpu={d}, c2_idle_tl={d}, quads={d}, mode={s})", .{
+        w, h, if (is_hd60) "1080p60" else "4K30", @intFromBool(mt_qpu), @intFromBool(use_c2_tl), quads, @tagName(req_mode),
     });
 
     var prev_us = hw.nowUs();
@@ -501,7 +518,8 @@ pub fn run(stats: *net_mod.LiveStats, net_stack: *net_mod.NetStack) u8 {
     var last_fb_us: u64 = 0;
     var mouse_l = false;
 
-    const bench_frames: u32 = if (playbench_vsync) 240 else if (playbench_mode) (if (native_4k) 120 else 360) else if (native_4k) 120 else 600;
+    const bench_frames: u32 = if (playbench_vsync) (if (is_hd60) 360 else 240) else if (playbench_mode) (if (native_4k) 120 else 360) else if (native_4k) 120 else 600;
+    const drop_thresh_us: u32 = if (is_hd60) 19_000 else 36_000;
     var frame_idx: u32 = 0;
     var bench_t0: u64 = hw.nowUs();
     var sum_cpu_us: u64 = 0;
@@ -831,7 +849,7 @@ pub fn run(stats: *net_mod.LiveStats, net_stack: *net_mod.NetStack) u8 {
             }
             const sc: u32 = if (w >= 3000) 4 else 2;
             const top_h: u32 = 13 * sc + 6;
-            const bot_rows: u32 = 56 * sc;
+            const bot_rows: u32 = 30 * sc;
             const row_bytes: usize = @as(usize, w) * 4;
             const cy = h >> 1;
             const in_menu = (feedback_bits & (1 << 13)) != 0;
@@ -842,15 +860,15 @@ pub fn run(stats: *net_mod.LiveStats, net_stack: *net_mod.NetStack) u8 {
             } else if (in_menu or hud_full_overlay) {
                 if (!used_roq_bg) invCacheRange(page_arm, @as(usize, h) * row_bytes);
                 svc.draw_hud(@ptrFromInt(page_arm), w, h, live_fps_x10, cpu_us, v3d.info.last_bin_us + v3d.info.last_ren_us, render_tris);
-                cleanInvCacheRange(page_arm, @as(usize, h) * row_bytes);
+                cleanCacheRange(page_arm, @as(usize, h) * row_bytes);
             } else {
-                invCacheRange(page_arm, @as(usize, top_h) * row_bytes);
+                if (playbench_mode) invCacheRange(page_arm, @as(usize, top_h) * row_bytes);
                 invCacheRange(page_arm + @as(usize, h - bot_rows) * row_bytes, @as(usize, bot_rows) * row_bytes);
-                invCacheRange(page_arm + @as(usize, cy - 24) * row_bytes, 48 * row_bytes);
+                invCacheRange(page_arm + @as(usize, cy - 14) * row_bytes, 28 * row_bytes);
                 svc.draw_hud(@ptrFromInt(page_arm), w, h, live_fps_x10, cpu_us, v3d.info.last_bin_us + v3d.info.last_ren_us, render_tris);
-                cleanInvCacheRange(page_arm, @as(usize, top_h) * row_bytes);
-                cleanInvCacheRange(page_arm + @as(usize, h - bot_rows) * row_bytes, @as(usize, bot_rows) * row_bytes);
-                cleanInvCacheRange(page_arm + @as(usize, cy - 24) * row_bytes, 48 * row_bytes);
+                if (playbench_mode) cleanCacheRange(page_arm, @as(usize, top_h) * row_bytes);
+                cleanCacheRange(page_arm + @as(usize, h - bot_rows) * row_bytes, @as(usize, bot_rows) * row_bytes);
+                cleanCacheRange(page_arm + @as(usize, cy - 14) * row_bytes, 28 * row_bytes);
             }
             const hud_us: u32 = @truncate(hw.nowUs() -% hud_t0);
 
@@ -880,7 +898,7 @@ pub fn run(stats: *net_mod.LiveStats, net_stack: *net_mod.NetStack) u8 {
                     const hi = @min(frame_idx - 1, g_frame_us_hist.len - 1);
                     g_frame_us_hist[hi] = f_us;
                     if (f_us > max_frame_us) max_frame_us = f_us;
-                    if (f_us > 36_000) dropped_30hz += 1;
+                    if (f_us > drop_thresh_us) dropped_30hz += 1;
                 }
                 sum_cpu_us += cpu_us;
                 sum_bin_us += v3d.info.last_bin_us;
@@ -908,9 +926,10 @@ pub fn run(stats: *net_mod.LiveStats, net_stack: *net_mod.NetStack) u8 {
                     const kills: u32 = (feedback_bits >> 16) & 0xFF;
                     var abuf: [128]u8 = undefined;
                     const aq = hdmi_audio.formatQuality(&abuf);
-                    log_mod.logFmt("[DOOM3-PLAYBENCH] res={d}x{d}->4K lvl={d} vsync={d} frames={d} | AVG={d}.{d} FPS | 1%-LOW={d}.{d} FPS (p99={d}us max={d}us drop30={d}) | CPU_TL={d}us V3D_BIN={d}us V3D_12QPU={d}us HUD={d}us | avg_tris={d} kills={d} | {s}", .{
+                    log_mod.logFmt("[DOOM3-PLAYBENCH] res={d}x{d}->{s} lvl={d} vsync={d} frames={d} | AVG={d}.{d} FPS | 1%-LOW={d}.{d} FPS (p99={d}us max={d}us drops={d}) | CPU_TL={d}us V3D_BIN={d}us V3D_12QPU={d}us HUD={d}us | avg_tris={d} kills={d} | {s}", .{
                         w,
                         h,
+                        if (is_hd60) "1080p60" else "4K30",
                         req_level,
                         @intFromBool(playbench_vsync),
                         bench_frames,

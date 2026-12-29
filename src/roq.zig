@@ -570,12 +570,15 @@ pub fn play(
 
                 if (!bench_uncapped) {
                     pcmDrainToHdmi();
-                    // ZERO-TEAR VSync flip: queue new scanout page FIRST, then wait for HVS frame
-                    // counter to advance so the previous page is 100% off-screen before next decode!
-                    if (target_fps == 30) {
+                    // ZERO-TEAR VSync flip: on 30 Hz displays 1 VSync = 30 FPS; on 60 Hz displays
+                    // pace cleanly to 33.33 ms/frame so 30 FPS .RoQ cinematics stay 100% in sync with audio!
+                    const is_60hz = (mailbox.scanoutSize()[0] <= 1920);
+                    if (target_fps == 30 and !is_60hz) {
                         _ = mailbox.flipUhdScaled(cur_page_arm, SCAN_W, SCAN_H, SCAN_W * 4);
                     } else {
-                        const due = t_start + @as(u64, frame_num + 1) * frame_us;
+                        const target_us = t_start + @as(u64, frame_num + 1) * frame_us;
+                        const lead_us: u64 = if (is_60hz) 12_000 else 0;
+                        const due = target_us -| lead_us;
                         while (hw.nowUs() < due) {
                             pcmDrainToHdmi();
                             hw.delayUs(250);

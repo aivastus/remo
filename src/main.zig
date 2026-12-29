@@ -198,10 +198,23 @@ noinline fn runQuakeMode(stats: *net_mod.LiveStats) OsMode {
 }
 
 noinline fn runDoom3Mode(stats: *net_mod.LiveStats) OsMode {
+    // Switch HDMI0 cleanly from 4K30 Desktop -> 1080p @ 60 Hz (CEA VIC 16, 148.5 MHz + synced HDMI audio!)
+    // so Doom 3 runs at buttery-smooth 60 FPS VSync! (Native 4K mode stays on 4K30.)
+    const want_hd60 = hw.IS_ARMV7 and desktop_uhd and !(doom3.req_width == uhd.width and doom3.req_height == uhd.height);
+    if (want_hd60) {
+        restoreDisplay();
+        log_mod.logFmt("[DOOM3] Switched HDMI0 -> 1080p60 (1920x1080 @ 60Hz, 148.5MHz audio synced) for 60 FPS gameplay!", .{});
+    }
     setCore2AudioMode(0);
     const next = doom3.run(stats, &net_stack);
     if (next == 254) doReboot();
     if (next == 255 and doom3.pending_hotload_sz != 0) doHotload(doom3.pending_hotload_sz);
+    if (want_hd60) {
+        _ = mailbox.uhdPlane(false);
+        if (!presentUhd(uhd.desktop, false)) {
+            log_mod.logFmt("[DOOM3] Warning: failed restoring 4K30 Desktop after 1080p60 exit; staying on 1080p60", .{});
+        }
+    }
     return switch (next) {
         1 => .nexus7,
         2 => .testcard,

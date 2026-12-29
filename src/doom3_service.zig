@@ -60,6 +60,7 @@ const DynLight = struct {
     radius_sq: f32,
     inv_radius_sq: f32,
     is_spot: bool = false,
+    is_static_probe: bool = false,
     dir: Vec3 = .{ .x = 0, .y = 0, .z = 1 },
     spot_cos_outer: f32 = 0.85,
     spot_inv_span: f32 = 10.0,
@@ -1336,9 +1337,13 @@ fn emitClippedTri(cam: *CamCtx, v0: LitVert, v1: LitVert, v2: LitVert) void {
     const z_near: f32 = 0.12;
     const kx: f32 = 1.42;
     const ky: f32 = 0.82;
+    // VideoCore IV hardware clips screen edges cleanly within its +/-2040px guard band (0.00ms CPU!).
+    // Only invoke 5-plane software Sutherland-Hodgman when crossing z_near or the wide HW guard band!
+    const gx: f32 = 2.15;
+    const gy: f32 = 1.55;
     if (v0.v.z >= z_near and v1.v.z >= z_near and v2.v.z >= z_near and
-        @abs(v0.v.x) <= v0.v.z * kx and @abs(v1.v.x) <= v1.v.z * kx and @abs(v2.v.x) <= v2.v.z * kx and
-        @abs(v0.v.y) <= v0.v.z * ky and @abs(v1.v.y) <= v1.v.z * ky and @abs(v2.v.y) <= v2.v.z * ky)
+        @abs(v0.v.x) <= v0.v.z * gx and @abs(v1.v.x) <= v1.v.z * gx and @abs(v2.v.x) <= v2.v.z * gx and
+        @abs(v0.v.y) <= v0.v.z * gy and @abs(v1.v.y) <= v1.v.z * gy and @abs(v2.v.y) <= v2.v.z * gy)
     {
         emitProjectedTri(cam, v0, v1, v2);
         return;
@@ -1473,28 +1478,55 @@ inline fn shadeProcVertex(cam: *const CamCtx, lights: []const DynLight, p: Vec3,
     var lg: f32 = baked.g + emissive;
     var lb: f32 = baked.b + emissive;
 
-    const to_cam = cam.pos.sub(p);
-    const cam_d2 = @max(to_cam.lenSq(), 0.001);
-    const view_dir = to_cam.scale(1.0 / @sqrt(cam_d2));
+    // Fast path for Photoreal D3M5 when no dynamic light hits this area (0 sqrt, 0 div!)
+    if (g_is_d3m5 and lights.len == 0) {
+        if (g_active_level == 0 and !g_cam_nohud) {
+            return .{
+                .r = std.math.clamp(lr * 1.75 + 0.055, 0.0, 1.0),
+                .g = std.math.clamp(lg * 1.70 + 0.050, 0.0, 1.0),
+                .b = std.math.clamp(lb * 1.65 + 0.048, 0.0, 1.0),
+            };
+        }
+        return .{
+            .r = std.math.clamp(lr, 0.0, 1.0),
+            .g = std.math.clamp(lg, 0.0, 1.0),
+            .b = std.math.clamp(lb, 0.0, 1.0),
+        };
+    }
+
+    var have_view = false;
+    var view_dir: Vec3 = .{ .x = 0, .y = 0, .z = 1 };
+    var cam_d2: f32 = 1.0;
 
     for (lights) |*lt| {
         const dl = lt.pos.sub(p);
         const dist2 = dl.lenSq();
         if (dist2 >= lt.radius_sq) continue;
+        // Reject back-facing & outside-spotlight vertices BEFORE any 1/@sqrt!
+        const raw_ndl = n.dot(dl);
+        if (raw_ndl <= 0.0) continue;
+        if (lt.is_spot) {
+            const proj = -(dl.dot(lt.dir));
+            if (proj <= 0.0 or proj * proj <= dist2 * (lt.spot_cos_outer * lt.spot_cos_outer)) continue;
+        }
         const inv_d = 1.0 / @sqrt(@max(dist2, 0.08));
-        const ldir = dl.scale(inv_d);
-        const ndl = n.dot(ldir);
-        if (ndl <= 0.0) continue;
+        const ndl = raw_ndl * inv_d;
         var atten = 1.0 - dist2 * lt.inv_radius_sq;
         atten *= atten;
         if (lt.is_spot) {
-            const spot_dot = -(ldir.dot(lt.dir));
-            if (spot_dot <= lt.spot_cos_outer) continue;
+            const spot_dot = -(dl.dot(lt.dir)) * inv_d;
             const sf = std.math.clamp((spot_dot - lt.spot_cos_outer) * lt.spot_inv_span, 0.0, 1.0);
             atten *= sf * sf;
         }
         var spec: f32 = 0.0;
         if (spec_k > 0.05) {
+            if (!have_view) {
+                const to_cam = cam.pos.sub(p);
+                cam_d2 = @max(to_cam.lenSq(), 0.001);
+                view_dir = to_cam.scale(1.0 / @sqrt(cam_d2));
+                have_view = true;
+            }
+            const ldir = dl.scale(inv_d);
             const h = ldir.add(view_dir);
             const h_inv = 1.0 / @sqrt(@max(h.lenSq(), 0.001));
             const ndh = @max(n.dot(h) * h_inv, 0.0);
@@ -1510,14 +1542,12 @@ inline fn shadeProcVertex(cam: *const CamCtx, lights: []const DynLight, p: Vec3,
 
     if (g_is_d3m5) {
         if (g_active_level == 0 and !g_cam_nohud) {
-            // Subtle warm Hangar exposure lift for cavernous Mars City 1 arrival (preserves pure FLIP mode!)
             return .{
                 .r = std.math.clamp(lr * 1.75 + 0.055, 0.0, 1.0),
                 .g = std.math.clamp(lg * 1.70 + 0.050, 0.0, 1.0),
                 .b = std.math.clamp(lb * 1.65 + 0.048, 0.0, 1.0),
             };
         }
-        // Exact Doom 3 linear-clamped shading (matches dhewm3 OpenGL r_gamma=1.0 with zero fake Reinhard lift!)
         return .{
             .r = std.math.clamp(lr, 0.0, 1.0),
             .g = std.math.clamp(lg, 0.0, 1.0),
@@ -1525,6 +1555,10 @@ inline fn shadeProcVertex(cam: *const CamCtx, lights: []const DynLight, p: Vec3,
         };
     }
 
+    if (!have_view) {
+        const to_cam = cam.pos.sub(p);
+        cam_d2 = @max(to_cam.lenSq(), 0.001);
+    }
     const fog = std.math.clamp(1.0 - cam_d2 * (1.0 / (78.0 * 78.0)), 0.16, 1.0);
     const raw_r = lr * fog;
     const raw_g = lg * fog;
@@ -1552,9 +1586,11 @@ fn emitProcAreaSlice(cam: *CamCtx, lights: []const DynLight, a: MapArea, parity:
     if (@abs(ax) > @max(az + arad, 0.0) * 1.55 + arad) return;
 
     // Filter dynamic lights against this MapArea's AABB ONCE per area (0.00ms visual loss, 4x faster shading!)
+    // On Photoreal D3M5, static room lights are already ray-traced into MapVert RGB, so skip static probes here!
     var area_lights: [MAX_LIGHTS]DynLight = undefined;
     var n_al: usize = 0;
     for (lights) |lt| {
+        if (g_is_d3m5 and lt.is_static_probe) continue;
         const cx = std.math.clamp(lt.pos.x, a.min_x, a.max_x) - lt.pos.x;
         const cy = std.math.clamp(lt.pos.y, a.min_y, a.max_y) - lt.pos.y;
         const cz = std.math.clamp(lt.pos.z, a.min_z, a.max_z) - lt.pos.z;
@@ -1617,7 +1653,10 @@ fn emitProcAreaSlice(cam: *CamCtx, lights: []const DynLight, a: MapArea, parity:
 fn emitProcMapSlice(cam: *CamCtx, lights: []const DynLight, cur_area: u32, parity: u2) void {
     if (g_map_areas.len == 0) return;
     const ca = g_map_areas[@min(cur_area, @as(u32, @intCast(g_map_areas.len - 1)))];
-    const p2_budget: u32 = if (g_is_d3m5) (if (parity == 0) 9000 else 4700) else (if (parity == 0) 5200 else 2800);
+    const p2_budget: u32 = if (g_is_d3m5)
+        (if (g_cam_locked) (if (parity == 0) 9000 else 4700) else (if (parity == 0) 6400 else 3200))
+    else
+        (if (parity == 0) 5200 else 2800);
     // Pass 1: Current room + directly portal-connected rooms (1-hop adj u128), split 50/50 inside every room!
     for (g_map_areas, 0..) |a, ai| {
         if (a.num_tris == 0 or !bitTest128(ca.adj_lo, ca.adj_hi, ai)) continue;
@@ -1997,10 +2036,30 @@ fn emitEnemiesAndPropsSlice(snap: *const TlSnap, cam: *CamCtx, parity: u2, xv_bu
     }
 
     // 5. Real id Software Doom 3 `.md5mesh` Monsters split 50/50 across Core 1 (even) and Core 2 (odd)!
+    //    PVS-culled against current room's 2-hop PVS so monsters behind solid walls cost 0.00 ms!
+    const has_pvs = g_has_proc_map and g_map_areas.len > 0;
+    const ca_pvs = if (has_pvs) g_map_areas[@min(snap.cur_area, @as(u32, @intCast(g_map_areas.len - 1)))] else MapArea{
+        .min_x = 0,
+        .min_y = 0,
+        .min_z = 0,
+        .max_x = 0,
+        .max_y = 0,
+        .max_z = 0,
+        .first_tri = 0,
+        .num_tris = 0,
+        .pvs_lo = 0,
+        .pvs_hi = 0,
+        .adj_lo = 0,
+        .adj_hi = 0,
+    };
     for (snap.enemies, 0..) |e, ei| {
         if (!e.alive) continue;
         if (parity == 1 and (ei & 1) != 0) continue;
         if (parity == 2 and (ei & 1) == 0) continue;
+        if (has_pvs) {
+            const ea = findAreaAt(e.pos.x, e.pos.y + 0.8, e.pos.z);
+            if (!bitTest128(ca_pvs.pvs_lo, ca_pvs.pvs_hi, ea)) continue;
+        }
         const m_idx: usize = switch (e.kind) {
             .trooper => 0,
             .imp => 1,
@@ -2462,6 +2521,7 @@ fn stepSimulation(dt: f32, fwd: Vec3, bench_mode: bool) void {
                 .col = .{ .r = ml.r * 0.45, .g = ml.g * 0.45, .b = ml.b * 0.45 },
                 .radius_sq = r2,
                 .inv_radius_sq = 1.0 / @max(r2, 1.0),
+                .is_static_probe = true,
             };
             g_num_lights += 1;
         }
@@ -3714,6 +3774,33 @@ fn drawAlphaRect(fb: [*]u32, pitch: u32, w: u32, h: u32, x0_i: i32, y0_i: i32, r
     }
 }
 
+/// Zero-read write-only metallic UAC HUD pill (avoids uncached scanout DRAM reads during 60 Hz gameplay!)
+fn drawSlantedUacButtonSolid(fb: [*]u32, pitch: u32, w: u32, h: u32, r: MenuRect, slant: i32) void {
+    if (r.w <= 4 or r.h <= 4) return;
+    var dy: i32 = 0;
+    while (dy < r.h) : (dy += 1) {
+        const py_i = r.y + dy;
+        if (py_i < 0 or py_i >= @as(i32, @intCast(h))) continue;
+        const shift = @divTrunc(dy * slant, r.h);
+        const lx = @max(r.x + shift, 0);
+        const rx = @min(r.x + r.w + shift, @as(i32, @intCast(w)));
+        if (lx >= rx) continue;
+        const row = fb + @as(u32, @intCast(py_i)) * pitch;
+        const grad: u32 = @intCast(@divTrunc(dy * 14, r.h));
+        const fill: u32 = 0xFF00_0000 | ((18 + (grad >> 1)) << 16) | ((30 + grad) << 8) | (42 + grad);
+        const is_edge_y = (dy < 2 or dy >= r.h - 2);
+        var x: u32 = @intCast(lx);
+        const x_end: u32 = @intCast(rx);
+        if (is_edge_y) {
+            while (x < x_end) : (x += 1) row[x] = 0xFF4C_687C;
+        } else {
+            while (x < x_end) : (x += 1) {
+                row[x] = if (x < @as(u32, @intCast(lx)) + 2 or x + 2 >= x_end) 0xFF4C_687C else fill;
+            }
+        }
+    }
+}
+
 /// Slanted metallic-blue UAC trapezoidal button matching Classic Doom 3's exact `mainmenu.gui`!
 fn drawSlantedUacButton(fb: [*]u32, pitch: u32, w: u32, h: u32, r: MenuRect, selected: bool, slant: i32) void {
     if (r.w <= 4 or r.h <= 4) return;
@@ -4236,19 +4323,20 @@ fn svcDrawHud(fb: [*]u32, w: u32, h: u32, fps_x10: u32, cpu_us: u32, gpu_us: u32
     const py0: i32 = @as(i32, @intCast(h)) - @as(i32, @intCast(54 * f_sc));
     const pill_w: i32 = @intCast(212 * f_sc);
     const pill_h: i32 = @intCast(30 * f_sc);
-    drawSlantedUacButton(fb, w, w, h, .{ .x = px0, .y = py0, .w = pill_w, .h = pill_h }, false, -10);
+    drawSlantedUacButtonSolid(fb, w, w, h, .{ .x = px0, .y = py0, .w = pill_w, .h = pill_h }, -10);
     // Orange armor badge (`0`) + Cyan health readout (`100`)
-    drawAlphaRect(fb, w, w, h, px0 + @as(i32, @intCast(14 * f_sc)), py0 + @as(i32, @intCast(9 * f_sc)), @intCast(12 * f_sc), @intCast(12 * f_sc), 220, 150, 48, 220);
+    drawRect(fb, w, w, h, @intCast(px0 + @as(i32, @intCast(14 * f_sc))), @intCast(py0 + @as(i32, @intCast(9 * f_sc))), 12 * f_sc, 12 * f_sc, 0xFFDC_9630);
     drawDoom3Text(fb, w, w, h, @intCast(px0 + @as(i32, @intCast(36 * f_sc))), @intCast(py0 + @as(i32, @intCast(6 * f_sc))), "0", 0xFFE8_B048, false, f_sc);
-    drawAlphaRect(fb, w, w, h, px0 + @as(i32, @intCast(84 * f_sc)), py0 + 4, 2, pill_h - 8, 70, 118, 134, 200);
+    drawRect(fb, w, w, h, @intCast(px0 + @as(i32, @intCast(84 * f_sc))), @intCast(py0 + 4), 2, @intCast(pill_h - 8), 0xFF46_7686);
     var hp_num_buf: [16]u8 = undefined;
     const hp_num = std.fmt.bufPrint(&hp_num_buf, "{d}", .{@as(u32, @intFromFloat(g_hp))}) catch "100";
     const hp_col: u32 = if (g_hp >= 65.0) 0xFFE4_F6FF else if (g_hp >= 30.0) 0xFFFF_A018 else 0xFFFF_2020;
     drawDoom3Text(fb, w, w, h, @intCast(px0 + @as(i32, @intCast(114 * f_sc))), @intCast(py0 + @as(i32, @intCast(6 * f_sc))), hp_num, hp_col, false, f_sc);
     // Thin orange/cyan stamina rail under the pill
     const st_y = py0 + pill_h + @as(i32, @intCast(5 * f_sc));
-    drawAlphaRect(fb, w, w, h, px0 - 4, st_y, pill_w - 6, @intCast(4 * f_sc), 34, 62, 74, 210);
-    drawAlphaRect(fb, w, w, h, px0 - 4, st_y, @divTrunc((pill_w - 6) * @as(i32, @intFromFloat(std.math.clamp(g_hp, 0.0, 100.0))), 100), @intCast(4 * f_sc), 196, 138, 42, 225);
+    drawRect(fb, w, w, h, @intCast(@max(px0 - 4, 0)), @intCast(st_y), @intCast(pill_w - 6), 4 * f_sc, 0xFF22_3E4A);
+    const st_fill: u32 = @intCast(@max(0, @divTrunc((pill_w - 6) * @as(i32, @intFromFloat(std.math.clamp(g_hp, 0.0, 100.0))), 100)));
+    if (st_fill > 0) drawRect(fb, w, w, h, @intCast(@max(px0 - 4, 0)), @intCast(st_y), st_fill, 4 * f_sc, 0xFFC4_8A2A);
 
     // Zone Name right next to the bottom-left pill (`MARS CITY HANGAR`, matching Images 8-10!)
     var zone_buf: [64]u8 = undefined;
@@ -4268,13 +4356,13 @@ fn svcDrawHud(fb: [*]u32, w: u32, h: u32, fps_x10: u32, cpu_us: u32, gpu_us: u32
         const label_w = measureDoom3Text(wp_str, false, f_sc);
         const bw: i32 = @intCast(@max(label_w + 32 * f_sc, 180 * f_sc));
         const wx: i32 = @as(i32, @intCast(w)) - bw - @as(i32, @intCast(24 * f_sc));
-        drawSlantedUacButton(fb, w, w, h, .{ .x = wx, .y = py0, .w = bw, .h = pill_h }, false, 10);
+        drawSlantedUacButtonSolid(fb, w, w, h, .{ .x = wx, .y = py0, .w = bw, .h = pill_h }, 10);
         const w_col: u32 = if (g_weapon == 0) 0xFFFF_A848 else if (g_weapon == 1) 0xFF68_E8FF else 0xFF60_FF78;
         drawDoom3Text(fb, w, w, h, @intCast(wx + @as(i32, @intCast(18 * f_sc))), @intCast(py0 + @as(i32, @intCast(6 * f_sc))), wp_str, w_col, false, f_sc);
     } else {
         // Subtle cyan bottom-right UAC rail accent matching Images 8-10
-        drawAlphaRect(fb, w, w, h, @as(i32, @intCast(w)) - @as(i32, @intCast(210 * f_sc)), st_y, @intCast(180 * f_sc), @intCast(4 * f_sc), 34, 68, 82, 175);
-        drawAlphaRect(fb, w, w, h, @as(i32, @intCast(w)) - @as(i32, @intCast(196 * f_sc)), st_y, @intCast(14 * f_sc), @intCast(4 * f_sc), 64, 212, 224, 230);
+        drawRect(fb, w, w, h, w - 210 * f_sc, @intCast(st_y), 180 * f_sc, 4 * f_sc, 0xFF22_4452);
+        drawRect(fb, w, w, h, w - 196 * f_sc, @intCast(st_y), 14 * f_sc, 4 * f_sc, 0xFF40_D4E0);
     }
 
     if (g_damage_flash > 0.05) {

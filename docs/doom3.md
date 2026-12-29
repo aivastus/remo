@@ -139,6 +139,10 @@ Measured on a physical **Raspberry Pi 2 Model B** (Quad-Core Cortex-A7 @ 1.0 GHz
 
 | Scene / Asset Source | Resolution | Mode | Verified FPS | 1%-Low FPS | Core 1+2 T&L | 12-QPU GPU | Audio Quality |
 | --- | --- | --- | ---: | ---: | ---: | ---: | --- |
+| **Live 1080p60 Play: Mars City Hangar Photoreal `D3M5`** (`lvl=0`, auto-switched HDMI0 `1080p @ 60 Hz`, 254 `GL_REPEAT` textures + 39K `.lwo` props + ray-traced shadows) | `1280×720 → 1080p60 HVS` | 360f 60 Hz VSync live play | **51.5 FPS** | **29.6 FPS** | `6.62 ms` | `4.23 ms` | **CLEAN** (`148.5 MHz`) |
+| **Live 1080p60 Play: Mars City Hangar Photoreal `D3M5`** (`lvl=0`, 2× integer scale to 1080p60) | `960×540 → 1080p60 HVS` | 360f 60 Hz VSync live play | **51.7 FPS** | **29.6 FPS** | `7.02 ms` | `2.72 ms` | **CLEAN** (`148.5 MHz`) |
+| **Live 1080p60 Play: Mars City 2 Photoreal `D3M5`** (`lvl=2`, 104 areas + 16 live `.md5mesh` monsters + 44K `.lwo` props) | `1280×720 → 1080p60 HVS` | 360f 60 Hz VSync live play | **37.9 FPS** | **19.7 FPS** | `16.40 ms` | `5.36 ms` | **CLEAN** (`148.5 MHz`) |
+| **Live 1080p60 Play: Mars City 2 Photoreal `D3M5`** (`lvl=2`, 2× integer scale to 1080p60) | `960×540 → 1080p60 HVS` | 360f 60 Hz VSync live play | **39.9 FPS** | **19.7 FPS** | `16.41 ms` | `3.45 ms` | **CLEAN** (`148.5 MHz`) |
 | **Doom 3 Title Screen** (3D Mars + Official Logo + Bank Gothic + `d3theme.ogg`) | `1280×720 → 4K HVS` | Live interactive (HVS VSync) | **30.0 FPS** | **29.9 FPS** | Async C1 | 12-QPU | **CLEAN** (`underruns=0`) |
 | **Real Gameplay: Mars City 2 Photoreal `D3M5`** (`lvl=2`, 254 real `128×128` `GL_REPEAT` textures + 44K `.lwo` props + ray-traced shadows) | `1280×720 → 4K HVS` | 360f real-gameplay timedemo | **81.4 FPS** | **34.9 FPS** (`drop30=0`) | `5.27 ms` | `3.40 ms` | Live mixed |
 | **Real Gameplay: Mars City 2 Photoreal `D3M5`** (`lvl=2`, VSync-locked live play, 8 s combat) | `1280×720 → 4K HVS` | 240f VSync live play | **29.9 FPS** | **29.6 FPS** (`drop30=0`) | `8.45 ms` | `3.72 ms` | **CLEAN** (`underruns=0`) |
