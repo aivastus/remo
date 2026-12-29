@@ -560,18 +560,22 @@ pub fn core3ImmortalDebuggerMain(_: usize) callconv(.c) void {
                 crash.reason[0..crash.reason_len], crash.pc,
             });
 
-            // 2. Signal Core 0 to live-reincarnate (catches BOTH WFE panics AND hung loops via 10ms timer IRQ!)
-            @atomicStore(u32, &core0_reincarnate_req, requested, .release);
-            hw.dsb();
-            if (hw.IS_ARMV7) asm volatile ("sev" ::: .{ .memory = true });
+            // 2. In HYP mode, PL2's un-maskable CNTHP FIQ already teleports Core 0 directly
+            //    to `remox_core0_reincarnate` without clobbering `core0_reincarnate_req`.
+            //    Only use the PL1 IRQ/WFE signal in SVC-only compatibility mode!
+            if (!hyp.isActive()) {
+                _ = @cmpxchgStrong(u32, &core0_reincarnate_req, idle, requested, .acq_rel, .acquire);
+                hw.dsb();
+                if (hw.IS_ARMV7) asm volatile ("sev" ::: .{ .memory = true });
+            }
 
-            // 3. Wait up to 1.5s for OS-0 to resurrect cleanly back into Desktop!
+            // 3. Wait up to 1.5s for OS-0 to resurrect cleanly back into Desktop & ack PL2!
             var healed = false;
             const requested_ms = nowMs32();
             while (nowMs32() -% requested_ms < policy.recovery_timeout_ms) {
                 if (smp.isParkRequested()) smp.enterParkStub(3);
                 beat(3);
-                if (@atomicLoad(u32, &core0_reincarnate_req, .acquire) == 0) {
+                if (foundation.isAcknowledged(decision.id)) {
                     healed = true;
                     break;
                 }

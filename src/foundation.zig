@@ -249,6 +249,9 @@ pub fn start() void {
 pub fn acknowledge() void {
     @atomicStore(u32, &acknowledged, lastDecision().id, .release);
 }
+pub fn isAcknowledged(id: u28) bool {
+    return @atomicLoad(u32, &acknowledged, .acquire) == id;
+}
 pub fn currentIncident() policy.Incident {
     return policy.Incident.fromWord(@atomicLoad(u32, &proposal, .acquire));
 }
