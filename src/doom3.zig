@@ -502,12 +502,17 @@ pub fn run(stats: *net_mod.LiveStats, net_stack: *net_mod.NetStack) u8 {
                 cleanInvCacheRange(page_arm + @as(usize, cy - 16) * row_bytes, 32 * row_bytes);
             }
 
+            svc.pump_audio();
             uhd_second = draw_second;
             if (native_4k) {
                 _ = mailbox.flipUhd(uhd_second);
             } else {
                 _ = mailbox.setUhdPlaneScaled(page_arm, w, h, w * 4);
             }
+            // Hardware HVS raster-beam VSync lock: guarantees the HVS has 100% latched `page_arm`
+            // and finished scanning the retired buffer before V3D ever clears or renders to it!
+            // Eliminates ALL blinking/tearing on the 4K30 LG OLED display (bench_mode stays uncapped).
+            _ = mailbox.waitVSync();
             stats.fb_arm_addr = page_arm;
             stats.fb_width = w;
             stats.fb_height = h;

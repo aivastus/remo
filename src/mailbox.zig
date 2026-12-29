@@ -563,7 +563,7 @@ pub fn waitVSync() bool {
     const t0 = hw.nowUs();
     if (activeHvsDispstatReg()) |reg| {
         const start_frame: u32 = (hw.read32(reg) >> 12) & 0x3F;
-        while ((hw.nowUs() -% t0) < 35_000) {
+        while ((hw.nowUs() -% t0) < 45_000) {
             const cur_frame: u32 = (hw.read32(reg) >> 12) & 0x3F;
             if (cur_frame != start_frame) {
                 vsync_hw_count +%= 1;

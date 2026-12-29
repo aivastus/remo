@@ -257,6 +257,28 @@ var g_map_spawns: []align(1) const MapSpawn = &.{};
 var g_map_spawn_pos: Vec3 = .{ .x = 0, .y = 0, .z = 0 };
 var g_map_spawn_yaw: f32 = 0.0;
 
+// Authentic Doom 3 Bank Gothic Anti-Aliased Font + Official Metallic DOOM 3 Title Logo (from D3UI!)
+const BankGlyph = extern struct {
+    w: u16,
+    h: u16,
+    top: i16,
+    xskip: i16,
+    alpha_off: u32,
+};
+comptime {
+    if (@sizeOf(BankGlyph) != 12) @compileError("BankGlyph size");
+}
+const BankFont = struct {
+    valid: bool = false,
+    glyphs: []align(1) const BankGlyph = &.{},
+    alpha: []const u8 = &.{},
+};
+var g_logo_bgra: ?[*]const u8 = null;
+var g_logo_w: u32 = 0;
+var g_logo_h: u32 = 0;
+var g_font24: BankFont = .{};
+var g_font48: BankFont = .{};
+
 inline fn randF() f32 {
     var x = g_rng;
     x ^= x << 13;
@@ -2124,6 +2146,11 @@ fn loadRealAssetPack(use_tformat: bool) bool {
     g_sfx.amb_pos_q16 = 0;
     g_has_proc_map = false;
     g_maps = .{ .{}, .{} };
+    g_logo_bgra = null;
+    g_logo_w = 0;
+    g_logo_h = 0;
+    g_font24 = .{};
+    g_font48 = .{};
     g_map_areas = &.{};
     g_map_verts = &.{};
     g_map_tris = &.{};
@@ -2174,6 +2201,36 @@ fn loadRealAssetPack(use_tformat: bool) bool {
             _ = bindMapSlot(0);
         } else if (g_maps[1].valid) {
             _ = bindMapSlot(1);
+        }
+        // Zero-copy bind authentic Doom 3 Main Menu Logo + Bank Gothic 24pt & 48pt fonts (D3UI)!
+        const ui_off = readU32LE(raw, 168);
+        const ui_len = readU32LE(raw, 172);
+        if (ui_off > 0 and ui_len >= 48 and ui_off + ui_len <= pack_len) {
+            const up = raw + ui_off;
+            if (std.mem.eql(u8, up[0..4], "D3UI")) {
+                const lw = readU32LE(up, 4);
+                const lh = readU32LE(up, 8);
+                const loff = readU32LE(up, 12);
+                const f24g = readU32LE(up, 16);
+                const f24a = readU32LE(up, 20);
+                const f24al = readU32LE(up, 24);
+                const f48g = readU32LE(up, 28);
+                const f48a = readU32LE(up, 32);
+                const f48al = readU32LE(up, 36);
+                if (lw > 0 and lh > 0 and loff + lw * lh * 4 <= ui_len) {
+                    g_logo_bgra = up + loff;
+                    g_logo_w = lw;
+                    g_logo_h = lh;
+                }
+                if (f24g + 95 * @sizeOf(BankGlyph) <= ui_len and f24a + f24al <= ui_len) {
+                    const gp: [*]align(1) const BankGlyph = @ptrCast(up + f24g);
+                    g_font24 = .{ .valid = true, .glyphs = gp[0..95], .alpha = (up + f24a)[0..f24al] };
+                }
+                if (f48g + 95 * @sizeOf(BankGlyph) <= ui_len and f48a + f48al <= ui_len) {
+                    const gp: [*]align(1) const BankGlyph = @ptrCast(up + f48g);
+                    g_font48 = .{ .valid = true, .glyphs = gp[0..95], .alpha = (up + f48a)[0..f48al] };
+                }
+            }
         }
     }
 
@@ -2419,59 +2476,159 @@ fn svcBuildFrame() callconv(.c) u32 {
     return g_tl_snap.cam.tri_cnt;
 }
 
+inline fn blendPixel(dst: u32, sr: u32, sg: u32, sb: u32, a: u32) u32 {
+    if (a == 0) return dst;
+    if (a >= 252) return 0xFF00_0000 | (sr << 16) | (sg << 8) | sb;
+    const inv = 255 - a;
+    const dr = (dst >> 16) & 0xFF;
+    const dg = (dst >> 8) & 0xFF;
+    const db = dst & 0xFF;
+    const r = (sr * a + dr * inv) >> 8;
+    const g = (sg * a + dg * inv) >> 8;
+    const b = (sb * a + db * inv) >> 8;
+    return 0xFF00_0000 | (r << 16) | (g << 8) | b;
+}
+
+fn drawDoom3Logo(fb: [*]u32, pitch: u32, w: u32, h: u32, x0: u32, y0: u32, scale: u32) void {
+    const src = g_logo_bgra orelse return;
+    const lw = g_logo_w;
+    const lh = g_logo_h;
+    var sy: u32 = 0;
+    while (sy < lh) : (sy += 1) {
+        var sx: u32 = 0;
+        while (sx < lw) : (sx += 1) {
+            const off = (@as(usize, sy) * lw + sx) * 4;
+            const a: u32 = src[off + 3];
+            if (a < 6) continue;
+            const sb: u32 = src[off + 0];
+            const sg: u32 = src[off + 1];
+            const sr: u32 = src[off + 2];
+            var dy: u32 = 0;
+            while (dy < scale) : (dy += 1) {
+                const py = y0 + sy * scale + dy;
+                if (py >= h) break;
+                const row = fb + py * pitch;
+                var dx: u32 = 0;
+                while (dx < scale) : (dx += 1) {
+                    const px = x0 + sx * scale + dx;
+                    if (px >= w) break;
+                    row[px] = blendPixel(row[px], sr, sg, sb, a);
+                }
+            }
+        }
+    }
+}
+
+fn measureDoom3Text(text: []const u8, use_48: bool, scale: u32) u32 {
+    const f = if (use_48 and g_font48.valid) g_font48 else g_font24;
+    if (!f.valid) return @intCast(text.len * 8 * scale);
+    var pen: i32 = 0;
+    for (text) |ch| {
+        const c = if (ch >= 32 and ch <= 126) ch - 32 else 0;
+        pen += @as(i32, f.glyphs[c].xskip) * @as(i32, @intCast(scale));
+    }
+    return if (pen > 0) @intCast(pen) else 0;
+}
+
+fn drawDoom3Text(fb: [*]u32, pitch: u32, w: u32, h: u32, x0: u32, y0: u32, text: []const u8, col: u32, use_48: bool, scale: u32) void {
+    const f = if (use_48 and g_font48.valid) g_font48 else g_font24;
+    if (!f.valid) {
+        const vfb: [*]volatile u32 = @ptrCast(fb);
+        host.draw_text(vfb, pitch, w, h, x0, y0, text.ptr, @intCast(text.len), col, @max(scale, 1));
+        return;
+    }
+    const sr = (col >> 16) & 0xFF;
+    const sg = (col >> 8) & 0xFF;
+    const sb = col & 0xFF;
+    const baseline: i32 = @as(i32, @intCast(y0)) + @as(i32, if (use_48 and g_font48.valid) 32 else 15) * @as(i32, @intCast(scale));
+    var pen_x: i32 = @intCast(x0);
+    for (text) |ch| {
+        const ci: usize = if (ch >= 32 and ch <= 126) ch - 32 else 0;
+        const g = f.glyphs[ci];
+        if (g.w > 0 and g.h > 0 and g.alpha_off + @as(u32, g.w) * g.h <= f.alpha.len) {
+            const gy0: i32 = baseline - @as(i32, g.top) * @as(i32, @intCast(scale));
+            var gy: u32 = 0;
+            while (gy < g.h) : (gy += 1) {
+                var gx: u32 = 0;
+                while (gx < g.w) : (gx += 1) {
+                    const a: u32 = f.alpha[g.alpha_off + gy * g.w + gx];
+                    if (a < 8) continue;
+                    var dy: u32 = 0;
+                    while (dy < scale) : (dy += 1) {
+                        const py_i = gy0 + @as(i32, @intCast(gy * scale + dy));
+                        if (py_i < 0 or py_i >= @as(i32, @intCast(h))) continue;
+                        const row = fb + @as(u32, @intCast(py_i)) * pitch;
+                        var dx: u32 = 0;
+                        while (dx < scale) : (dx += 1) {
+                            const px_i = pen_x + @as(i32, @intCast(gx * scale + dx));
+                            if (px_i < 0 or px_i >= @as(i32, @intCast(w))) continue;
+                            const px: u32 = @intCast(px_i);
+                            row[px] = blendPixel(row[px], sr, sg, sb, a);
+                        }
+                    }
+                }
+            }
+        }
+        pen_x += @as(i32, g.xskip) * @as(i32, @intCast(scale));
+        if (pen_x >= @as(i32, @intCast(w))) break;
+    }
+}
+
 fn svcDrawHud(fb: [*]u32, w: u32, h: u32, fps_x10: u32, cpu_us: u32, gpu_us: u32, tris: u32) callconv(.c) void {
-    const vfb: [*]volatile u32 = @ptrCast(fb);
     const cx = w >> 1;
     const cy = h >> 1;
     const sc: u32 = if (w >= 3000) 4 else 2;
+    const f_sc: u32 = if (w >= 3000) 2 else 1;
     const top_h: u32 = 13 * sc;
 
     if (g_in_menu) {
-        // Authentic Doom 3 Main Menu overlay beside the 12-QPU 3D Rotating Red Planet Mars!
+        // Authentic Doom 3 Main Menu with REAL id Software Metallic DOOM 3 Logo + Bank Gothic Fonts!
         drawRect(fb, w, w, h, 0, 0, w, top_h, 0xFF0A_0505);
         var hdr_buf: [128]u8 = undefined;
         const hdr_str = std.fmt.bufPrint(&hdr_buf, "UNION AEROSPACE CORPORATION // MARS CITY  |  {d}x{d}->4K  |  {d}.{d} FPS  |  12-QPU", .{
             w, h, fps_x10 / 10, fps_x10 % 10,
         }) catch "";
-        host.draw_text(vfb, w, w, h, 24, 2 * sc, hdr_str.ptr, @intCast(hdr_str.len), 0xFFFF_5038, sc);
+        drawDoom3Text(fb, w, w, h, 24, 3 * f_sc, hdr_str, 0xFFFF_583C, false, f_sc);
 
-        const lx: u32 = w / 16;
-        const ty: u32 = h / 5;
-        const title_sc: u32 = sc * 4;
-        host.draw_text(vfb, w, w, h, lx, ty, "DOOM 3", 6, 0xFFFF_3018, title_sc);
-        host.draw_text(vfb, w, w, h, lx + 4, ty + 11 * title_sc, "REMOX BARE-METAL A7/12-QPU ENGINE  [doom3-data.rpg]", 51, 0xFFB0_C8D8, sc);
-        drawRect(fb, w, w, h, lx, ty + 13 * title_sc, w / 2 - lx, 3, 0xFFFF_3818);
+        const lx: u32 = w / 18;
+        const ty: u32 = h / 11;
+        if (g_logo_bgra != null) {
+            drawDoom3Logo(fb, w, w, h, lx, ty, if (w >= 3000) 4 else 2);
+        } else {
+            drawDoom3Text(fb, w, w, h, lx, ty + 30, "DOOM 3", 0xFFFF_3018, true, f_sc * 2);
+        }
+        const sub_y: u32 = ty + (if (w >= 3000) @as(u32, 520) else @as(u32, 266));
+        drawDoom3Text(fb, w, w, h, lx + 4, sub_y, "REMOX BARE-METAL A7/12-QPU ENGINE  [doom3-data.rpg]", 0xFFB0_C8D8, false, f_sc);
+        drawRect(fb, w, w, h, lx, sub_y + 24 * f_sc, w / 2 - lx, 3, 0xFFFF_3818);
 
         const items = [3][]const u8{
-            "NEW GAME   -  MARS CITY HANGAR (ARRIVAL)",
-            "CHAPTER 1  -  MARS CITY RECEPTION LOBBY",
-            "COMBAT     -  TOMIKO REACTOR (d3dm1)",
+            "NEW GAME  -  MARS CITY HANGAR",
+            "CHAPTER 1 -  MARS CITY RECEPTION",
+            "COMBAT    -  TOMIKO REACTOR",
         };
         const subs = [3][]const u8{
             "maps/game/mars_city1.proc  |  56 areas, 466 baked lights",
             "maps/game/mars_city1.proc  |  UAC Mars City Main Concourse",
             "maps/game/mp/d3dm1.proc    |  Imps, Z-Sec, Pinky & Hellknight",
         };
-        const my0: u32 = ty + 16 * title_sc;
-        const step_y: u32 = 34 * sc;
+        const my0: u32 = sub_y + 44 * f_sc;
+        const step_y: u32 = 88 * f_sc;
         for (items, 0..) |label, idx| {
             const y = my0 + @as(u32, @intCast(idx)) * step_y;
             const sel = (g_menu_sel == idx);
             if (sel) {
-                drawRect(fb, w, w, h, lx - 14, y - 6, w / 2 - lx + 16, 26 * sc, 0xFF28_0B08);
-                drawRect(fb, w, w, h, lx - 14, y - 6, 6, 26 * sc, 0xFFFF_3818);
+                drawRect(fb, w, w, h, lx - 14, y - 6, w / 2 - lx + 30, 68 * f_sc, 0xFF28_0B08);
+                drawRect(fb, w, w, h, lx - 14, y - 6, 6, 68 * f_sc, 0xFFFF_3818);
             }
-            const col: u32 = if (sel) 0xFFFF_F0E0 else 0xFF90_9AA4;
-            const pfx: []const u8 = if (sel) "> " else "  ";
-            host.draw_text(vfb, w, w, h, lx, y, pfx.ptr, 2, 0xFFFF_3818, sc);
-            host.draw_text(vfb, w, w, h, lx + 16 * sc, y, label.ptr, @intCast(label.len), col, sc);
-            host.draw_text(vfb, w, w, h, lx + 16 * sc, y + 11 * sc, subs[idx].ptr, @intCast(subs[idx].len), if (sel) 0xFFFF_8860 else 0xFF58_6470, if (sc > 1) sc - 1 else 1);
+            const col: u32 = if (sel) 0xFFFF_F4E8 else 0xFF8C_96A2;
+            drawDoom3Text(fb, w, w, h, lx + 6, y, label, col, true, f_sc);
+            drawDoom3Text(fb, w, w, h, lx + 10, y + 38 * f_sc, subs[idx], if (sel) 0xFFFF_8C64 else 0xFF5A_6674, false, f_sc);
         }
 
-        const bot_y: u32 = h - 22 * sc;
-        drawRect(fb, w, w, h, 0, bot_y - 6, w, 22 * sc + 6, 0xFF0A_0505);
-        const hint = "W/S OR L-STICK: SELECT   |   ENTER / SPACE / CLICK / CROSS / R2: LAUNCH   |   1/2/3: QUICK START   |   2x ESC/PS: EXIT";
-        host.draw_text(vfb, w, w, h, 24, bot_y + 2 * sc, hint, hint.len, 0xFFD0_DCE8, if (sc > 1) sc - 1 else 1);
+        const bot_y: u32 = h - 32 * f_sc;
+        drawRect(fb, w, w, h, 0, bot_y - 6, w, 32 * f_sc + 6, 0xFF0A_0505);
+        const hint = "W/S OR L-STICK: SELECT  |  ENTER / SPACE / CLICK / CROSS / R2: START  |  1/2/3: QUICK  |  2x ESC/PS: EXIT";
+        drawDoom3Text(fb, w, w, h, 24, bot_y + 2 * f_sc, hint, 0xFFD0_DCE8, false, f_sc);
         return;
     }
 
@@ -2485,16 +2642,12 @@ fn svcDrawHud(fb: [*]u32, w: u32, h: u32, fps_x10: u32, cpu_us: u32, gpu_us: u32
         "REMOX MARS HELL .rms";
     const top_str = if (g_victory)
         "MARS BASE SECURED - CYBER-HELLKNIGHT SLAIN!  [R / OPTIONS = MENU]"
-    else if (g_boss_alive and g_active_chapter == 2)
-        std.fmt.bufPrint(&top_buf, "{s} | {d}x{d}->4K | {d}.{d} FPS | 12-QPU {d}us | TRIS {d}", .{
-            map_tag, w, h, fps_x10 / 10, fps_x10 % 10, gpu_us, tris,
-        }) catch ""
     else
         std.fmt.bufPrint(&top_buf, "{s} | {d}x{d}->4K | {d}.{d} FPS | 12-QPU {d}us | TRIS {d}", .{
             map_tag, w, h, fps_x10 / 10, fps_x10 % 10, gpu_us, tris,
         }) catch "";
     const top_col: u32 = if (g_victory) 0xFF30_FFA0 else 0xFF58_E8FF;
-    host.draw_text(vfb, w, w, h, 16, 2 * sc, top_str.ptr, @intCast(top_str.len), top_col, sc);
+    drawDoom3Text(fb, w, w, h, 16, 3 * f_sc, top_str, top_col, false, f_sc);
     _ = cpu_us;
 
     // Dynamic Crosshair (crimson on hit, amber when locked onto a demon, cyan with flashlight!)
@@ -2504,7 +2657,7 @@ fn svcDrawHud(fb: [*]u32, w: u32, h: u32, fps_x10: u32, cpu_us: u32, gpu_us: u32
     drawRect(fb, w, w, h, cx - 1, cy - 11, 2, 7, ch_col);
     drawRect(fb, w, w, h, cx - 1, cy + 5, 2, 7, ch_col);
 
-    // Bottom-left UAC Health Bar + Objective / Kills Progress
+    // Bottom-left UAC Health Bar + Objective / Kills Progress (Real Doom 3 Bank Gothic font!)
     const bar_w: u32 = w / 6;
     const bar_h: u32 = @max(14, h / 55);
     const bx: u32 = 28;
@@ -2518,19 +2671,19 @@ fn svcDrawHud(fb: [*]u32, w: u32, h: u32, fps_x10: u32, cpu_us: u32, gpu_us: u32
         std.fmt.bufPrint(&hp_buf, "HP {d}  MARS CITY [R/OPT=MENU]", .{@as(u32, @intFromFloat(g_hp))}) catch ""
     else
         std.fmt.bufPrint(&hp_buf, "HP {d}  KILLS {d}/{d}", .{ @as(u32, @intFromFloat(g_hp)), g_kills, g_total_enemies }) catch "";
-    host.draw_text(vfb, w, w, h, bx, by - 13 * sc, hp_str.ptr, @intCast(hp_str.len), hp_col, sc);
+    drawDoom3Text(fb, w, w, h, bx, by - 26 * f_sc, hp_str, hp_col, false, f_sc);
 
-    // Bottom-right Weapon & Mode Indicator
+    // Bottom-right Weapon & Mode Indicator (Real Doom 3 Bank Gothic font!)
     const w_name: []const u8 = if (g_weapon == 0) "SHOTGUN" else if (g_weapon == 1) "PLASMA RIFLE" else "BFG-9000";
     var wp_buf: [48]u8 = undefined;
     const wp_str = std.fmt.bufPrint(&wp_buf, "{s} [{s}]", .{ w_name, if (g_flashlight_on) "LIGHT" else "DARK" }) catch "";
-    const label_w: u32 = @intCast(wp_str.len * 8 * sc);
+    const label_w = measureDoom3Text(wp_str, false, f_sc);
     const box_w: u32 = @max(bar_w, label_w);
     const wx = w - box_w - 28;
     drawRect(fb, w, w, h, wx - 2, by - 2, box_w + 4, bar_h + 4, 0xFF1A_222C);
     const w_col: u32 = if (g_weapon == 0) 0xFFFF_8020 else if (g_weapon == 1) 0xFF20_D8FF else 0xFF30_FF50;
     drawRect(fb, w, w, h, wx, by, box_w, bar_h, w_col);
-    host.draw_text(vfb, w, w, h, wx, by - 13 * sc, wp_str.ptr, @intCast(wp_str.len), w_col, sc);
+    drawDoom3Text(fb, w, w, h, wx, by - 26 * f_sc, wp_str, w_col, false, f_sc);
 
     if (g_damage_flash > 0.05) {
         drawRect(fb, w, w, h, 0, top_h, w, 4, 0xFFFF_1818);

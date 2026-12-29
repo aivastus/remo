@@ -593,6 +593,92 @@ def compile_proc_map(paks, map_rel: str, max_subdiv: int = 1, merge_func_static:
     return bytes(blob)
 
 
+def compile_ui_pack(paks) -> bytes:
+    """Extract authentic Doom 3 Main Menu Logo + Bank Gothic 24pt & 48pt anti-aliased fonts into D3UI blob."""
+    _, _, logo_img = read_image_from_paks(paks, ["guis/assets/mainmenu/doom3.tga", "dds/guis/assets/mainmenu/doom3.dds"])
+    if logo_img is None:
+        return b""
+    logo_img = logo_img.resize((256, 128), Image.Resampling.LANCZOS).convert("RGBA")
+    lpx = logo_img.load()
+    logo_bgra = bytearray(256 * 128 * 4)
+    for y in range(128):
+        for x in range(256):
+            r, g, b, a = lpx[x, y]
+            di = (y * 256 + x) * 4
+            logo_bgra[di + 0] = b
+            logo_bgra[di + 1] = g
+            logo_bgra[di + 2] = r
+            logo_bgra[di + 3] = a
+
+    def extract_bank_font(pt_size: int):
+        _, _, dat = read_from_paks(paks, [f"fonts/english/bank/fontImage_{pt_size}.dat"])
+        if dat is None or len(dat) < 128 * 80:
+            raise SystemExit(f"Missing fonts/english/bank/fontImage_{pt_size}.dat")
+        sheets = {}
+        glyphs = []
+        alpha_blob = bytearray()
+        for ch in range(32, 127):
+            h, top, bot, pitch, xskip, iw, ih, s, t, s2, t2, _, sname = struct.unpack_from("<7i4fi32s", dat, ch * 80)
+            sn = sname.split(b"\x00")[0].decode("latin1").lower()
+            # Map "fonts/fontimage_0_24.tga" -> "fonts/english/bank/fontimage_0_24.tga"
+            base = os.path.basename(sn)
+            if base not in sheets:
+                _, _, img = read_image_from_paks(paks, [f"fonts/english/bank/{base}"])
+                if img is None:
+                    raise SystemExit(f"Missing font sheet fonts/english/bank/{base}")
+                sheets[base] = img.convert("RGBA")
+            sh = sheets[base]
+            sw, sh_h = sh.size
+            x0 = max(0, min(sw - 1, int(round(s * sw))))
+            y0 = max(0, min(sh_h - 1, int(round(t * sh_h))))
+            gw = max(0, min(iw, sw - x0))
+            gh = max(0, min(ih, sh_h - y0))
+            off = len(alpha_blob)
+            spx = sh.load()
+            for yy in range(gh):
+                for xx in range(gw):
+                    alpha_blob.append(spx[x0 + xx, y0 + yy][3])
+            glyphs.append((gw, gh, top, xskip, off))
+        return glyphs, bytes(alpha_blob)
+
+    g24, a24 = extract_bank_font(24)
+    g48, a48 = extract_bank_font(48)
+
+    # D3UI binary layout (all offsets relative to D3UI start):
+    #   [0..4)   magic "D3UI"
+    #   [4..8)   logo_w = 256
+    #   [8..12)  logo_h = 128
+    #   [12..16) logo_off
+    #   [16..20) f24_glyphs_off (95 * 12 bytes: u16 w, u16 h, i16 top, i16 xskip, u32 alpha_off)
+    #   [20..24) f24_alpha_off
+    #   [24..28) f24_alpha_len
+    #   [28..32) f48_glyphs_off (95 * 12 bytes)
+    #   [32..36) f48_alpha_off
+    #   [36..40) f48_alpha_len
+    #   [40..48) reserved
+    hdr_sz = 48
+    logo_off = hdr_sz
+    f24_g_off = logo_off + len(logo_bgra)
+    f24_a_off = f24_g_off + 95 * 12
+    f48_g_off = (f24_a_off + len(a24) + 3) & ~3
+    f48_a_off = f48_g_off + 95 * 12
+
+    out = bytearray()
+    out.extend(struct.pack("<4s9I8x", b"D3UI", 256, 128, logo_off, f24_g_off, f24_a_off, len(a24), f48_g_off, f48_a_off, len(a48)))
+    assert len(out) == hdr_sz
+    out.extend(logo_bgra)
+    for gw, gh, top, xskip, off in g24:
+        out.extend(struct.pack("<HHhhI", gw, gh, top, xskip, off))
+    out.extend(a24)
+    while len(out) < f48_g_off:
+        out.append(0)
+    for gw, gh, top, xskip, off in g48:
+        out.extend(struct.pack("<HHhhI", gw, gh, top, xskip, off))
+    out.extend(a48)
+    print(f"  ui pack: real DOOM 3 logo (256x128 RGBA) + Bank Gothic 24pt ({len(a24)//1024} KiB) + 48pt ({len(a48)//1024} KiB) = {len(out)/1024:.1f} KiB")
+    return bytes(out)
+
+
 def build_pack(base_dir: Path, out_path: Path, preview_png: Path | None, map_rels: list[str]):
     paks = open_paks(base_dir)
     atlas_img = Image.new("RGBA", (ATLAS_W, ATLAS_H), (255, 255, 255, 255))
@@ -658,18 +744,21 @@ def build_pack(base_dir: Path, out_path: Path, preview_png: Path | None, map_rel
     for mr in map_rels[:2]:
         is_large = ("mars_city" in mr)
         map_blobs.append(compile_proc_map(paks, mr, max_subdiv=0 if is_large else 1, merge_func_static=True))
+    ui_blob = compile_ui_pack(paks)
 
-    # Assemble RMXD3P03 pack (256-byte header, up to 16 SFX + 2 real .proc maps!):
-    #   [0..8)    magic "RMXD3P03"
-    #   [8..12)   version = 3
-    #   [12..16)  atlas_bytes = 1048576
-    #   [16..20)  num_sfx (up to 16)
-    #   [20..84)  sfx_offsets[16] (u32)
-    #   [84..148) sfx_frames[16] (u32)
+    # Assemble RMXD3P03 pack (256-byte header, up to 16 SFX + 2 real .proc maps + authentic D3UI logo/fonts!):
+    #   [0..8)     magic "RMXD3P03"
+    #   [8..12)    version = 3
+    #   [12..16)   atlas_bytes = 1048576
+    #   [16..20)   num_sfx (up to 16)
+    #   [20..84)   sfx_offsets[16] (u32)
+    #   [84..148)  sfx_frames[16] (u32)
     #   [148..152) num_maps (up to 2)
     #   [152..160) map_offsets[2] (u32)
     #   [160..168) map_bytes[2] (u32)
-    #   [168..256) reserved padding
+    #   [168..172) ui_offset (u32, 0 if none)
+    #   [172..176) ui_bytes (u32)
+    #   [176..256) reserved padding
     hdr_size = 256
     cur_off = hdr_size + len(tbuf)
     offsets = [0] * 16
@@ -690,11 +779,16 @@ def build_pack(base_dir: Path, out_path: Path, preview_png: Path | None, map_rel
         map_lens[i] = len(mb)
         cur_off += len(mb)
 
+    pad = (-cur_off) & 3
+    cur_off += pad
+    ui_off = cur_off if ui_blob else 0
+    ui_len = len(ui_blob)
+
     hdr = bytearray(hdr_size)
     struct.pack_into("<8sIII", hdr, 0, b"RMXD3P03", 3, len(tbuf), len(sfx_blobs))
     struct.pack_into("<16I", hdr, 20, *offsets)
     struct.pack_into("<16I", hdr, 84, *frames)
-    struct.pack_into("<I2I2I", hdr, 148, len(map_blobs), map_offs[0], map_offs[1], map_lens[0], map_lens[1])
+    struct.pack_into("<I2I2III", hdr, 148, len(map_blobs), map_offs[0], map_offs[1], map_lens[0], map_lens[1], ui_off, ui_len)
 
     out_bytes = bytearray()
     out_bytes.extend(hdr)
@@ -708,6 +802,11 @@ def build_pack(base_dir: Path, out_path: Path, preview_png: Path | None, map_rel
             out_bytes.append(0)
         assert len(out_bytes) == map_offs[i]
         out_bytes.extend(mb)
+    if ui_blob:
+        while len(out_bytes) & 3:
+            out_bytes.append(0)
+        assert len(out_bytes) == ui_off
+        out_bytes.extend(ui_blob)
 
     out_path.write_bytes(out_bytes)
     print(f"Wrote {out_path} ({len(out_bytes):,} bytes = {len(out_bytes)/1024/1024:.2f} MiB)")
