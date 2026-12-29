@@ -71,12 +71,48 @@ fn hostAudioPush(stereo_44k: [*]const i16, frames: u32) callconv(.c) u32 {
     return @intCast(hdmi_audio.pushUserPcmBytes(bytes[0 .. @as(usize, frames) * 4]) / 4);
 }
 
-const D3P_RAM_ADDR: usize = 0x2300_0000; // 560 MiB mark (12 MiB unpacked Doom 3 pack cache)
-const D3P_MAX_BYTES: usize = 12 * 1024 * 1024;
-const D3P_SCRATCH_ADDR: usize = 0x23C0_0000; // 572 MiB mark (4 MiB XZ decompress scratch for doom3-data.rpg)
+const D3P_RAM_ADDR: usize = 0x2300_0000; // 560 MiB mark (6 MiB unpacked core doom3-data.rpg cache)
+const D3P_MAX_BYTES: usize = 6 * 1024 * 1024;
+const D3L_RAM_ADDR: usize = 0x2360_0000; // 566 MiB mark (8 MiB on-demand campaign level buffer from doom3-campaign.rpg)
+const D3L_MAX_BYTES: usize = 8 * 1024 * 1024;
+const D3P_SCRATCH_ADDR: usize = 0x23E0_0000; // 574 MiB mark (4 MiB XZ decompress scratch)
 const D3P_SCRATCH_BYTES: usize = 4 * 1024 * 1024;
 var d3p_loaded_len: u32 = 0;
 var d3p_loaded_pkg_sz: u32 = 0;
+var d3l_loaded_idx: u32 = 0xFFFF_FFFF;
+var d3l_loaded_len: u32 = 0;
+var d3l_loaded_pkg_sz: u32 = 0;
+
+const CAMPAIGN_LEVELS = [_][]const u8{
+    "maps/00.d3m", // Mars City (Arrival)
+    "maps/01.d3m", // Mars City Underground
+    "maps/02.d3m", // Mars City 2 (Invasion)
+    "maps/03.d3m", // Administration
+    "maps/04.d3m", // Alpha Labs - Sector 1
+    "maps/05.d3m", // Alpha Labs - Sector 2
+    "maps/06.d3m", // Alpha Labs - Sector 3
+    "maps/07.d3m", // Alpha Labs - Sector 4
+    "maps/08.d3m", // EnPro Plant
+    "maps/09.d3m", // Communications Transfer
+    "maps/10.d3m", // Communications
+    "maps/11.d3m", // Monorail Skybridge (Recycling 1)
+    "maps/12.d3m", // Recycling - Sector 2
+    "maps/13.d3m", // Monorail
+    "maps/14.d3m", // Delta Labs - Level 1
+    "maps/15.d3m", // Delta Labs - Level 2a
+    "maps/16.d3m", // Delta Labs - Level 2b
+    "maps/17.d3m", // Delta Labs - Level 3
+    "maps/18.d3m", // Delta Labs - Level 4
+    "maps/19.d3m", // Hell
+    "maps/20.d3m", // Delta Complex (Delta 5)
+    "maps/21.d3m", // Central Processing (CPU)
+    "maps/22.d3m", // Central Server Banks (CPU Boss)
+    "maps/23.d3m", // Site 3
+    "maps/24.d3m", // Caverns - Area 1
+    "maps/25.d3m", // Caverns - Area 2
+    "maps/26.d3m", // Primary Excavation (Hellhole)
+    "maps/27.d3m", // Tomiko Reactor (d3dm1 Arena)
+};
 
 fn ensureAssetPackLoaded() void {
     const dst_ptr: [*]u8 = @ptrFromInt(D3P_RAM_ADDR);
@@ -134,6 +170,41 @@ fn hostAssetPack(out_len: *u32) callconv(.c) ?[*]const u8 {
     return @ptrFromInt(D3P_RAM_ADDR);
 }
 
+fn hostLoadLevel(level_idx: u32, out_len: *u32) callconv(.c) ?[*]const u8 {
+    if (level_idx >= CAMPAIGN_LEVELS.len) {
+        out_len.* = 0;
+        return null;
+    }
+    const pkg_sz = remoxfs.statFileSize("usr/share/doom3-campaign.rpg") orelse {
+        out_len.* = 0;
+        return null;
+    };
+    if (d3l_loaded_idx == level_idx and d3l_loaded_len > 0 and d3l_loaded_pkg_sz == pkg_sz) {
+        out_len.* = d3l_loaded_len;
+        return @ptrFromInt(D3L_RAM_ADDR);
+    }
+    const t0 = hw.nowUs();
+    const dst_ptr: [*]u8 = @ptrFromInt(D3L_RAM_ADDR);
+    const scratch_ptr: [*]u8 = @ptrFromInt(D3P_SCRATCH_ADDR);
+    multikernel.beat(0);
+    const member = CAMPAIGN_LEVELS[level_idx];
+    if (rpg.loadMember("usr/share/doom3-campaign.rpg", member, scratch_ptr[0..D3P_SCRATCH_BYTES], dst_ptr[0..D3L_MAX_BYTES])) |unpacked| {
+        d3l_loaded_idx = level_idx;
+        d3l_loaded_len = @intCast(unpacked.len);
+        d3l_loaded_pkg_sz = pkg_sz;
+        const ms = (hw.nowUs() -% t0) / 1000;
+        log_mod.logFmt("[DOOM3] Streamed campaign level #{d} ({s}: {d} B, CRC32 OK) in {d} ms", .{
+            level_idx, member, unpacked.len, ms,
+        });
+        out_len.* = d3l_loaded_len;
+        return dst_ptr;
+    } else |err| {
+        log_mod.logFmt("[DOOM3] Failed streaming level #{d} ({s}): {s}", .{ level_idx, member, @errorName(err) });
+        out_len.* = 0;
+        return null;
+    }
+}
+
 const host_table: abi.Doom3Host = .{
     .now = hostNow,
     .log = hostLog,
@@ -144,6 +215,7 @@ const host_table: abi.Doom3Host = .{
     .audio_buffered = hostAudioBuffered,
     .audio_push = hostAudioPush,
     .asset_pack = hostAssetPack,
+    .load_level = hostLoadLevel,
 };
 
 // Lock-free Core 1 Async T&L Worker state (Priority 2, non-kernel -> round-robins cleanly with lan9514-rx!)
@@ -317,6 +389,7 @@ pub fn run(stats: *net_mod.LiveStats, net_stack: *net_mod.NetStack) u8 {
                 if (k == 0x09 and !hid.key_repeat) action_flags |= 1; // F = Flashlight
                 if (k == 0x15 and !hid.key_repeat) action_flags |= 4; // R = Menu / Restart
                 if (k == 0x28 and !hid.key_repeat) action_flags |= 8; // ENTER = Confirm Menu!
+                if (k == 0x11 and !hid.key_repeat) action_flags |= 16; // N = Next Campaign Level!
                 if (k == 0x1E) weapon_req = 0; // 1 = Shotgun
                 if (k == 0x1F) weapon_req = 1; // 2 = Plasma Rifle
                 if (k == 0x20) weapon_req = 2; // 3 = BFG-9000

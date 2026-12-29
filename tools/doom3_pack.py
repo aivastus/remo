@@ -7,6 +7,7 @@ Outputs a compact ~2 MB binary pack containing:
   - 10 authentic Doom 3 22.05 kHz 16-bit PCM sound effects (Shotgun, Plasma, BFG, Explosion, Imps, etc.)
 """
 import argparse
+from concurrent.futures import ProcessPoolExecutor
 import glob
 import io
 import math
@@ -19,6 +20,37 @@ import tempfile
 import zipfile
 from pathlib import Path
 from PIL import Image, ImageEnhance
+
+CAMPAIGN_MAPS = [
+    "maps/game/mars_city1",      # 00: Mars City (Arrival)
+    "maps/game/mc_underground",  # 01: Mars City Underground
+    "maps/game/mars_city2",      # 02: Mars City 2 (Invasion)
+    "maps/game/admin",           # 03: Administration
+    "maps/game/alphalabs1",      # 04: Alpha Labs - Sector 1
+    "maps/game/alphalabs2",      # 05: Alpha Labs - Sector 2
+    "maps/game/alphalabs3",      # 06: Alpha Labs - Sector 3
+    "maps/game/alphalabs4",      # 07: Alpha Labs - Sector 4
+    "maps/game/enpro",           # 08: EnPro Plant
+    "maps/game/commoutside",     # 09: Communications Transfer
+    "maps/game/comm1",           # 10: Communications
+    "maps/game/recycling1",      # 11: Monorail Skybridge
+    "maps/game/recycling2",      # 12: Recycling - Sector 2
+    "maps/game/monorail",        # 13: Monorail
+    "maps/game/delta1",          # 14: Delta Labs - Level 1
+    "maps/game/delta2a",         # 15: Delta Labs - Level 2a
+    "maps/game/delta2b",         # 16: Delta Labs - Level 2b
+    "maps/game/delta3",          # 17: Delta Labs - Level 3
+    "maps/game/delta4",          # 18: Delta Labs - Level 4
+    "maps/game/hell1",           # 19: Hell
+    "maps/game/delta5",          # 20: Delta Complex
+    "maps/game/cpu",             # 21: Central Processing
+    "maps/game/cpuboss",         # 22: Central Server Banks
+    "maps/game/site3",           # 23: Site 3
+    "maps/game/caverns1",        # 24: Caverns - Area 1
+    "maps/game/caverns2",        # 25: Caverns - Area 2
+    "maps/game/hellhole",        # 26: Primary Excavation (Cyberdemon)
+    "maps/game/mp/d3dm1",        # 27: Tomiko Reactor Arena
+]
 
 ATLAS_W = 512
 ATLAS_H = 512
@@ -363,7 +395,7 @@ def compile_proc_map(paks, map_rel: str, max_subdiv: int = 1, merge_func_static:
         mname = mm.group(1)
         if mname.startswith("_area"):
             aid = int(mname[5:])
-            if aid >= 64:
+            if aid >= 128:
                 continue
             tlist = parse_model_tris(mb, None)
             area_geoms[aid] = tlist
@@ -397,7 +429,6 @@ def compile_proc_map(paks, map_rel: str, max_subdiv: int = 1, merge_func_static:
                 if ft:
                     area_geoms[best_aid].extend(ft)
                     fs_added += len(ft)
-    print(f"  {map_rel}: merged {fs_added} func_static tris into {len(area_geoms)} areas")
 
     num_areas = (max(area_geoms.keys()) + 1) if area_geoms else 0
     all_verts = []
@@ -441,19 +472,24 @@ def compile_proc_map(paks, map_rel: str, max_subdiv: int = 1, merge_func_static:
         if not tlist:
             mn = [0.0, 0.0, 0.0]
             mx = [0.0, 0.0, 0.0]
-        n1 = {aid} | {x for x in adj.get(aid, set()) if x < 64}
+        n1 = {aid} | {x for x in adj.get(aid, set()) if x < 128}
         n2 = set(n1)
         for b in list(n1):
-            n2 |= {x for x in adj.get(b, set()) if x < 64}
+            n2 |= {x for x in adj.get(b, set()) if x < 128}
         adj_mask = 0
         for x in n1: adj_mask |= (1 << x)
         pvs_mask = 0
         for x in n2: pvs_mask |= (1 << x)
-        area_recs.append((mn[0], mn[1], mn[2], mx[0], mx[1], mx[2], first_tri, len(tlist), pvs_mask, adj_mask))
+        area_recs.append((
+            mn[0], mn[1], mn[2], mx[0], mx[1], mx[2],
+            first_tri, len(tlist),
+            pvs_mask & 0xFFFFFFFFFFFFFFFF, (pvs_mask >> 64) & 0xFFFFFFFFFFFFFFFF,
+            adj_mask & 0xFFFFFFFFFFFFFFFF, (adj_mask >> 64) & 0xFFFFFFFFFFFFFFFF,
+        ))
 
-    # 3. Parse authentic Doom 3 lights & spawn points from .map BEFORE packing vertices so we can pre-bake all lights!
+    # 3. Parse authentic Doom 3 lights, real monsters, barrels, pickups & spawns from .map!
     lights = []
-    spawns = []
+    entities = []  # (x, y, z, yaw, kind, subtype, hp)
     player_start = None
     hangar_start = None
     recep_start = None
@@ -462,11 +498,16 @@ def compile_proc_map(paks, map_rel: str, max_subdiv: int = 1, merge_func_static:
         if not cm:
             continue
         cn = cm.group(1)
+        cl = cn.lower()
         om = re.search(r"\"origin\"\s+\"([-\d.eE+]+)\s+([-\d.eE+]+)\s+([-\d.eE+]+)\"", ent)
         if not om:
             continue
         ox, oy, oz = float(om.group(1)) * SCALE, float(om.group(3)) * SCALE, float(om.group(2)) * SCALE
-        if cn == "light":
+        am = re.search(r"\"angle\"\s+\"([-\d.eE+]+)\"", ent)
+        ang_deg = float(am.group(1)) if am else 0.0
+        yaw = math.pi * 0.5 - math.radians(ang_deg)
+
+        if cl == "light":
             rm = re.search(r"\"light_radius\"\s+\"([-\d.eE+]+)\s+([-\d.eE+]+)\s+([-\d.eE+]+)\"", ent)
             rad = (max(float(rm.group(1)), float(rm.group(2)), float(rm.group(3))) * SCALE) if rm else 8.0
             rad = max(7.0, min(rad * 1.75, 24.0))
@@ -476,32 +517,44 @@ def compile_proc_map(paks, map_rel: str, max_subdiv: int = 1, merge_func_static:
             else:
                 cr, cg, cb = 0.85, 0.90, 1.0
             lights.append((ox, oy, oz, cr * 1.35, cg * 1.35, cb * 1.35, rad))
-        elif cn in ("info_player_start", "info_player_deathmatch", "info_player_teleport"):
-            am = re.search(r"\"angle\"\s+\"([-\d.eE+]+)\"", ent)
+        elif cl in ("info_player_start", "info_player_deathmatch", "info_player_teleport"):
             nm = re.search(r"\"name\"\s+\"([^\"]+)\"", ent)
             ename = nm.group(1) if nm else ""
-            ang_deg = float(am.group(1)) if am else 0.0
-            yaw = math.pi * 0.5 - math.radians(ang_deg)
             if ename == "info_player_teleport_1":
                 hangar_start = (ox, oy, oz, yaw)
             elif ename == "info_player_teleport_recep":
                 recep_start = (ox, oy, oz, yaw)
-            elif cn == "info_player_start" and player_start is None:
+            elif cl == "info_player_start" and player_start is None:
                 player_start = (ox, oy, oz, yaw)
-            elif cn == "info_player_deathmatch":
-                spawns.append((ox, oy, oz, yaw))
+            elif cl == "info_player_deathmatch":
+                entities.append((ox, oy, oz, yaw, 30, 0, 0.0))  # DM spawn / waypoint
+        elif cl.startswith("monster_"):
+            if any(k in cl for k in ("boss", "cyberdemon", "hellknight", "sabaoth", "guardian", "vagary", "mancubus")):
+                entities.append((ox, oy, oz, yaw, 3, 1 if "cyberdemon" in cl else 0, 480.0 if "cyberdemon" in cl else 360.0))
+            elif any(k in cl for k in ("pinky", "maggot", "trite", "tick")):
+                entities.append((ox, oy, oz, yaw, 2, 0, 130.0))
+            elif any(k in cl for k in ("imp", "cacodemon", "revenant", "archvile", "wraith", "lostsoul")):
+                entities.append((ox, oy, oz, yaw, 1, 0, 95.0))
+            else:
+                entities.append((ox, oy, oz, yaw, 0, 0, 65.0))  # Z-Sec / Zombie
+        elif "explodingbarrel" in cl or "fuel_barrel" in cl:
+            entities.append((ox, oy, oz, yaw, 10, 0, 20.0))
+        elif cl.startswith("item_medkit"):
+            entities.append((ox, oy, oz, yaw, 20, 0, 40.0))
+        elif cl.startswith("ammo_"):
+            entities.append((ox, oy, oz, yaw, 21, 0, 60.0))
+        elif cl.startswith("weapon_bfg"):
+            entities.append((ox, oy, oz, yaw, 22, 0, 100.0))
 
-    # For mars_city1, start at the EXACT Dropship Hangar landing spot (`info_player_teleport_1`) and put Reception as spawn[0]!
     if "mars_city1" in map_rel and hangar_start is not None:
         if recep_start is not None:
-            spawns.insert(0, recep_start)
-        if player_start is not None:
-            spawns.append(player_start)
+            entities.insert(0, (recep_start[0], recep_start[1], recep_start[2], recep_start[3], 30, 1, 0.0))
         player_start = hangar_start
     elif player_start is None:
-        player_start = spawns[0] if spawns else (0.0, 0.0, 0.0, 0.0)
+        wps = [e for e in entities if e[4] == 30]
+        player_start = (wps[0][0], wps[0][1], wps[0][2], wps[0][3]) if wps else (0.0, 0.0, 0.0, 0.0)
 
-    # Pre-bake all authentic Doom 3 .map lights into per-vertex HDR RGB (0..2.0 encoded as u8 / 128)!
+    # Pre-bake all authentic Doom 3 .map lights into per-vertex HDR RGB!
     CELL = 8.0
     lgrid = {}
     for lx, ly, lz, lr, lg, lb, rad in lights:
@@ -545,28 +598,28 @@ def compile_proc_map(paks, map_rel: str, max_subdiv: int = 1, merge_func_static:
         bb = min(255, int(ab * 128.0))
         baked_verts.append((vx, vy, vz, vu, vv, nxb, nyb, nzb, br, bg, bb))
 
-    # Pack D3M3 binary blob (48-byte MapArea with u64 PVS/adj masks, 28-byte baked MapVert)
+    # Pack D3M4 binary blob (64-byte MapArea w/ u128 PVS/adj, 28-byte baked MapVert, 24-byte MapEntity!)
     hdr_sz = 64
     areas_off = hdr_sz
-    verts_off = areas_off + len(area_recs) * 48
+    verts_off = areas_off + len(area_recs) * 64
     tris_off = verts_off + len(baked_verts) * 28
     lights_off = tris_off + len(all_tris) * 16
-    spawns_off = lights_off + len(lights) * 28
+    ents_off = lights_off + len(lights) * 28
 
     blob = bytearray()
     hdr = struct.pack(
         "<4s10I4fI",
-        b"D3M3",
+        b"D3M4",
         len(area_recs),
         len(baked_verts),
         len(all_tris),
         len(lights),
-        len(spawns),
+        len(entities),
         areas_off,
         verts_off,
         tris_off,
         lights_off,
-        spawns_off,
+        ents_off,
         player_start[3],
         player_start[0],
         player_start[1],
@@ -576,21 +629,262 @@ def compile_proc_map(paks, map_rel: str, max_subdiv: int = 1, merge_func_static:
     assert len(hdr) == hdr_sz
     blob.extend(hdr)
     for ar in area_recs:
-        blob.extend(struct.pack("<6f2I2Q", *ar))
+        blob.extend(struct.pack("<6f2I4Q", *ar))
     for vt in baked_verts:
         blob.extend(struct.pack("<5f3bB4B", vt[0], vt[1], vt[2], vt[3], vt[4], vt[5], vt[6], vt[7], 0, vt[8], vt[9], vt[10], 255))
     for tr in all_tris:
         blob.extend(struct.pack("<3I4B", *tr))
     for lt in lights:
         blob.extend(struct.pack("<7f", *lt))
-    for sp in spawns:
-        blob.extend(struct.pack("<4f", *sp))
+    for e in entities:
+        blob.extend(struct.pack("<4fBBHf", e[0], e[1], e[2], e[3], e[4], e[5], 0, e[6]))
 
+    m_cnt = sum(1 for e in entities if e[4] < 10)
     print(
-        f"  map {map_rel}: {len(area_recs)} areas, {len(baked_verts)} verts ({len(lights)}-light baked!), {len(all_tris)} tris, "
-        f"{len(spawns)} spawns ({len(blob)/1024:.1f} KiB)"
+        f"  {map_rel:28s}: {len(area_recs):3d} areas, {len(all_tris):5d} tris, {len(lights):3d} lights, "
+        f"{m_cnt:2d} monsters ({len(blob)/1024:6.1f} KiB)",
+        flush=True,
     )
     return bytes(blob)
+
+
+# ============================================================================
+# Real Doom 3 .md5mesh + .md5anim Skeletal Pose Compiler (`D3MD`)
+# ============================================================================
+def _q_norm(q):
+    qx, qy, qz = q
+    t = 1.0 - qx * qx - qy * qy - qz * qz
+    return (qx, qy, qz, -math.sqrt(t) if t > 0.0 else 0.0)
+
+
+def _q_mul(a, b):
+    ax, ay, az, aw = a
+    bx, by, bz, bw = b
+    return (
+        aw * bx + ax * bw + ay * bz - az * by,
+        aw * by - ax * bz + ay * bw + az * bx,
+        aw * bz + ax * by - ay * bx + az * bw,
+        aw * bw - ax * bx - ay * by - az * bz,
+    )
+
+
+def _q_rot(q, v):
+    qx, qy, qz, qw = q
+    vx, vy, vz = v
+    tx = 2.0 * (qy * vz - qz * vy)
+    ty = 2.0 * (qz * vx - qx * vz)
+    tz = 2.0 * (qx * vy - qy * vx)
+    return (
+        vx + qw * tx + (qy * tz - qz * ty),
+        vy + qw * ty + (qz * tx - qx * tz),
+        vz + qw * tz + (qx * ty - qy * tx),
+    )
+
+
+def _eval_md5anim_frame0(anim_txt: str):
+    """Evaluate frame 0 world-space joint skeleton from an authentic Doom 3 .md5anim file."""
+    hier = []
+    hm = re.search(r"hierarchy\s*\{([\s\S]*?)\}", anim_txt)
+    for line in hm.group(1).splitlines():
+        m = re.search(r"\"[^\"]+\"\s+(-?\d+)\s+(\d+)\s+(\d+)", line)
+        if m:
+            hier.append((int(m.group(1)), int(m.group(2)), int(m.group(3))))
+    base = []
+    bm = re.search(r"baseframe\s*\{([\s\S]*?)\}", anim_txt)
+    for line in bm.group(1).splitlines():
+        m = re.search(
+            r"\(\s*([-\d.eE+]+)\s+([-\d.eE+]+)\s+([-\d.eE+]+)\s*\)\s+\(\s*([-\d.eE+]+)\s+([-\d.eE+]+)\s+([-\d.eE+]+)\s*\)",
+            line,
+        )
+        if m:
+            base.append([float(m.group(i)) for i in range(1, 7)])
+    fm = re.search(r"frame\s+0\s*\{([\s\S]*?)\}", anim_txt)
+    fdata = [float(x) for x in fm.group(1).split()] if fm else []
+
+    world = []
+    for i, (parent, flags, start) in enumerate(hier):
+        v = list(base[i])
+        k = 0
+        for bit in range(6):
+            if flags & (1 << bit):
+                if start + k < len(fdata):
+                    v[bit] = fdata[start + k]
+                k += 1
+        lp = (v[0], v[1], v[2])
+        lq = _q_norm((v[3], v[4], v[5]))
+        if parent < 0:
+            world.append((lp, lq))
+        else:
+            pp, pq = world[parent]
+            rp = _q_rot(pq, lp)
+            world.append(((pp[0] + rp[0], pp[1] + rp[1], pp[2] + rp[2]), _q_mul(pq, lq)))
+    return world
+
+
+def _compile_single_md5(paks, mesh_path: str, anim_path: str, tex_id: int, grid_res: float, is_viewmodel: bool, target_h: float):
+    _, _, mraw = read_from_paks(paks, [mesh_path])
+    if mraw is None:
+        return [], []
+    mtxt = mraw.decode("latin1")
+    _, _, araw = read_from_paks(paks, [anim_path]) if anim_path else (None, None, None)
+
+    joints = []
+    if araw is not None:
+        joints = _eval_md5anim_frame0(araw.decode("latin1"))
+    if not joints:
+        jm = re.search(r"joints\s*\{([\s\S]*?)\}", mtxt)
+        for line in jm.group(1).splitlines():
+            m = re.search(
+                r"\"[^\"]+\"\s+(-?\d+)\s+\(\s*([-\d.eE+]+)\s+([-\d.eE+]+)\s+([-\d.eE+]+)\s*\)\s+\(\s*([-\d.eE+]+)\s+([-\d.eE+]+)\s+([-\d.eE+]+)\s*\)",
+                line,
+            )
+            if m:
+                px, py, pz, qx, qy, qz = (float(m.group(i)) for i in range(2, 8))
+                joints.append(((px, py, pz), _q_norm((qx, qy, qz))))
+
+    SCALE = 0.025
+    raw_verts = []
+    raw_tris = []
+    for mm in re.finditer(r"mesh\s*\{([\s\S]*?)\n\}", mtxt):
+        body = mm.group(1)
+        sh = re.search(r"shader\s+\"([^\"]+)\"", body)
+        sh_l = sh.group(1).lower() if sh else ""
+        if any(k in sh_l for k in ("shadow", "invis", "nodraw", "flare", "muzzle")):
+            continue
+        # Sub-mesh texture classification (gives glowing plasma coils / red eyes / armor!)
+        sub_tid = tex_id
+        if is_viewmodel and any(k in sh_l for k in ("can", "glow", "gui", "core", "plasma", "bfg")):
+            sub_tid = 14 if "arm" not in sh_l else 9
+        elif is_viewmodel and any(k in sh_l for k in ("arm", "hand", "sleeve", "marine")):
+            sub_tid = 9
+
+        verts = []
+        for vm in re.finditer(r"vert\s+\d+\s+\(\s*([-\d.eE+]+)\s+([-\d.eE+]+)\s*\)\s+(\d+)\s+(\d+)", body):
+            verts.append((float(vm.group(1)), float(vm.group(2)), int(vm.group(3)), int(vm.group(4))))
+        weights = []
+        for wm in re.finditer(r"weight\s+\d+\s+(\d+)\s+([-\d.eE+]+)\s+\(\s*([-\d.eE+]+)\s+([-\d.eE+]+)\s+([-\d.eE+]+)\s*\)", body):
+            weights.append((int(wm.group(1)), float(wm.group(2)), (float(wm.group(3)), float(wm.group(4)), float(wm.group(5)))))
+        base = len(raw_verts)
+        for u, v, sw, cw in verts:
+            x = y = z = 0.0
+            for wi in range(sw, sw + cw):
+                ji, bias, wp = weights[wi]
+                jp, jq = joints[ji]
+                rp = _q_rot(jq, wp)
+                x += (jp[0] + rp[0]) * bias
+                y += (jp[1] + rp[1]) * bias
+                z += (jp[2] + rp[2]) * bias
+            # id Tech 4 (+X forward, +Y left, +Z up) -> REMOX (+Z forward, +X right, +Y up)!
+            raw_verts.append((-y * SCALE, z * SCALE, x * SCALE, u % 1.0, v % 1.0, sub_tid))
+        for tm in re.finditer(r"tri\s+\d+\s+(\d+)\s+(\d+)\s+(\d+)", body):
+            raw_tris.append((base + int(tm.group(1)), base + int(tm.group(2)), base + int(tm.group(3))))
+
+    if not raw_verts:
+        return [], []
+
+    # Normalize pose: monsters stand on y=0 centered in XZ; viewmodels sit cleanly in lower-right FPS grip!
+    xs = [v[0] for v in raw_verts]
+    ys = [v[1] for v in raw_verts]
+    zs = [v[2] for v in raw_verts]
+    min_y, max_y = min(ys), max(ys)
+    h_cur = max(max_y - min_y, 0.01)
+    if is_viewmodel:
+        cx, cy, cz = (min(xs) + max(xs)) * 0.5, (min_y + max_y) * 0.5, min(zs)
+        sc = target_h / max(max(zs) - min(zs), 0.1)
+        norm_v = [((v[0] - cx) * sc, (v[1] - cy) * sc, (v[2] - cz) * sc, v[3], v[4], v[5]) for v in raw_verts]
+    else:
+        cx, cz = (min(xs) + max(xs)) * 0.5, (min(zs) + max(zs)) * 0.5
+        sc = target_h / h_cur
+        norm_v = [((v[0] - cx) * sc, (v[1] - min_y) * sc, (v[2] - cz) * sc, v[3], v[4], v[5]) for v in raw_verts]
+
+    # Vertex-cluster spatial decimation (preserves silhouette & drops micro-tris cleanly for 12-QPU!)
+    buckets = {}
+    remap = []
+    acc = []
+    for x, y, z, u, v, tid in norm_v:
+        key = (int(round(x / grid_res)), int(round(y / grid_res)), int(round(z / grid_res)), tid)
+        idx = buckets.get(key)
+        if idx is None:
+            idx = len(acc)
+            buckets[key] = idx
+            acc.append([x, y, z, u, v, tid, 1])
+        else:
+            a = acc[idx]
+            a[0] += x; a[1] += y; a[2] += z; a[3] += u; a[4] += v; a[6] += 1
+        remap.append(idx)
+
+    c_verts = []
+    for a in acc:
+        inv = 1.0 / a[6]
+        tid = a[5]
+        u0, v0_tile, span = tile_uv_bounds(tid)
+        c_verts.append([a[0] * inv, a[1] * inv, a[2] * inv, u0 + min(max(a[3] * inv, 0.0), 1.0) * span, v0_tile + min(max(a[4] * inv, 0.0), 1.0) * span, tid, 0.0, 0.0, 0.0])
+
+    c_tris = []
+    seen_t = set()
+    for i0, i1, i2 in raw_tris:
+        a, b, c = remap[i0], remap[i1], remap[i2]
+        if a == b or b == c or c == a:
+            continue
+        tk = tuple(sorted((a, b, c)))
+        if tk in seen_t:
+            continue
+        seen_t.add(tk)
+        va, vb, vc = c_verts[a], c_verts[b], c_verts[c]
+        e1 = (vb[0] - va[0], vb[1] - va[1], vb[2] - va[2])
+        e2 = (vc[0] - va[0], vc[1] - va[1], vc[2] - va[2])
+        nx = e1[1] * e2[2] - e1[2] * e2[1]
+        ny = e1[2] * e2[0] - e1[0] * e2[2]
+        nz = e1[0] * e2[1] - e1[1] * e2[0]
+        for vi in (a, b, c):
+            c_verts[vi][6] += nx; c_verts[vi][7] += ny; c_verts[vi][8] += nz
+        c_tris.append((a, b, c))
+
+    out_v = []
+    for v in c_verts:
+        nl = math.sqrt(v[6] * v[6] + v[7] * v[7] + v[8] * v[8]) or 1.0
+        nxb = int(max(-127, min(127, round((v[6] / nl) * 127.0))))
+        nyb = int(max(-127, min(127, round((v[7] / nl) * 127.0))))
+        nzb = int(max(-127, min(127, round((v[8] / nl) * 127.0))))
+        out_v.append((v[0], v[1], v[2], v[3], v[4], nxb, nyb, nzb, v[5]))
+    return out_v, c_tris
+
+
+def compile_md5_models(paks) -> bytes:
+    """Compile 7 iconic posed Doom 3 .md5mesh models into zero-copy D3MD binary blob."""
+    SPECS = [
+        ("zsec",       "models/md5/monsters/zombies/zsec_shotgun/zsecshotgun.md5mesh", "models/md5/monsters/zombies/zsec_shotgun/stand_aim.md5anim", 9,  0.075, False, 1.92),
+        ("imp",        "models/md5/monsters/imp/imp.md5mesh",                          "models/md5/monsters/imp/idle1.md5anim",                      8,  0.085, False, 1.95),
+        ("pinky",      "models/md5/monsters/pinky/pinky.md5mesh",                      "models/md5/monsters/pinky/stand.md5anim",                    8,  0.095, False, 1.55),
+        ("hellknight", "models/md5/monsters/hellknight/hellknight.md5mesh",            "models/md5/monsters/hellknight/stand.md5anim",               8,  0.145, False, 2.85),
+        ("shotgun",    "models/md5/weapons/shotgun_view/viewshotgun.md5mesh",          "models/md5/weapons/shotgun_view/idle.md5anim",              13,  0.026, True,  0.72),
+        ("plasmagun",  "models/md5/weapons/plasmagun_view/viewplasmagun.md5mesh",      "models/md5/weapons/plasmagun_view/idle.md5anim",            13,  0.028, True,  0.66),
+        ("bfg",        "models/md5/weapons/bfg_view/viewbfg.md5mesh",                  "models/md5/weapons/bfg_view/idle.md5anim",                  13,  0.032, True,  0.74),
+    ]
+    all_v = []
+    all_t = []
+    recs = []
+    for label, mp, ap, tid, gres, is_vm, th in SPECS:
+        vs, ts = _compile_single_md5(paks, mp, ap, tid, gres, is_vm, th)
+        fv, ft = len(all_v), len(all_t)
+        all_v.extend(vs)
+        all_t.extend(ts)
+        recs.append((fv, len(vs), ft, len(ts)))
+        print(f"  md5 {label:10s}: {len(vs):4d} verts, {len(ts):4d} tris (posed from {os.path.basename(ap)})")
+
+    hdr_sz = 16 + len(recs) * 16
+    verts_off = hdr_sz
+    tris_off = verts_off + len(all_v) * 24
+    out = bytearray()
+    out.extend(struct.pack("<4s3I", b"D3MD", len(recs), verts_off, tris_off))
+    for r in recs:
+        out.extend(struct.pack("<4I", *r))
+    for v in all_v:
+        out.extend(struct.pack("<5f3bB", *v))
+    for t in all_t:
+        out.extend(struct.pack("<4H", t[0], t[1], t[2], 0))
+    print(f"  D3MD pack: {len(recs)} real Doom 3 .md5mesh models ({len(all_t)} total tris, {len(out)/1024:.1f} KiB)")
+    return bytes(out)
 
 
 def compile_ui_pack(paks) -> bytes:
@@ -742,23 +1036,13 @@ def build_pack(base_dir: Path, out_path: Path, preview_png: Path | None, map_rel
 
     map_blobs = []
     for mr in map_rels[:2]:
-        is_large = ("mars_city" in mr)
-        map_blobs.append(compile_proc_map(paks, mr, max_subdiv=0 if is_large else 1, merge_func_static=True))
+        map_blobs.append(compile_proc_map(paks, mr, max_subdiv=0, merge_func_static=True))
     ui_blob = compile_ui_pack(paks)
+    md5_blob = compile_md5_models(paks)
 
-    # Assemble RMXD3P03 pack (256-byte header, up to 16 SFX + 2 real .proc maps + authentic D3UI logo/fonts!):
-    #   [0..8)     magic "RMXD3P03"
-    #   [8..12)    version = 3
-    #   [12..16)   atlas_bytes = 1048576
-    #   [16..20)   num_sfx (up to 16)
-    #   [20..84)   sfx_offsets[16] (u32)
-    #   [84..148)  sfx_frames[16] (u32)
-    #   [148..152) num_maps (up to 2)
-    #   [152..160) map_offsets[2] (u32)
-    #   [160..168) map_bytes[2] (u32)
-    #   [168..172) ui_offset (u32, 0 if none)
-    #   [172..176) ui_bytes (u32)
-    #   [176..256) reserved padding
+    # Assemble RMXD3P03 pack (256-byte header, up to 16 SFX + optional embedded maps + D3UI + D3MD real .md5mesh models!):
+    #   [168..176) ui_offset, ui_bytes
+    #   [176..184) md5_offset, md5_bytes
     hdr_size = 256
     cur_off = hdr_size + len(tbuf)
     offsets = [0] * 16
@@ -783,12 +1067,31 @@ def build_pack(base_dir: Path, out_path: Path, preview_png: Path | None, map_rel
     cur_off += pad
     ui_off = cur_off if ui_blob else 0
     ui_len = len(ui_blob)
+    cur_off += ui_len
+
+    pad = (-cur_off) & 3
+    cur_off += pad
+    md5_off = cur_off if md5_blob else 0
+    md5_len = len(md5_blob)
 
     hdr = bytearray(hdr_size)
     struct.pack_into("<8sIII", hdr, 0, b"RMXD3P03", 3, len(tbuf), len(sfx_blobs))
     struct.pack_into("<16I", hdr, 20, *offsets)
     struct.pack_into("<16I", hdr, 84, *frames)
-    struct.pack_into("<I2I2III", hdr, 148, len(map_blobs), map_offs[0], map_offs[1], map_lens[0], map_lens[1], ui_off, ui_len)
+    struct.pack_into(
+        "<I2I2IIIII",
+        hdr,
+        148,
+        len(map_blobs),
+        map_offs[0],
+        map_offs[1],
+        map_lens[0],
+        map_lens[1],
+        ui_off,
+        ui_len,
+        md5_off,
+        md5_len,
+    )
 
     out_bytes = bytearray()
     out_bytes.extend(hdr)
@@ -807,19 +1110,50 @@ def build_pack(base_dir: Path, out_path: Path, preview_png: Path | None, map_rel
             out_bytes.append(0)
         assert len(out_bytes) == ui_off
         out_bytes.extend(ui_blob)
+    if md5_blob:
+        while len(out_bytes) & 3:
+            out_bytes.append(0)
+        assert len(out_bytes) == md5_off
+        out_bytes.extend(md5_blob)
 
     out_path.write_bytes(out_bytes)
     print(f"Wrote {out_path} ({len(out_bytes):,} bytes = {len(out_bytes)/1024/1024:.2f} MiB)")
+
+
+def _worker_compile_level(args_tuple):
+    base_dir_str, idx, map_rel = args_tuple
+    paks = open_paks(Path(base_dir_str))
+    blob = compile_proc_map(paks, map_rel, max_subdiv=0, merge_func_static=True)
+    return idx, blob
+
+
+def build_campaign_rpg(base_dir: Path, out_rpg: Path):
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import rpg as rmod
+    print(f"Compiling ALL {len(CAMPAIGN_MAPS)} real Doom 3 campaign levels in parallel...")
+    work = [(str(base_dir), i, m) for i, m in enumerate(CAMPAIGN_MAPS)]
+    with tempfile.TemporaryDirectory() as td:
+        stage = Path(td)
+        (stage / "maps").mkdir(parents=True, exist_ok=True)
+        with ProcessPoolExecutor(max_workers=min(8, os.cpu_count() or 4)) as ex:
+            for idx, blob in ex.map(_worker_compile_level, work):
+                (stage / "maps" / f"{idx:02d}.d3m").write_bytes(blob)
+        items = rmod.sources(stage, [], [])
+        rmod.pack(items, out_rpg, min(8, os.cpu_count() or 4))
+        with out_rpg.open("rb") as f:
+            rmod.verify(f, rmod.index(f), items)
+        print(f"Packed & verified FULL 28-LEVEL CAMPAIGN -> {out_rpg} ({out_rpg.stat().st_size:,} bytes = {out_rpg.stat().st_size/1024/1024:.2f} MiB)")
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--src", type=Path, required=True, help="Path to Doom 3 base/ folder containing pak00*.pk4")
     ap.add_argument("--out", type=Path, required=True, help="Output doom3.d3p path")
-    ap.add_argument("--rpg", type=Path, default=None, help="Also pack & verify native REMOX Package (e.g. doom3-data.rpg)")
+    ap.add_argument("--rpg", type=Path, default=None, help="Also pack & verify core REMOX Package (doom3-data.rpg)")
+    ap.add_argument("--campaign-rpg", type=Path, default=None, help="Compile ALL 28 Doom 3 campaign levels into doom3-campaign.rpg")
     ap.add_argument("--preview", type=Path, default=None, help="Optional PNG preview of the 512x512 atlas")
-    ap.add_argument("--maps", default="maps/game/mars_city1,maps/game/mp/d3dm1", help="Comma-separated .proc/.map paths inside pak000.pk4")
-    ap.add_argument("--install-ip", default=None, help="Upload doom3-data.rpg (or doom3.d3p) directly to REMOX Pi over REMO-NET v3")
+    ap.add_argument("--maps", default="", help="Optional embedded .proc/.map paths inside doom3.d3p (empty when using --campaign-rpg)")
+    ap.add_argument("--install-ip", default=None, help="Upload packages directly to REMOX Pi over REMO-NET v3")
     args = ap.parse_args()
     map_rels = [m.strip() for m in args.maps.split(",") if m.strip()]
     build_pack(args.src, args.out, args.preview, map_rels)
@@ -833,7 +1167,8 @@ def main():
                 f"package=doom3-data.rpg\n"
                 f"format=RMXRPG01\n"
                 f"payload=doom3.d3p\n"
-                f"maps={','.join(map_rels)}\n"
+                f"models=7x_posed_md5mesh\n"
+                f"ui=official_doom3_logo+bank_gothic_24_48\n"
                 f"atlas=512x512_vc4_tformat_bgra8888\n"
                 f"sfx={len(SFX_SPECS)}x_22050hz_s16le\n"
             )
@@ -842,12 +1177,15 @@ def main():
             with args.rpg.open("rb") as f:
                 rmod.verify(f, rmod.index(f), items)
             print(f"Packed & verified REMOX Package -> {args.rpg} ({args.rpg.stat().st_size:,} bytes)")
+    if args.campaign_rpg:
+        build_campaign_rpg(args.src, args.campaign_rpg)
     if args.install_ip:
         from fs3 import Board
+        b = Board(args.install_ip)
         if args.rpg:
-            Board(args.install_ip).upload(args.rpg, b"usr/share/doom3-data.rpg", 8_000_000)
-        else:
-            Board(args.install_ip).upload(args.out, b"assets/doom3.d3p", 8_000_000)
+            b.upload(args.rpg, b"usr/share/doom3-data.rpg", 8_000_000)
+        if args.campaign_rpg:
+            b.upload(args.campaign_rpg, b"usr/share/doom3-campaign.rpg", 64_000_000)
 
 
 if __name__ == "__main__":

@@ -2,7 +2,7 @@
 
 REMOX runs a native, freestanding **Zig 0.17** Doom 3 engine directly on Raspberry Pi 2 bare metal — zero Linux, zero Mesa, zero OpenGL — driving all **4 Cortex-A7 cores** and all **12 VideoCore IV GPU QPUs (192 SIMD lanes @ 300 MHz)** straight to a **4K UHD (3840×2160) HDMI display**.
 
-Commercial id Software game data is **never** stored in this repository. Users with a purchased copy of Classic Doom 3 (1.3.1 `base/pak000.pk4`..`pak004.pk4`) compile their local assets into a checksummed native REMOX Package (**`doom3-data.rpg`**) and install it onto the Pi's REMOXFS v3 disk at `usr/share/doom3-data.rpg`. Without the RPG package installed, `doom3.rms` automatically falls back to its built-in procedural Mars Base corridor, textures, and procedural SFX.
+Commercial id Software game data is **never** stored in this repository. Users with a purchased copy of Classic Doom 3 (1.3.1 `base/pak000.pk4`..`pak004.pk4`) compile their local assets into two checksummed native REMOX Packages — **`doom3-data.rpg`** (core textures, 13 SFX/music clips, official logo/fonts, and 7 real posed `.md5mesh` 3D models) and **`doom3-campaign.rpg`** (all 27 single-player campaign `.proc` levels + `d3dm1` = 28 independently-streamed real levels) — and install them onto the Pi's REMOXFS v3 disk under `usr/share/`. Without the RPG packages installed, `doom3.rms` automatically falls back to its built-in procedural Mars Base corridor, textures, and procedural SFX.
 
 ---
 
@@ -15,8 +15,9 @@ To keep `kernel7.img` nano-sized (`~589 KiB`) and the PL2 Foundation immutable (
 | `doom3.rms` code (RX) | `0x2280_0000` (552 MiB) | 2 MiB | Signed engine executable code (Stage-2 W^X sealed by PL2 Hyp) |
 | `doom3.rms` rodata (RO) | `0x22A0_0000` (554 MiB) | 2 MiB | Exported `service_api` (`abi.Doom3`) & read-only tables |
 | `doom3.rms` data/bss (RW) | `0x22C0_0000` (556 MiB) | 2 MiB | Engine state, dynamic lights, enemies, barrels, particles, audio mixer |
-| Unpacked `doom3.d3p` cache | `0x2300_0000` (560 MiB) | 12 MiB | Zero-copy RAM cache unpacked once from `usr/share/doom3-data.rpg` |
-| XZ decompress scratch | `0x23C0_0000` (572 MiB) | 4 MiB | Bounded workspace for `rpg.loadMember` (`std.compress.xz.Decompress`) |
+| Unpacked `doom3.d3p` core | `0x2300_0000` (560 MiB) | 6 MiB | Zero-copy RAM cache unpacked once from `usr/share/doom3-data.rpg` |
+| Active `.d3m` level buffer | `0x2360_0000` (566 MiB) | 8 MiB | On-demand streamed level (`maps/00.d3m`..`27.d3m`) from `usr/share/doom3-campaign.rpg` |
+| XZ decompress scratch | `0x23E0_0000` (574 MiB) | 4 MiB | Bounded workspace for `rpg.loadMember` (`std.compress.xz.Decompress`) |
 
 ### Multi-Core Execution Model
 
@@ -32,37 +33,38 @@ To keep `kernel7.img` nano-sized (`~589 KiB`) and the PL2 Foundation immutable (
 
 ## 2. Native REMOX Package (`doom3-data.rpg`) & Asset Pipeline
 
-`tools/doom3_pack.py` extracts authentic Classic Doom 3 1.3.1 assets from the user's local `base/pak00*.pk4` archives, compiles them into `doom3.d3p` (`RMXD3P03`), and packs + verifies a standard **`RMXRPG01`** REMOX Package (`doom3-data.rpg`, `2.29 MiB` XZ / `6.20 MiB` unpacked) using `tools/rpg.py`:
+`tools/doom3_pack.py` extracts authentic Classic Doom 3 1.3.1 assets from the user's local `base/pak00*.pk4` archives into two verified **`RMXRPG01`** REMOX Packages: **`doom3-data.rpg`** (`1.54 MiB` XZ / `2.51 MiB` unpacked) and **`doom3-campaign.rpg`** (`25.13 MiB` XZ / `113.17 MiB` unpacked across 467 verified XZ chunks):
 
 1. **512×512 VideoCore IV T-Format Texture Atlas (`1,048,576 B`)**: 18 authentic id Software surfaces (`boxpanel_d.dds`, `diamond05rust_d.dds`, `a_pipevent_2_d.dds`, `dangertrim_d.dds`, `uac.dds`, `mars2.dds`, `bricks1a_d.dds`, `lava1.tga`, `a_imp_d08a.tga`, `marine.dds`, `shipping_crates.tga`, `a_reactorlight1_d1c.dds`, `dirtypipe01_d03_fin.dds`, `plasmagun_d.dds`, `pl_can_blue.dds`, cropped `exp_barrel2_red.tga`, and `hellsky2.dds`) pre-swizzled into VideoCore IV's 4 KB hierarchical T-Format layout for instant 2 ms GPU upload.
 2. **13 Authentic Doom 3 Audio Clips (22.05 kHz Mono s16le PCM)**: Iconic Main Menu Theme (`sound/musical/d3theme.ogg`), UAC GUI menu click (`menuclickup.ogg`), Mars City Hangar arrival security officer voice (`sec_hangar_primary.ogg`), combat shotgun (`sgfire_01.wav`), plasma rifle (`2plasma_fire1.wav`), BFG-9000 (`bfg_fire.wav`), flesh impact (`1shot_thud_03.ogg`), player pain (`medpain_01.ogg`), fuel barrel explosion (`barexp_01a.wav`), Imp death roar (`imp_death_01.ogg`), pickup chime (`pickup_01.ogg`), metal footstep (`metalstep_test21.ogg`), and looping industrial ambience (`loop_flames_01.ogg`), mixed in real time by an **8-voice polyphonic linear-interpolated 22.05 kHz → 44.1 kHz mixer** with a soft limiter.
 3. **Official Doom 3 UI Typography & Logo (`D3UI`, `211.4 KiB`)**: Real metallic `DOOM 3` title artwork (`guis/assets/mainmenu/doom3.tga`, `256×128` RGBA) plus anti-aliased **Bank Gothic 24pt & 48pt** bitmap fonts (`fonts/english/bank/fontImage_{24,48}.dat` + `fontimage_*_{24,48}.tga`) alpha-blended cleanly across the menu and HUD.
-4. **2 Real id Tech 4 `.proc` + `.map` Levels (`D3M3`, 64-bit PVS)**:
-   - **`maps/game/mars_city1.proc`** (Real Doom 3 Campaign Opening!): **56 inter-area portal sectors**, **50,953 triangles** (including 3,566 `func_static` detail tris; doors left open/walkable), **466 pre-baked `.map` lights**, exact Dropship Hangar landing spawn (`info_player_teleport_1`) + Mars City Reception Lobby waypoint (`info_player_teleport_recep`).
-   - **`maps/game/mp/d3dm1.proc`** (Tomiko Reactor Combat): **32 inter-area portal sectors**, **23,083 triangles** (including 4,192 `func_static` detail tris), **260 pre-baked `.map` lights**, 12 arena spawns populated with Imps, Z-Sec, Cyber-Pinky & Cyber-Hellknight Boss.
+4. **7 Real Posed id Software `.md5mesh` + `.md5anim` 3D Models (`D3MD`, `6,501` tris, `123.0 KiB`)**: Skeletal-posed real Doom 3 models rendered with **vertex-cached T&L** (each unique vertex transformed once per frame): Z-Sec Shotgunner (`1,438` tris), Hell Imp (`808` tris), Cyber-Pinky (`1,226` tris), Cyber-Hellknight Boss (`1,129` tris), 1st-Person Combat Shotgun (`408` tris), 1st-Person Plasma Rifle (`643` tris), and 1st-Person BFG-9000 (`849` tris) — replacing all proxy boxes.
+5. **All 27 Single-Player Campaign Levels + `d3dm1` (`doom3-campaign.rpg`, `D3M4`, `u128` 128-Area PVS)**: Every Doom 3 campaign map from **`01: MARS CITY`** (`mars_city1`) through **`03: MARS CITY 2`** (`mars_city2`, 104 areas, 58 real `.map` monsters), Alpha Labs 1–4, EnPro, Comm, Recycling, Monorail, Delta Labs 1–5 (`delta3` = 128 areas), Hell, CPU Complex, Site 3, Caverns 1–2, **`27: HELLHOLE`** (`hellhole`), plus **`28: TOMIKO REACTOR`** (`d3dm1`). Each level is compiled with pre-baked `.map` lights and real `.map` monster/barrel/pickup placements, and streamed on demand into the `8 MiB` level cache at `0x2360_0000` in `~2 s` via `rpg.loadMember(...)`.
 
 ### Pack, Verify & Install onto REMOX Disk
 
 ```sh
-# 1. Compile local purchased Classic Doom 3 1.3.1 pk4s -> doom3-data.rpg (verified RMXRPG01 XZ archive)
+# 1. Compile local purchased Classic Doom 3 1.3.1 pk4s -> doom3-data.rpg + doom3-campaign.rpg
 python3 tools/doom3_pack.py \
   --src /path/to/doom3/base \
   --out /tmp/doom3.d3p \
-  --rpg /tmp/doom3-data.rpg
+  --rpg /tmp/doom3-data.rpg \
+  --campaign-rpg /tmp/doom3-campaign.rpg
 
-# Inspect package contents (doom3.d3p + manifest.txt)
+# Inspect package contents
 python3 tools/rpg.py list /tmp/doom3-data.rpg
+python3 tools/rpg.py list /tmp/doom3-campaign.rpg
 
-# 2. Install doom3-data.rpg onto Pi 2 REMOXFS v3 disk (CRC32-verified resumable bulk transfer)
+# 2. Install both packages onto Pi 2 REMOXFS v3 disk (CRC32-verified resumable bulk transfer)
 python3 tools/fs3.py --ip "$PI" put /tmp/doom3-data.rpg usr/share/doom3-data.rpg
-python3 tools/fs3.py --ip "$PI" stat usr/share/doom3-data.rpg
+python3 tools/fs3.py --ip "$PI" put /tmp/doom3-campaign.rpg usr/share/doom3-campaign.rpg
 
 # 3. Build & live-swap the signed Doom 3 Matrix Service (zero reboot, zero kernel reload!)
 zig build services
 python3 tools/services.py install --ip "$PI" --only doom3
 ```
 
-On first launch (`doom3 1080`), `src/doom3.zig` unpacks `usr/share/doom3-data.rpg` (`1.13 MB` -> `3.19 MB`, verifying every 256 KiB chunk's stored + decoded CRC32 via `src/rpg.zig:loadMember`) into WBWA RAM at `0x2300_0000` in ~1.7 seconds; subsequent launches reuse the RAM cache in **0 ms**.
+On first launch, `src/doom3.zig` unpacks `usr/share/doom3-data.rpg` (`1.54 MiB` → `2.51 MiB`, verifying every 256 KiB chunk's stored + decoded CRC32 via `src/rpg.zig:loadMember`) into WBWA RAM at `0x2300_0000` in `~2.0 s`; subsequent launches reuse the RAM cache in **0 ms**. When selecting any of the 28 levels from the Title Menu (or pressing `N` in-game), `host.load_level` streams only that level (`maps/XX.d3m`) from `usr/share/doom3-campaign.rpg` into `0x2360_0000` (e.g., `4.66 MiB` `mars_city2` in `1.999 s`).
 
 ---
 
@@ -91,9 +93,11 @@ gamepad rescan     # Hot-detect a newly plugged USB PS5 DualSense without reboot
 | Sprint | `Left Shift` | `CROSS` or `L3` |
 | Switch Weapon | `1` Shotgun, `2` Plasma, `3` BFG-9000, `Q` / MMB cycle | `R1` next / `L1` previous |
 | Flashlight Toggle | `F` or Right Mouse Button | `TRIANGLE` |
-| Instant Restart | `R` | `OPTIONS` |
+| Browse 28 Levels (Menu) | `A` / `D` or `Left` / `Right` | Left Stick Left/Right or `L1` / `R1` |
+| Next Campaign Level (In-Game) | `N` | — |
+| Return to Title Menu | `R` | `OPTIONS` |
 | Exit to Desktop | Double-tap `ESC` | Double-tap `PS` button |
-| Tactile Feedback | — | Dual-motor rumble on gunfire, damage & barrel blasts + RGB lightbar weapon/HP state |
+| Tactile Feedback | — | State-change-only USB OUT (calm idle/menu), crisp `R2` trigger break in-game, dual-motor rumble on gunfire/damage/blasts + RGB lightbar weapon/HP state |
 
 ---
 
@@ -124,10 +128,9 @@ Measured on a physical **Raspberry Pi 2 Model B** (Quad-Core Cortex-A7 @ 1.0 GHz
 
 | Scene / Asset Source | Resolution | Mode | Verified FPS | CPU T&L (Core 1) | 12-QPU GPU | Audio Quality |
 | --- | --- | --- | ---: | ---: | ---: | --- |
-| **Doom 3 Title Screen** (3D Rotating Mars + `d3theme.ogg`) | `1920×1080 → 4K HVS` | Live interactive Title Menu | **127.3 FPS** | Async C1 | 12-QPU | **CLEAN** (`underruns=0`, 92 ms buf) |
-| **Real Doom 3 `d3dm1.proc`** (`doom3-data.rpg`, 28,069 tris, 260 pre-baked lights) | `1920×1080 → 4K HVS` | Live interactive + HUD + Audio + Stream | **119.8 FPS** | Async C1 | `5.29 ms` (`1,146` tris) | **CLEAN** (`underruns=0`, 92 ms buf) |
-| **Real Doom 3 `d3dm1.proc`** (`doom3-data.rpg`, 28,069 tris) | `1920×1080 → 4K HVS` | 600f uncapped flythrough | **81.9 FPS** | `11.81 ms` | `8.22 ms` (`1,436` avg tris) | — |
-| **Real Doom 3 `d3dm1.proc`** (`doom3-data.rpg`, 28,069 tris) | `1280×720 → 4K HVS` | 600f uncapped flythrough | **85.0 FPS** | `11.70 ms` | `4.24 ms` (`1,440` avg tris) | — |
+| **Doom 3 Title Screen** (3D Mars + Official Logo + Bank Gothic + `d3theme.ogg`) | `1280×720 → 4K HVS` | Live interactive (HVS VSync locked) | **30.0 FPS** (locked) | Async C1 | 12-QPU | **CLEAN** (`underruns=0`, 92 ms buf) |
+| **Real Mars City 2 Invasion** (`mars_city2.proc`, 104 areas, 58 `.map` monsters, real `.md5mesh` 3D models + 1st-person Plasma Rifle) | `1280×720 → 4K HVS` | 600f uncapped flythrough | **113.1 FPS** | `8.75 ms` | `3.86 ms` (`5,155` avg tris) | — |
+| **Real Mars City 2 Invasion** (`mars_city2.proc`, 104 areas, real `.md5mesh` 3D models) | `1920×1080 → 4K HVS` | 600f uncapped flythrough | **102.9 FPS** | `8.81 ms` | `7.67 ms` (`5,155` avg tris) | — |
+| **Real Mars City 2 Invasion** (`mars_city2.proc`, 104 areas, real `.md5mesh` 3D models) | `3840×2160` True 1:1 4K | 120f uncapped (4-quadrant) | **15.8 FPS** | `12.36 ms` | `59.25 ms` (`6,064` avg tris) | — |
+| Real Doom 3 `d3dm1.proc` (Tomiko Reactor, 28,069 tris, 260 pre-baked lights) | `1920×1080 → 4K HVS` | Live interactive + HUD + Audio + Stream | **119.8 FPS** | Async C1 | `5.29 ms` (`1,146` tris) | **CLEAN** (`underruns=0`, 92 ms buf) |
 | Built-in Mars Hell Corridor (fallback, 947 quads) | `1280×720 → 4K HVS` | 600f uncapped | **152.7 FPS** | `5.52 ms` | `5.69 ms` | — |
-| Built-in Mars Hell Corridor (fallback, 947 quads) | `1920×1080 → 4K HVS` | 600f uncapped | **92.1 FPS** | `5.52 ms` | `10.58 ms` | **CLEAN** (`underruns=0`) |
-| Built-in Mars Hell Corridor (fallback, 947 quads) | `3840×2160` True 1:1 4K | 120f uncapped (4-quadrant) | **14.1 FPS** | Async C1 | `68.75 ms` | — |
