@@ -1,110 +1,122 @@
-# REMO / REMOX — Bare-Metal Zig Operating System for Raspberry Pi
+# REMO / REMOX — Bare-Metal Zig Demoscene RTOS for Raspberry Pi
 
 > *"Remote T-Rex. Eats Raspberries."* 🦖🍓
 
-REMOX is a freestanding **Zig 0.17** operating system for the **Raspberry Pi 1, Zero, 2 and 3**. On the BCM2836 Pi 2 it drives four Cortex-A7 CPU cores, 12 VideoCore IV GPU QPUs, the Hardware Video Scaler (HVS) and BCM DMA directly.
+REMOX is a freestanding **Zig 0.17** experimental real-time operating system (~42,000 lines of Zig under `src/`) for the **Raspberry Pi 1, Zero, 2 and 3**. On the **BCM2836 Raspberry Pi 2 Model B**, it runs directly on bare metal — zero Linux, zero Mesa, zero OpenGL, zero OpenSSH, zero libc — driving an **ARMv7 EL2 hypervisor (`The Foundation`)**, all **4 Cortex-A7 CPU cores**, all **12 VideoCore IV GPU QPUs (192 SIMD lanes @ 300 MHz)**, **HVS 4K30 / 1080p60 scanout**, **direct HDMI MAI DMA audio**, and a **64-bit transactional CoW filesystem (`REMOXFS v3`)**.
 
-## Pi 2 operating notes
+---
 
-* [Ideology, mission and Demoscene RTOS architecture](docs/ideology-and-mission.md) defines The Foundation, The Matrix, The Judge Thread, The Sin City (rehabilitation vs. banishment), and our INTEGRITY-178B + QNX + clean POSIX roadmap.
-* [Matrix services, native rendering and stream checks](docs/matrix-services.md) covers signed updates from disk, service compatibility and Mac playback tests.
-* [The Foundation, Gollum and the RTOS audit](docs/foundation-audit.md) covers PL2 voting, hardware protection, failure behavior and the QEMU checks.
-* [REMOXFS v3 migration and REMOX Packages](docs/remoxfs3.md) covers v2 import, streaming uploads, scrub, XZ packaging and PRG launches.
-* [Bare-Metal Doom 3 on Raspberry Pi 2 (`doom3.rms` + `doom3-campaign.rpg`)](docs/doom3.md) covers the signed 12-QPU TMU0 T-Format engine, all 28 real `.proc` campaign levels streamed on-demand via `RMXRPG01`, 7 real `.md5mesh` 3D models, official logo/Bank Gothic fonts, Sony PS5 DualSense support, and verified **102.9–113.1 FPS** real-silicon benchmarks.
+## Documentation
 
-Use an isolated development LAN. The SSH server has a hardware-generated host identity, but the development shell accepts unauthenticated clients. REMO-NET also trusts the LAN.
+* [Ideology, mission and Demoscene RTOS architecture](docs/ideology-and-mission.md) — The Foundation (Four Seasons), The Matrix, The Judge Thread, The Sin City (rehabilitation vs. banishment), and our INTEGRITY-178B + QNX + POSIX design.
+* [The Foundation, Gollum and the RTOS audit](docs/foundation-audit.md) — PL2 EL2 hypervisor, LPAE Stage-2 W^X + peripheral fences, 4-core quorum voting, and QEMU verification.
+* [Matrix services, native rendering and stream checks](docs/matrix-services.md) — Ed25519-signed, Stage-2 W^X sealed, 0.2 s hot-swappable `.rms` services (`desktop`, `doom3`, `quake`, `nexus7`, `quickjs`, `scenes`, `tvcal`).
+* [REMOXFS v3 and REMOX Packages (`RMXRPG01`)](docs/remoxfs3.md) — 64-bit transactional CoW storage, snapshots, background scrub, CoW space reclamation, and XZ-chunked `.rpg` packages.
+* [Bare-Metal Doom 3 on Raspberry Pi 2 (`doom3.rms`)](docs/doom3.md) — Photoreal `D3M5` multi-material 12-QPU engine (**0.0672** mean NVIDIA LDR-FLIP vs. native OpenGL `dhewm3 1.5.5`), zero-tear `.RoQ` cinematics, `1080p60` live switching, PS5 DualSense controls, and full real-silicon benchmarks.
+* [4K Desktop and display calibration](docs/torus4k.md) — 3840×2160 @ 30 Hz vector desktop, live HDMI timing control, and per-resolution TV overscan profiles.
 
-### Highlights
-- **Bare-Metal Doom 3 Matrix Service (`doom3.rms` + `doom3-data.rpg` + `doom3-campaign.rpg`, 102.9–113.1 FPS on real Mars City 2 Invasion)** ([docs/doom3.md](docs/doom3.md), [doom3_service.zig](src/doom3_service.zig), [doom3_pack.py](tools/doom3_pack.py)) — Ed25519-signed, Stage-2 W^X sealed, 0.2 s live-reloadable Doom 3 engine with 24-thread `THRSW` VideoCore IV TMU0 bilinear T-Format texturing, 24-bit hardware Z-buffer + Early-Z, all **27 real single-player campaign `.proc` levels + `d3dm1`** (`u128` 128-area PVS, pre-baked `.map` lights, real `.map` monsters/barrels/pickups streamed on-demand), **7 real posed `.md5mesh` 3D models** (Z-Sec, Imp, Pinky, Hellknight, Shotgun, Plasma Rifle, BFG-9000) with vertex-cached T&L, official metallic `DOOM 3` logo + Bank Gothic fonts, hardware HVS VSync zero-blink lock, 8-voice polyphonic real PCM audio (`CLEAN`, 0 underruns), and Sony PS5 DualSense (`054C:0CE6` sticks + 6-axis gyro + adaptive triggers + rumble + RGB lightbar).
-- **4-Layer Unbreakable Remote Recoverability** ([multikernel.zig](src/multikernel.zig), [sched.zig](src/sched.zig), [net.zig](src/net.zig), [hyp_el2.zig](src/hyp_el2.zig)) — Independent Core 3 `OS-3 NET-GUARD` (auto-reaps starved Core 1 compute tasks), Core 0 network polling deadman, PL2 un-maskable EL2 `CNTHP` FIQ, and 15 s BCM2836 hardware watchdog.
-- **Bare-Metal Broadcom VideoCore IV 12-QPU Hardware 3D GPU Driver (`1920×1080 @ 60.0 FPS`)** ([v3d.zig](src/v3d.zig)) — Zero Linux, zero Mesa, zero OpenGL, zero DRM! Powers up all **3 slices × 4 QPUs = 12 QPUs (192 SIMD lanes) @ 300 MHz**, builds raw Tile Binning (`CT0`) & Tile Rendering (`CT1`) Control Lists in coherent GPU RAM, runs hand-encoded **64-bit QPU Gouraud fragment shader machine code** directly on the GPU, and renders a specular-lit triple-interlocking 3D torus gyro at **`1920×1080 @ 60.0 FPS`** (`bin=146 µs`, `ren=3.00 ms`), double-buffered and **locked to the BCM2836 HVS hardware VSync beam** (zero tearing!) with an automatic 30 ms GPU stall watchdog.
-- **Pi 2 parallelism** uses four ARM cores and a VideoCore IV GPU with 12 QPUs.
-  - **Core 0 (`OS-0: UI/GFX/NET`)**: V3D control-list submission, desktop display leases, HVS VSync, TCP/IPv6/SSH-2/mDNS.
-  - **Core 1 (`OS-1: 3D-COMPUTE`)**: Separate USB HID and LAN9514 receive workers, asynchronous 3D geometry transforms, diffuse/specular/rim lighting & painter sort into double-buffered coherent GPU vertex ping-pong buffers (`frames == c1_frames`) in parallel with V3D rasterization — plus isolated ARMv7 USR-mode `.rapp` sandbox execution.
-  - **Core 2 (`OS-2: AUDIO-DSP`)**: Dedicated 250 Hz real-time **44.1 kHz HDMI MAI Audio** DMA mixer, independent of the display loop.
-  - **Core 3** runs the PL1 recovery and streaming worker. Its PL2 representative coordinates watchdog decisions independently of that loop.
-  - **VideoCore IV (`12 QPUs`)**: Hardware tile-binning & pixel-shading directly into `1920×1080` HDMI scanout RAM.
-- **Recovery ballots** require agreement from three representatives, including a possible vote from the target. An accepted Matrix 0 restart returns to a fresh stack and requires a desktop acknowledgement.
-- **[4K desktop and display calibration](docs/torus4k.md)**. The Pi 2 uses 3840 × 2160 at 30 Hz on the tested LG CX, with an HD recovery path. The signed desktop service caches vector glyphs, moves an outline during drags and uses a separate USB cursor worker.
-- **Full Bare-Metal Network Stack: IPv4 + IPv6 + mDNS (`remox.local`) + TCP + SSH-2** ([net.zig](src/net.zig), [ipv6.zig](src/ipv6.zig), [mdns.zig](src/mdns.zig), [tcp.zig](src/tcp.zig), [ssh.zig](src/ssh.zig), [shell.zig](src/shell.zig)) — Connect directly via `ssh remox@remox.local` using bare-metal Curve25519 + Ed25519 + ChaCha20-Poly1305 (`chacha20-poly1305@openssh.com`) with zero OpenSSL/OpenSSH!
-- **SD storage** supports FAT32, the legacy v2 format and the original [REMOXFS v3](src/remoxfs3.zig) with 64-bit addressing, snapshot roots, record checksums and resumable writes.
-- **On-Device RPL / REX-EBT Native ARMv7-A JIT Compiler + Bare-Metal QuickJS ES2023** ([rex_lang.zig](src/rex_lang.zig), [js_runtime.zig](src/js_runtime.zig)) — Compiles `.rex` / RPL directly on the Raspberry Pi into native 32-bit ARMv7-A machine code in microseconds (`DCCMVAU`/`ICIALLU` cache coherent), alongside freestanding QuickJS ES2023 running the live 16:9 widescreen JavaScript *Nexus 7* demo using the [disk-backed Nexus 7 pack](docs/remoxfs3.md#nexus-7-on-the-pi-2).
-- **Hardware Raster-Beam VSync (`HVS_DISPSTAT1`) & experimental HDMI timing controls** ([mailbox.zig](src/mailbox.zig)) — Direct BCM283x HVS + PixelValve2 + HDMI Packet RAM SPD InfoFrame control.
-- **4-Core SMP Preemptive Scheduler, Hardware MMU Domain Isolation & OSDI '26 Research Trio** ([smp.zig](src/smp.zig), [sched.zig](src/sched.zig), [mmu.zig](src/mmu.zig)) — Full GPR+NEON (`d0..d31`) preemption, ARM EABI `SVC #0` POSIX syscalls, 1 MB per-app MMU Domain isolation (`USR` mode), live ~17 ms `.rapp` hot-installs, plus **Blink** (exact microsecond accounting), **Xkernel** (live scheduler knob tuning), and **kSTEP** (deterministic 4-core trace ring).
-- **Direct Bare-Metal HDMI Audio** ([hdmi_audio.zig](src/hdmi_audio.zig)) — Drives BCM283x `HDMI` + `HD` MAI hardware registers, CEA-861 Audio InfoFrame, CRP `N/CTS` regeneration (`165,000` @ `148.5 MHz`), IEC958 framing, and cyclic BCM DMA Ch 5 (`DREQ 17`) at 44.1 kHz stereo.
-- **TV Calib** runs from `sys/services/tvcal.rms`. It shows a two-pixel green frame on black, adjusts one or all edges in single-pixel steps and saves a separate REMOXFS profile for each resolution. The 4K desktop uses the saved margins. Press F8 to toggle the green frame.
-- **REMO-NET Live Kernel Hot-Reload (15s Hardware Watchdog)** ([hotload.zig](src/hotload.zig)) — Push a freshly built `kernel7.img` over Ethernet with safe SMP secondary-core parking, full `CLIDR` L1+L2 cache clean/invalidate, and automatic hardware watchdog fallback to the golden SD ROM.
+> **Security & Network Note**: REMOX is an experimental bare-metal OS intended for an **isolated development LAN**. The bare-metal SSH-2 server enforces **RFC 4252 `ssh-ed25519` client public-key authentication** once `/etc/authorized_keys` is installed on REMOXFS v3 (falling back to explicitly logged dev-LAN auth when absent). The REMO-NET UDP control protocol trusts the local LAN.
 
-## Architecture
+---
+
+## Key Capabilities (Verified in Source, QEMU & Real Pi 2B Silicon)
+
+### 1. The Foundation — Ultra-Compact ARMv7 EL2 Hypervisor (`9,940 B <= 16 KiB`)
+- Real **ARMv7-A Hyp mode (`PL2`, `CPSR=0x1A`)** with per-core **LPAE Stage-2 MMU VMIDs (`VMID 1..4`)**, hardware-enforced **Stage-2 W^X** across kernel/services/JIT, and **MMIO peripheral fences** (`RNG`, `HVS`, `PV2`, `USB`, `V3D`).
+- Verified on every build by [`tools/check_hyp.py`](tools/check_hyp.py) (**23 reachable Hyp functions, 9,940 B <= 16,384 B, 0 VFP/NEON instructions, 0 indirect calls**) and 4-core QEMU [`tools/test-hyp.py`](tools/test-hyp.py) (100+ quorum rounds, 4/4 agreement, all Stage-2 access-permission checks).
+- **4-Layer Remote Recoverability**: Core 1 priority discipline, independent Core 3 `OS-3 NET-GUARD` (auto-reaps starved Core 1 compute tasks), Core 0 network polling deadman, un-maskable EL2 `CNTHP` FIQ, and 15 s BCM2836 hardware watchdog with 3-of-4 Gollum quorum voting.
+
+### 2. Quad-Core Multikernel & Real-Time Execution
+- **Core 0 (`OS-0: UI/GFX/NET`)**: Simulation, V3D control-list submission, HVS VSync flips, IPv4/IPv6/TCP/SSH-2/mDNS/REMO-NET.
+- **Core 1 (`OS-1: 3D-COMPUTE & USB`)**: Dedicated USB HID (500 Hz mouse/keyboard + Sony PS5 DualSense) and LAN9514 RX workers, async 3D geometry T&L into double-buffered coherent GPU vertex buffers, and isolated `USR`-mode `.rapp` sandbox execution.
+- **Core 2 (`OS-2: AUDIO-DSP & IDLE HARVEST`)**: Dedicated 250 Hz real-time **44.1 kHz stereo HDMI MAI DMA audio** mixer (`Priority 1`, `underruns=0`) plus idle-time geometry worker (`Priority 3`, preempted in ~2 µs by audio deadlines) and async SD CoW flashing.
+- **Core 3 (`OS-3: RECOVERY & LIVE STREAM`)**: Live H.264/AAC HLS & ~120–400 ms RLE16 remote framebuffer snapshot server (`tools/remo.py stream`) plus `OS-3 NET-GUARD`.
+- **Scheduler & Languages**: Full GPR+NEON (`d0..d31`) preemption, ARM EABI `SVC #0` POSIX syscalls, Ada 2012 lockstep tandem voting (`apps/ada_nav.adb`, `tools/adac.py`), on-device **RPL/REX-EBT ARMv7-A JIT compiler** (`fib(20)=6765`, 42 insns in 74 µs), and freestanding **QuickJS ES2023** (`sys/services/quickjs.rms`).
+
+### 3. Bare-Metal Broadcom VideoCore IV 12-QPU Graphics & Live `4K30 ↔ 1080p60` Switching
+- Direct register-level **VideoCore IV 12-QPU** driver ([`src/v3d.zig`](src/v3d.zig)) with hand-assembled **64-bit QPU shaders** (`24`-thread `THRSW` interleaved TMU0 hardware bilinear **T-Format** texturing + 24-bit hardware Z-buffer + Early-Z + multi-material batched rendering).
+- **4K30 Vector Desktop** (`3840×2160 @ 30 Hz`) with automatic zero-reboot **HDMI0 live switching to `1920×1080 @ 60.00 Hz` (`CEA VIC 16`, `148.5 MHz` audio resynced)** for 60 FPS gaming, returning cleanly to 4K30 on Desktop exit.
+- **Zero-Tear Bare-Metal `.RoQ` Cinematic Player** ([`src/roq.zig`](src/roq.zig)): **196.3 FPS** uncapped / locked **30.0 Hz** VSync (`512×512` VQ decode + 22.05→44.1 kHz stereo DPCM audio + zero-copy `DCCMVAC` direct HVS scanout).
+
+### 4. Signed Matrix Disk Services (`.rms`) — Including Photoreal Doom 3 & Quake
+All 7 major subsystems live in **Ed25519-signed, Stage-2 W^X sealed** `.rms` services hot-swappable over Ethernet in **~0.2 s with zero reboot**:
+- **`sys/services/doom3.rms`** ([`docs/doom3.md`](docs/doom3.md)): Full bare-metal Classic Doom 3 engine supporting user-supplied purchased Doom 3 1.3.1 assets packed locally into checksummed `.rpg` archives (commercial game data is **never** stored in this repository):
+  - **Photoreal `D3M5` pipeline** (`tools/doom3_hq_pack.py`): Up to 254 unique `128×128` `GL_REPEAT` T-Format textures per level, real LightWave `.lwo` static props, and offline ray-traced id Tech 4 shadow volumes — verified at **`0.0672` mean NVIDIA LDR-FLIP** across 3 scenes vs. native OpenGL `dhewm3 1.5.5` (**`0.0585`** on `d3dm1` Spawn Hall).
+  - **Authentic Progression**: Zero-tear `idlogo.roq` + `introid.RoQ` → 12-QPU **Red Planet Mars** Main Menu (official `DOOM³` logo, Bank Gothic 24/48pt fonts, `d3theme.ogg`, full Keyboard/Mouse/PS5 DualSense controls) → **UAC Opening Arrival Briefing** (`introloop.RoQ` + Traffic Monitoring Station) → **Playable Mars City Hangar (`mars_city1`)** with interactive **Officer R. Cooper** (real `security.md5mesh` posed in `pda_idle.md5anim`, `R. COOPER / TALK` reticle, `TIP` dialog, voice briefing) → all **27 SP campaign levels + `d3dm1`**, **8 real posed `.md5mesh` models**, per-core `.proc` vertex T&L cache, and two-act `doom3 demo`.
+- **`sys/services/quake.rms`**: Native bare-metal Quake engine with 12-QPU rendering and PS5 DualSense controls.
+- **`sys/services/desktop.rms`**, **`nexus7.rms`**, **`quickjs.rms`**, **`scenes.rms`**, **`tvcal.rms`**: 4K vector desktop, Andromeda *Nexus 7* (1994) demo, ES2023 runtime, native 4K 3D torus/RGB scenes, and per-resolution TV calibration.
+
+### 5. REMOXFS v3 — 64-Bit Transactional CoW Storage (`src/remoxfs3.zig`)
+- Pure **REMOXFS v3** (legacy v2 retired): alternating CRC32-verified 512-byte roots, 256 KiB self-verifying CRC32 records, immutable zero-copy snapshots (`snap`, `rollback`, `fs-rmsnap`), online background scrubbing (`scrub`), resumable multi-GB uploads (`tools/fs3.py`), `(size, CRC32, txg)` cache metadata, and **crash-safe two-phase CoW space reclamation (`fs-gc`)** that compacts superseded/deleted extents back to sector 2 while preserving host identity.
+
+---
+
+## Verified Real-Silicon Raspberry Pi 2 Model B Benchmarks
+
+Measured on a physical **Raspberry Pi 2 Model B** (Quad-Core Cortex-A7 @ 1.0 GHz, VideoCore IV 12-QPU @ 300 MHz, LG CX OLED):
+
+| Workload | Render → HDMI | Mode | Verified FPS | 1%-Low FPS | Core 1+2 T&L | 12-QPU GPU | Audio |
+| --- | --- | --- | ---: | ---: | ---: | ---: | --- |
+| VideoCore IV 3D Torus Gyro (`v3d`) | `1920×1080 → 1080p60` | 60 Hz VSync | **60.0 FPS** | **60.0 FPS** | `3.30 ms` | `3.15 ms` | **CLEAN** |
+| Bare-Metal `.RoQ` Player (`idlogo.roq`) | `512×512 → HVS` | Uncapped / 30 Hz VSync | **196.3 / 30.0 FPS** | **30.0 FPS** | `4.70 ms` dec | `0.38 ms` flush | **CLEAN** |
+| **Doom 3 Live: Mars City Hangar (`D3M5`, `lvl=0`)** | `1280×720 → 1080p60` | 360f 60 Hz VSync | **51.5 FPS** | **29.6 FPS** | `6.62 ms` | `4.23 ms` | **CLEAN** |
+| **Doom 3 Live: Mars City 2 (`D3M5`, `lvl=2`, 16 `.md5mesh`)** | `1280×720 → 1080p60` | 360f 60 Hz VSync (full interval) | **39.5 FPS** | **29.3 FPS** | `12.13 ms` | `7.36 ms` | **CLEAN** |
+| Doom 3 Timedemo: Mars City 2 (`D3M4` atlas) | `1280×720 → 4K HVS` | 360f uncapped gameplay | **82.0 FPS** | **31.5 FPS** | `8.35 ms` | `3.72 ms` | Live mixed |
+| Doom 3 Timedemo: Mars City 2 (`D3M4` atlas) | `1920×1080 → 4K HVS` | 360f uncapped gameplay | **69.6 FPS** | **31.4 FPS** | `8.69 ms` | `7.60 ms` | Live mixed |
+| Doom 3 Flythrough: Mars City 2 (`D3M4`) | `1280×720 → 4K HVS` | 600f uncapped flythrough | **113.1 FPS** | — | `8.75 ms` | `3.86 ms` | — |
+| Doom 3 Timedemo: Native 4K UHD (`lvl=2`) | `3840×2160` 1:1 4K | 120f gameplay | **11.3 FPS** | **7.4 FPS** | `10.98 ms` | `61.00 ms` | Live mixed |
+
+---
+
+## Architecture Map
 
 | File | Role |
 | :--- | :--- |
-| [build.zig](build.zig) & [linker.ld](linker.ld) | Universal freestanding ARMv6 (`kernel.img`) + ARMv7 (`kernel7.img`) + standalone PIC `.rapp` apps |
-| [src/v3d.zig](src/v3d.zig) | Bare-metal Broadcom VideoCore IV 12-QPU 3D GPU driver, 64-bit QPU shaders, Core 1 ↔ V3D ping-pong vertex pipeline |
-| [src/multikernel.zig](src/multikernel.zig) | 4-Core Barrelfish-style coordinator, OS-3 → OS-0 Live Self-Healing Reincarnation Server & Core 3 Live Video Streamer |
-| [src/vector.zig](src/vector.zig) & [src/desktop.zig](src/desktop.zig) | Native `1920×1080` SVG path SDF rasterizer, custom geometric Sans-Serif vector font, OLED Bento Desktop & Notepad // Crashdump |
-| [src/rex_lang.zig](src/rex_lang.zig) & [src/js_runtime.zig](src/js_runtime.zig) | On-device RPL/REX-EBT ARMv7-A JIT compiler + freestanding QuickJS ES2023 runtime |
-| [src/smp.zig](src/smp.zig), [src/sched.zig](src/sched.zig) & [src/mmu.zig](src/mmu.zig) | 4-core BCM2836 bringup, GPR+NEON preemptive scheduler, POSIX `SVC #0`, ARMv7 MMU Domain sandboxing & L1/L2 cache maintenance |
-| [src/ssh.zig](src/ssh.zig), [src/tcp.zig](src/tcp.zig), [src/ipv6.zig](src/ipv6.zig), [src/mdns.zig](src/mdns.zig) | Clean-room bare-metal SSH-2 (Curve25519/Ed25519/ChaCha20-Poly1305), TCP, IPv6 SLAAC/NDP, mDNS (`remox.local`) |
-| [src/emmc.zig](src/emmc.zig), [src/fat32.zig](src/fat32.zig), [src/remoxfs.zig](src/remoxfs.zig) | Bare-metal SDHC/SDSC EMMC driver, CoW-safe FAT32 boot flasher, custom transactional `REMOXFS` CoW filesystem |
-| [src/hdmi_audio.zig](src/hdmi_audio.zig) & [src/mailbox.zig](src/mailbox.zig) | Direct BCM283x HDMI MAI DMA audio, VideoCore Mailbox, HVS raster-beam VSync & experimental HDMI timing controls |
-| [src/usb_eth.zig](src/usb_eth.zig) & [src/net.zig](src/net.zig) | DWC2 USB 2.0 Host, LAN9514 Hub, SMSC9514 Ethernet, 500 Hz Split-Transaction HID Mouse/Keyboard & REMO-NET UDP protocol |
-| [tools/remo.py](tools/remo.py) | Mars Rover CLI (`stream`, `push`, `status`, `ps`, `apps`, `install`, `run`, `sd-put`, `fs-*`, `screen`, `app`, `js`, `tune`, `trace`, `reboot`) |
+| [build.zig](build.zig) & [linker.ld](linker.ld) | ARMv6 (`kernel.img`), ARMv7 (`kernel7.img`), 7 signed `.rms` services, PIC `.rapp` apps, and unified `zig build test` |
+| [src/hyp_el2.zig](src/hyp_el2.zig), [src/stage2.zig](src/stage2.zig) & [src/gollum.zig](src/gollum.zig) | PL2 Foundation hypervisor (`<= 16 KiB`), LPAE Stage-2 W^X + peripheral fences, and 4-core quorum watchdog |
+| [src/v3d.zig](src/v3d.zig) & [src/roq.zig](src/roq.zig) | Bare-metal VideoCore IV 12-QPU driver (T-Format TMU0 + multi-material batches) & zero-tear `.RoQ` video player |
+| [src/doom3.zig](src/doom3.zig) & [src/doom3_service.zig](src/doom3_service.zig) | Doom 3 nano-host client & signed Matrix service (`D3M5`/`D3M4`, `.md5mesh`, vertex-cached T&L, menu, briefing, HUD, audio) |
+| [src/multikernel.zig](src/multikernel.zig), [src/smp.zig](src/smp.zig) & [src/sched.zig](src/sched.zig) | 4-core coordinator, OS-3 live streamer & `NET-GUARD`, GPR+NEON preemptive scheduler, POSIX `SVC #0` |
+| [src/remoxfs3.zig](src/remoxfs3.zig), [src/remoxfs.zig](src/remoxfs.zig) & [src/rpg.zig](src/rpg.zig) | 64-bit transactional CoW filesystem with snapshots, scrub, `reclaim()` GC, and `RMXRPG01` XZ package loader |
+| [src/ssh.zig](src/ssh.zig), [src/tcp.zig](src/tcp.zig), [src/ipv6.zig](src/ipv6.zig), [src/mdns.zig](src/mdns.zig) | Bare-metal SSH-2 (Curve25519 + Ed25519 host/client auth + ChaCha20-Poly1305), TCP, IPv6, mDNS (`remox.local`) |
+| [src/hdmi_audio.zig](src/hdmi_audio.zig) & [src/mailbox.zig](src/mailbox.zig) | Direct BCM283x HDMI MAI DMA audio, HVS raster-beam VSync, and live `4K30 ↔ 1080p60` timing control |
+| [src/usb_eth.zig](src/usb_eth.zig) & [src/net.zig](src/net.zig) | DWC2 USB 2.0 Host, LAN9514 Ethernet, 500 Hz HID Mouse/Keyboard, Sony PS5 DualSense (`054C:0CE6`), REMO-NET UDP |
+| [tools/remo.py](tools/remo.py) & [tools/fs3.py](tools/fs3.py) | Mars Rover CLI (`push`, `sd-put`, `fs-*`, `stream`, `screen`, `status`, `ps`, `app`, `hdmi-regs`, `reboot`) & bulk v3 transfer |
 
-## Optional P2D3 renderer
+---
 
-The [P2D3 project](https://github.com/aivastus/p2d3) contains the DOOM 3 BFG scene renderer, Mac capture tools and engineering plan. Run `tools/build-pi.sh` from the P2D3 checkout to compile it together with this working tree. The optional renderer reads its PRG descriptor and RPG assets from REMOXFS v3. A standard `zig build` has no P2D3 dependency.
+## Build, Test & Verify
 
-## Build & Boot
-
-Use Zig 0.17.x and the sibling [`../nexus7`](../nexus7) engine source. The Pi 2 build needs Python 3 and OpenSSL with Ed25519 signing support. The first build creates a private service key under `.remox/`. Back up this key and keep it private. The legacy ARMv6 build also needs the locally extracted Nexus 7 assets.
+Requires **Zig 0.17.1**, **Python 3** (`cryptography` / OpenSSL Ed25519), and **QEMU (`qemu-system-arm`)** for hypervisor verification. The first Pi 2 build creates a local private service signing key under `.remox/` (keep it private and backed up).
 
 ```bash
-zig build -Dpi2-only=true
+# 1. Run unified unit tests (all 29 Zig test modules + Python RPG package tests)
+zig build test
+
+# 2. Build Pi 2 kernel (kernel7.img), all 7 signed Matrix .rms services, and .rapp apps
+zig build -Dpi2-only
+
+# 3. Audit PL2 Foundation (<= 16,384 B, 0 VFP/NEON, 0 indirect calls)
+python3 tools/check_hyp.py zig-out/bin/kernel7.elf
+
+# 4. Boot 4-core SMP in QEMU and verify EL2 HYP, Stage-2 W^X fences, and quorum voting
+python3 tools/test-hyp.py
 ```
 
-The Pi 2 resident image uses ReleaseSmall by default. Pass `-Dcompact=false` for ReleaseFast. Install the [signed services](docs/matrix-services.md) on REMOXFS v3. A missing desktop service leaves a recovery console with network provisioning available. To run Nexus 7, follow the [installation and verification steps](docs/remoxfs3.md#nexus-7-on-the-pi-2). Once a compatible kernel is running, launching a registered service from disk requires no image upload.
+Copy onto a FAT32 SD boot partition: Raspberry Pi firmware (`bootcode.bin`, `start.elf`, `fixup.dat`), `firmware/config.txt`, `zig-out/bin/kernel7.img` (also as `rmx4k.img`), and optionally `zig-out/bin/kernel.img` (Pi 1/Zero). Install signed services onto REMOXFS v3 via `python3 tools/services.py install --ip <PI_IP>`.
+
+### Remote CLI & Live SSH
 
 ```bash
-# Compile kernel.img (Pi 1/Zero), kernel7.img (Pi 2/3), and standalone .rapp apps
-zig build
+ssh remox@remox.local                     # Bare-metal SSH-2 shell (doom3, doom3 demo, fs-gc, ps, hyp, tandem, reboot...)
+./tools/remo.py stream                    # Core 3 Live Video Streamer -> http://127.0.0.1:8080/
+./tools/remo.py stream --once shot.png    # Fast Core 3 RLE16 frame capture
+./tools/remo.py push zig-out/bin/kernel7.img   # Live LZ4/delta kernel hot-reload over Ethernet (<1s, 15s watchdog)
+./tools/remo.py sd-put zig-out/bin/kernel7.img rmx4k.img  # Core 2 async CoW-safe SD flash (CRC32 verified)
+./tools/remo.py fs-put zig-out/bin/doom3.rms sys/services/doom3.rms  # Live 0.2s signed service hot-swap
+./tools/remo.py status                    # Live FPS, GPU/render us, HDMI, IP, TV calibration
 ```
-
-Copy these 6 files onto a FAT32-formatted SD card:
-1. Official Raspberry Pi GPU firmware (`bootcode.bin`, `start.elf`, `fixup.dat` from `raspberrypi/firmware/boot/`)
-2. `firmware/config.txt`
-3. `zig-out/bin/kernel.img` and `zig-out/bin/kernel7.img`
-
-### Test in QEMU (4-Core SMP)
-
-```bash
-qemu-system-arm -M raspi2b -kernel zig-out/bin/kernel7.elf -serial stdio
-qemu-system-arm -M raspi1ap -kernel zig-out/bin/kernel.elf -serial stdio
-```
-
-### Mars Rover CLI & Live SSH (`tools/remo.py`)
-
-```bash
-ssh remox@remox.local                              # Bare-metal SSH-2 shell (v3d-info, ps, rex, js, crash0, reboot...)
-./tools/remo.py stream                             # Core 3 Live Video Streamer -> open http://127.0.0.1:8080/
-./tools/remo.py stream --once shot.png             # Instant ~120 ms Core 3 frame capture
-./tools/remo.py app v3d                            # Launch 1920x1080 @ 60 FPS VideoCore IV 3D donuts!
-./tools/remo.py app torus4k-live                   # Native 4K gyro with a separate frame-rate readout
-./tools/remo.py app rgb4k                          # Page through RGB at 4K30 with arrows or clicks
-./tools/remo.py app rgb4k-scroll                   # Scroll through all 24-bit RGB values
-./tools/remo.py app desktop|nexus7|js|rex|testcard # Switch live OS modes over Ethernet
-./tools/remo.py status                             # Live FPS, GPU/render us, HDMI, IP, TV calibration
-./tools/remo.py ps                                 # Live 4-core SMP utilization & process table
-./tools/remo.py push zig-out/bin/kernel7.img       # Reload the kernel in RAM using a delta when smaller
-./tools/remo.py sd-put zig-out/bin/kernel7.img     # Remotely CoW-flash SD card over Ethernet (CRC32 verified!)
-./tools/remo.py fs-ls                              # List transactional CoW files in REMOXFS
-./tools/remo.py install zig-out/bin/smp_stress.rapp && ./tools/remo.py run smp_stress
-```
-
-## Verified Real Hardware
-- **Raspberry Pi 2 Model B (1 GB, BCM2836, Quad-Core Cortex-A7 @ 1.0 GHz + VideoCore IV 12-QPU @ 300 MHz)** — `kernel7.img`, **4/4 ARM cores + 12/12 GPU QPUs ONLINE**, `1920×1080 @ 60.0 FPS` tear-free VSync hardware 3D (`3.0 ms` GPU, `3.3 ms` Core 1 geometry), 44.1 kHz Core 2 HDMI audio, Core 3 live video streaming + zero-reboot OS-0 self-healing, `remox.local` SSH-2 + IPv6, 500 Hz Logitech USB HID mouse/keyboard on an **LG CX 65" OLED**.
-- **Raspberry Pi 1 Model B+ (512 MB, BCM2835, ARM1176JZF-S @ 1.0 GHz)** — `kernel.img`, locked 50.0 FPS, direct HDMI audio.
 
 ## License
 
-Released under the [Unlicense](LICENSE) (clean-room OS code only; *Nexus 7* original artwork, 3D geometry, animations, and music remain copyright of Andromeda and their respective authors).
+Released under the [Unlicense](LICENSE) (clean-room OS code only; *Nexus 7* and *Doom 3* commercial game assets remain copyright of their respective owners and are never stored in this repository).
