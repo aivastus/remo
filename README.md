@@ -6,6 +6,7 @@ REMOX is a freestanding **Zig 0.17** operating system for the **Raspberry Pi 1, 
 
 ## Pi 2 operating notes
 
+* [Ideology, mission and Demoscene RTOS architecture](docs/ideology-and-mission.md) defines The Foundation, The Matrix, The Judge Thread, The Sin City (rehabilitation vs. banishment), and our INTEGRITY-178B + QNX + clean POSIX roadmap.
 * [Matrix services, native rendering and stream checks](docs/matrix-services.md) covers signed updates from disk, service compatibility and Mac playback tests.
 * [The Foundation, Gollum and the RTOS audit](docs/foundation-audit.md) covers PL2 voting, hardware protection, failure behavior and the QEMU checks.
 * [REMOXFS v3 migration and REMOX Packages](docs/remoxfs3.md) covers v2 import, streaming uploads, scrub, XZ packaging and PRG launches.
