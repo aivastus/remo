@@ -63,9 +63,7 @@ pub fn handle(cmd: u8, b: []const u8, out: []u8, desktop: bool) !usize {
         return rfs.scrubV3(out, b[0] != 0).len;
     }
     if (cmd == migrate) {
-        if (b.len != 16 or !std.mem.eql(u8, b[0..8], "MIGRATE3")) return error.BadRequest;
-        try rfs.migrate(get(u64, b[8..]));
-        return rfs.listV3(out, "", false).len;
+        return error.Unsupported;
     }
     const v = if (rfs.live) |*p| p else return error.NotMounted;
     if (cmd == snaps) return rfs.listV3(out, "", true).len;

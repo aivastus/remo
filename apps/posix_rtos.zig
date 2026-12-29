@@ -129,13 +129,53 @@ export fn _rapp_entry(_: *const posix.RemoxApi) linksection(".text.entry") callc
         _ = posix.close(fs_fd);
     }
 
+    // [7] Phase B: INTEGRITY-178B Periodic Time Partition (50 Hz / 10 ms budget / max 3 overruns)
+    total += 1;
+    if (posix.rt_set_partition(20_000, 10_000, 3) == 0 and posix.rt_set_partition(100, 50, 3) == -22) {
+        posix.sched_yield();
+        passed += 1;
+    }
+
+    // [8] Phase B: QNX Non-Blocking Pulses (/dev/pulse + pulse_send + poll + read)
+    total += 1;
+    const p_fd = posix.open("/dev/pulse", posix.O_RDONLY);
+    if (p_fd >= 3) {
+        if (posix.pulse_send(0, posix.PULSE_USER, 0xC0DE_5050) == 0) {
+            var pfds = [_]posix.PollFd{.{ .fd = p_fd, .events = posix.POLLIN }};
+            const pr = posix.poll(&pfds, 50);
+            var got_user = false;
+            var spins: u32 = 0;
+            while (spins < 16) : (spins += 1) {
+                var pulse: posix.Pulse = .{};
+                if (posix.read(p_fd, std.mem.asBytes(&pulse)) != @sizeOf(posix.Pulse)) break;
+                if (pulse.code == posix.PULSE_USER and pulse.value == 0xC0DE_5050) {
+                    got_user = true;
+                    break;
+                }
+            }
+            if (pr >= 1 and (pfds[0].revents & posix.POLLIN) != 0 and got_user) {
+                passed += 1;
+            }
+        }
+        _ = posix.close(p_fd);
+    }
+
+    // [9] Phase B: Priority Inheritance Mutex (lock, trylock busy -> -11 EAGAIN, unlock)
+    total += 1;
+    if (posix.pi_mutex(posix.PI_LOCK, 0) == 0 and
+        posix.pi_mutex(posix.PI_TRYLOCK, 0) == -11 and
+        posix.pi_mutex(posix.PI_UNLOCK, 0) == 0)
+    {
+        passed += 1;
+    }
+
     var msg: [128]u8 = undefined;
     var pos: usize = 0;
     putStr(&msg, &pos, "[posix_rtos] pid=");
     putDec(&msg, &pos, posix.getpid());
     putStr(&msg, &pos, " core=");
     putDec(&msg, &pos, posix.sched_getcpu());
-    putStr(&msg, &pos, " PHASE-A POSIX+VFS: ");
+    putStr(&msg, &pos, " PHASE-A+B RTOS: ");
     putDec(&msg, &pos, passed);
     putStr(&msg, &pos, "/");
     putDec(&msg, &pos, total);

@@ -80,7 +80,7 @@ pub fn execute(cmdline: []const u8, ctx: *const ShellCtx, out: []u8) ShellResult
         const txt =
             "REMOX Shell Commands:\r\n" ++
             "  uname             - OS, CPU, IPv4/IPv6 & mDNS info\r\n" ++
-            "  ps / trace        - 4-core SMP process table & OSDI '26 kSTEP trace\r\n" ++
+            "  ps / trace / rt   - 4-core SMP processes, kSTEP trace & RT partitions/PI\r\n" ++
             "  tune <ms|prio|fair> - OSDI '26 Xkernel live scheduler tuning\r\n" ++
             "  apps / run <name> / kill <pid> - Manage isolated USR-mode .rapp apps\r\n" ++
             "  hardware         - CPU, protection, GPU and codec counters\r\n" ++
@@ -134,6 +134,7 @@ pub fn execute(cmdline: []const u8, ctx: *const ShellCtx, out: []u8) ShellResult
 
     if (std.mem.eql(u8, cmd, "ps")) return .{ .text = sched.formatPs(out) };
     if (std.mem.eql(u8, cmd, "trace")) return .{ .text = sched.formatTrace(out) };
+    if (std.mem.eql(u8, cmd, "rt")) return .{ .text = sched.formatRt(out) };
     if (std.mem.eql(u8, cmd, "apps")) return .{ .text = app_loader.formatAppList(out) };
     if (std.mem.eql(u8, cmd, "hdmi")) return .{ .text = mailbox.formatDisplayRegs(out) };
     if (std.mem.eql(u8, cmd, "sd-info")) return .{ .text = remoxfs.formatInfo(out) };
@@ -351,11 +352,7 @@ pub fn execute(cmdline: []const u8, ctx: *const ShellCtx, out: []u8) ShellResult
     }
 
     if (std.mem.eql(u8, cmd, "fs-rot")) {
-        if (rest.len == 0) return .{ .text = copyOut(out, "Usage: fs-rot <filename> (inject simulated bit-rot to test ZFS ditto self-heal!)\n") };
-        if (remoxfs.injectBitRot(rest)) {
-            return .{ .text = copyOut(out, "Injected bit-rot into Primary SD block! Run `fs-scrub` or read file to watch ZFS ditto self-heal!\n") };
-        }
-        return .{ .text = copyOut(out, "fs-rot failed (file not found)\n") };
+        return .{ .text = copyOut(out, "REMOXFS v2 retired; use `fs-scrub start` on REMOXFS v3.\n") };
     }
 
     if (std.mem.eql(u8, cmd, "fs-claim")) {

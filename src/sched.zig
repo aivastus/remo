@@ -16,6 +16,7 @@ const hdmi_audio = @import("hdmi_audio.zig");
 const foundation = @import("foundation.zig");
 const posix_vfs = @import("posix_vfs.zig");
 const remoxfs = @import("remoxfs.zig");
+const rt = @import("rt_partition.zig");
 
 pub const MAX_PROCS: usize = 16;
 const STACK_SIZE: usize = 16384; // 16 KB stack per process
@@ -63,6 +64,8 @@ pub const PCB = struct {
     image_crc32: u32 = 0,
     caps: u32 = CAP_ALL,
     fds: posix_vfs.FdTable = .{},
+    part: rt.TimePartition = .{},
+    pulses: rt.PulseQueue = .{},
     kill_requested: bool = false,
     exit_code: i32 = 0,
     sp: usize = 0,
@@ -135,6 +138,8 @@ fn recordTraceLocked(t_us: u64, cid: u32, reason: u8, from_pid: u32, to_pid: u32
 // Global scheduler state (protected by sched_lock)
 var sched_lock: smp.SpinLock = .{};
 pub var procs: [MAX_PROCS]PCB = @splat(.{});
+var pi_table: rt.PiTable = .{};
+var last_pulse_vsync_seq: u32 = 0;
 var proc_stacks: [MAX_PROCS][STACK_SIZE]u8 align(16) = undefined;
 pub var core_stats: [4]CoreStats = @splat(.{});
 var next_pid: u32 = 1;
@@ -194,6 +199,9 @@ pub const SYS_CLOCK_GETTIME: u32 = 263;
 pub const SYS_CLOCK_US: u32 = 265;
 pub const SYS_CLOCK_NANOSLEEP: u32 = 266;
 pub const SYS_GETCPU: u32 = 345;
+pub const SYS_SET_PARTITION: u32 = 350;
+pub const SYS_PULSE_SEND: u32 = 351;
+pub const SYS_PI_MUTEX: u32 = 352;
 
 // POSIX-callable wrappers (invoke real ARM `svc #0` on ARMv7!)
 pub fn posixWrite(fd: u32, buf: []const u8) i32 {
@@ -321,6 +329,16 @@ pub fn exitCurrentProcess(code: i32) noreturn {
     const flags = sched_lock.lockIrqSave();
     const slot = core_stats[cid].cur_slot;
     if (slot < MAX_PROCS and procs[slot].pid != 0) {
+        // Release any PI mutexes held by this process and wake blocked waiters!
+        var woken: [rt.MAX_PI_MUTEXES]usize = undefined;
+        const wn = pi_table.releaseAllOwned(slot, &woken);
+        for (0..wn) |wi| {
+            const w = woken[wi];
+            if (procs[w].state == .sleeping) {
+                procs[w].wake_us = 0;
+                procs[w].state = .ready;
+            }
+        }
         // This CPU is still executing on the task's stack. Publish the
         // reusable slot only after saving context in retireSliceLocked.
         procs[slot].kill_requested = true;
@@ -445,6 +463,8 @@ pub fn spawnBoundWithCrc(name: []const u8, entry_addr: usize, sandbox_base: usiz
         .entry_arg = arg,
     };
     procs[s].fds.initStdio(procs[s].caps);
+    procs[s].pulses.clear();
+    pi_table.resetSlot(s, procs[s].priority);
     procs[s].setName(name);
     if (bind) |f| f(pid);
     return pid;
@@ -476,6 +496,16 @@ fn banishToSinCityLocked(
     p.running_core = 255;
     p.kill_requested = false;
     p.sp = 0;
+    p.pulses.clear();
+    var woken: [rt.MAX_PI_MUTEXES]usize = undefined;
+    const wn = pi_table.releaseAllOwned(slot, &woken);
+    for (0..wn) |wi| {
+        const w = woken[wi];
+        if (procs[w].state == .sleeping) {
+            procs[w].wake_us = 0;
+            procs[w].state = .ready;
+        }
+    }
 
     // Disarm execute permissions (RW+XN) in Stage-2 before wiping the criminal's sandbox!
     mmu.setDacr(mmu.DACR_KERNEL);
@@ -526,6 +556,7 @@ pub fn init() void {
 
     for (&procs) |*p| p.* = .{};
     for (&core_stats) |*cs| cs.* = .{};
+    pi_table = .{};
     next_pid = 1;
 
     // Slot 0: PID 1 = Core 0 Master UI / Desktop / Net / Audio OS thread (pinned to Core 0)
@@ -538,6 +569,7 @@ pub fn init() void {
         .is_kernel = true,
     };
     procs[0].fds.initStdio(CAP_ALL);
+    pi_table.resetSlot(0, procs[0].priority);
     procs[0].setName("remox-ui");
     const boot_us = hw.nowUs();
     core_stats[0].online = true;
@@ -562,6 +594,7 @@ pub fn init() void {
             var nb: [12]u8 = undefined;
             const nm = std.fmt.bufPrint(&nb, "idle/{d}", .{c}) catch "idle";
             procs[c].setName(nm);
+            pi_table.resetSlot(c, procs[c].priority);
         }
     }
 
@@ -609,6 +642,7 @@ pub fn spawn(name: []const u8, entry: ProcFn, arg: usize, priority: u8, affinity
         .entry_arg = arg,
     };
     procs[s].fds.initStdio(CAP_ALL);
+    pi_table.resetSlot(s, procs[s].priority);
     procs[s].setName(name);
     return pid;
 }
@@ -675,8 +709,8 @@ const Rotation = @import("rotation.zig").Rotation;
 var rotation: [4]Rotation = @splat(.{});
 
 /// Internal helper (called with sched_lock held): pick next READY process for `cid` (1..3).
-/// Supports Xkernel live-tunable policy: 0 = Priority Round-Robin, 1 = Pure Fair Round-Robin!
-fn pickNextSlotLocked(cid: u32) usize {
+/// Honors INTEGRITY periodic throttling, Priority Inheritance (`pi_table.eff_prio`), and Xkernel policy!
+fn pickNextSlotLocked(cid: u32, now_us: u64) usize {
     var best_slot: usize = cid; // Default fallback: this core's idle thread (slot 1..3)
     var best_prio: u8 = 4;
     const fair = isFair();
@@ -685,6 +719,7 @@ fn pickNextSlotLocked(cid: u32) usize {
     for (1..MAX_PROCS) |idx| {
         const p = &procs[idx];
         if (p.state != .ready or (isolated and !p.is_kernel)) continue;
+        if (p.part.isThrottled(now_us)) continue;
         // Core 3 is reserved EXCLUSIVELY for OS-3 Immortal Debugger (affinity == 3)!
         if (cid == 3 and p.core_affinity != 3) continue;
         if (p.core_affinity >= 0 and @as(u32, @intCast(p.core_affinity)) != cid) continue;
@@ -692,7 +727,8 @@ fn pickNextSlotLocked(cid: u32) usize {
         // During V3D it must meet the deadline for the next vertex buffer.
         const rendering = p.is_kernel and p.core_affinity == 1 and p.priority == 2 and
             @atomicLoad(u32, &@import("vchiq.zig").v3d_running, .acquire) != 0;
-        const eff_prio = @import("foundation_policy.zig").rank(if (rendering) 1 else p.priority, fair);
+        const raw_prio = if (rendering) 1 else pi_table.eff_prio[idx];
+        const eff_prio = @import("foundation_policy.zig").rank(raw_prio, fair);
         if (rotation[cid].better(eff_prio, idx, best_prio, best_slot)) {
             best_prio = eff_prio;
             best_slot = idx;
@@ -702,8 +738,8 @@ fn pickNextSlotLocked(cid: u32) usize {
     return best_slot;
 }
 
-/// OSDI '26 Blink: charge exact microsecond runtime to `cur_slot` and `core_stats[cid]`!
-fn accountBlinkLocked(cid: u32, now_us: u64) void {
+/// OSDI '26 Blink: charge exact microsecond runtime to `cur_slot` and `core_stats[cid]`; returns `dt_us`.
+fn accountBlinkLocked(cid: u32, now_us: u64) u64 {
     const cs = &core_stats[cid];
     if (cs.last_switch_us == 0) cs.last_switch_us = now_us;
     if (cs.win_start_us == 0) cs.win_start_us = now_us;
@@ -735,20 +771,37 @@ fn accountBlinkLocked(cid: u32, now_us: u64) void {
             }
         }
     }
+    return dt_us;
 }
 
-// Voluntary yields and timer preemption charge the same cumulative budget.
-fn retireSliceLocked(cid: u32, cur_slot: usize, cur_sp: usize) void {
-    if (!procs[cur_slot].is_kernel and procs[cur_slot].wcet_budget_us > 0 and procs[cur_slot].run_us_total >= procs[cur_slot].wcet_budget_us) {
+// Voluntary yields and timer preemption charge both cumulative WCET and INTEGRITY periodic budgets.
+fn retireSliceLocked(cid: u32, cur_slot: usize, cur_sp: usize, now_us: u64, dt_us: u64) void {
+    const p = &procs[cur_slot];
+    if (!p.is_kernel and p.wcet_budget_us > 0 and p.run_us_total >= p.wcet_budget_us) {
         const fault_pc: u32 = if (cur_sp != 0) @as([*]const u32, @ptrFromInt(cur_sp))[82] else 0;
-        banishToSinCityLocked(cur_slot, cid, .wcet_overrun, fault_pc, @truncate(procs[cur_slot].wcet_budget_us), @truncate(procs[cur_slot].run_us_total));
-    } else if (procs[cur_slot].kill_requested) {
-        procs[cur_slot].state = .zombie;
-        procs[cur_slot].running_core = 255;
-        procs[cur_slot].kill_requested = false;
-    } else if (procs[cur_slot].state == .running) {
-        procs[cur_slot].state = if (procs[cur_slot].wake_us != 0) .sleeping else .ready;
-        procs[cur_slot].running_core = 255;
+        banishToSinCityLocked(cur_slot, cid, .wcet_overrun, fault_pc, @truncate(p.wcet_budget_us), @truncate(p.run_us_total));
+        return;
+    }
+    if (!p.is_kernel and p.part.enabled) {
+        switch (p.part.charge(now_us, dt_us)) {
+            .ok => {},
+            .throttle => |wake_us| {
+                if (p.wake_us == 0 or wake_us > p.wake_us) p.wake_us = wake_us;
+            },
+            .sin_city => {
+                const fault_pc: u32 = if (cur_sp != 0) @as([*]const u32, @ptrFromInt(cur_sp))[82] else 0;
+                banishToSinCityLocked(cur_slot, cid, .wcet_overrun, fault_pc, @truncate(p.part.budget_us), p.part.overruns_total);
+                return;
+            },
+        }
+    }
+    if (p.kill_requested) {
+        p.state = .zombie;
+        p.running_core = 255;
+        p.kill_requested = false;
+    } else if (p.state == .running) {
+        p.state = if (p.wake_us != 0 or pi_table.waiting_on[cur_slot] >= 0) .sleeping else .ready;
+        p.running_core = 255;
     }
 }
 
@@ -780,13 +833,30 @@ export fn remoxIrqPreempt(cid: u32, cur_sp: usize) callconv(.c) usize {
     sched_lock.lock();
     defer sched_lock.unlock();
 
-    // Update global jiffies & wake sleeping processes
-    if (cid == 0) total_jiffies +%= 1;
+    // Update global jiffies, broadcast QNX VSync Pulses, & wake sleeping/throttled processes
+    if (cid == 0) {
+        total_jiffies +%= 1;
+        const vs = currentVsyncEvent();
+        if (vs.seq != last_pulse_vsync_seq) {
+            last_pulse_vsync_seq = vs.seq;
+            var j: usize = 4;
+            while (j < MAX_PROCS) : (j += 1) {
+                if (procs[j].state == .unused or procs[j].state == .zombie or procs[j].state == .sin_city) continue;
+                if ((procs[j].pulses.subscribed_mask & (@as(u8, 1) << rt.PULSE_VSYNC)) != 0) {
+                    procs[j].pulses.push(.{ .code = rt.PULSE_VSYNC, .priority = 1, .value = vs.seq, .timestamp_us = now_us });
+                    if (procs[j].state == .sleeping and pi_table.waiting_on[j] < 0 and !procs[j].part.isThrottled(now_us)) {
+                        procs[j].wake_us = 0;
+                        procs[j].state = .ready;
+                    }
+                }
+            }
+        }
+    }
     if (cid == 0 or cid == 1) {
         var i: usize = 4;
         while (i < MAX_PROCS) : (i += 1) {
             if (cid == 1 and procs[i].core_affinity != 1) continue;
-            if (procs[i].state == .sleeping and now_us >= procs[i].wake_us) {
+            if (procs[i].state == .sleeping and pi_table.waiting_on[i] < 0 and procs[i].wake_us != 0 and now_us >= procs[i].wake_us) {
                 procs[i].wake_us = 0;
                 procs[i].state = .ready;
             }
@@ -800,17 +870,17 @@ export fn remoxIrqPreempt(cid: u32, cur_sp: usize) callconv(.c) usize {
     if (cur_slot < MAX_PROCS) procs[cur_slot].ticks_total +%= 1;
 
     // Exact Blink microsecond accounting!
-    accountBlinkLocked(cid, now_us);
+    const dt_us = accountBlinkLocked(cid, now_us);
 
     // Core 0 stays pinned on remox-ui (slot 0) so HDMI/USB/Net stay rock-solid
     if (cid == 0) return cur_sp;
 
-    // Cores 1..3: True Preemptive Context Switch + Hardware CNTP WCET Fuse Enforcement!
+    // Cores 1..3: True Preemptive Context Switch + Periodic Partition & WCET Enforcement!
     const from_pid = procs[cur_slot].pid;
     procs[cur_slot].sp = cur_sp;
-    retireSliceLocked(cid, cur_slot, cur_sp);
+    retireSliceLocked(cid, cur_slot, cur_sp, now_us, dt_us);
 
-    const next_slot = pickNextSlotLocked(cid);
+    const next_slot = pickNextSlotLocked(cid, now_us);
     procs[next_slot].state = .running;
     procs[next_slot].running_core = @truncate(cid);
     cs.cur_slot = next_slot;
@@ -830,15 +900,15 @@ export fn remoxYieldSwitch(cid: u32, cur_sp: usize) callconv(.c) usize {
     sched_lock.lock();
     defer sched_lock.unlock();
 
-    accountBlinkLocked(cid, now_us);
+    const dt_us = accountBlinkLocked(cid, now_us);
 
     const cs = &core_stats[cid];
     const cur_slot = cs.cur_slot;
     const from_pid = procs[cur_slot].pid;
     procs[cur_slot].sp = cur_sp;
-    retireSliceLocked(cid, cur_slot, cur_sp);
+    retireSliceLocked(cid, cur_slot, cur_sp, now_us, dt_us);
 
-    const next_slot = pickNextSlotLocked(cid);
+    const next_slot = pickNextSlotLocked(cid, now_us);
     procs[next_slot].state = .running;
     procs[next_slot].running_core = @truncate(cid);
     cs.cur_slot = next_slot;
@@ -935,7 +1005,7 @@ fn fillUrandom(dst: []u8) void {
     }
 }
 
-fn pollFdRevents(entry: *const posix_vfs.FdEntry, events: i16) i16 {
+fn pollFdRevents(p: *const PCB, entry: *const posix_vfs.FdEntry, events: i16) i16 {
     var rev: i16 = 0;
     switch (entry.kind) {
         .unused => return posix_vfs.POLLNVAL,
@@ -957,6 +1027,9 @@ fn pollFdRevents(entry: *const posix_vfs.FdEntry, events: i16) i16 {
                 const ev = currentInputEvent();
                 if (ev.seq != entry.last_seq) rev |= posix_vfs.POLLIN;
             }
+        },
+        .dev_pulse => {
+            if ((events & posix_vfs.POLLIN) != 0 and !p.pulses.isEmpty()) rev |= posix_vfs.POLLIN;
         },
         .fs_file => {
             if ((events & posix_vfs.POLLIN) != 0 and entry.offset <= entry.file_size) rev |= posix_vfs.POLLIN;
@@ -1034,6 +1107,11 @@ export fn remoxSvcDispatch(nr: u32, a0: u32, a1: u32, a2: u32) callconv(.c) i32 
                         .flags = open_flags,
                         .last_seq = if (kind == .dev_vsync) currentVsyncEvent().seq else if (kind == .dev_input) currentInputEvent().seq else 0,
                     };
+                    if (kind == .dev_pulse) {
+                        const fl = sched_lock.lockIrqSave();
+                        p.pulses.subscribed_mask |= (@as(u8, 1) << rt.PULSE_VSYNC);
+                        sched_lock.unlockIrqRestore(fl);
+                    }
                     return @intCast(fd);
                 },
                 .fs_rel => |rel| {
@@ -1105,6 +1183,16 @@ export fn remoxSvcDispatch(nr: u32, a0: u32, a1: u32, a2: u32) callconv(.c) i32 
                     if (len < @sizeOf(posix_vfs.VsyncEvent)) return posix_vfs.EINVAL;
                     const ev = currentVsyncEvent();
                     const bytes = std.mem.asBytes(&ev);
+                    @memcpy(dst[0..bytes.len], bytes);
+                    return @intCast(bytes.len);
+                },
+                .dev_pulse => {
+                    if (len < @sizeOf(rt.Pulse)) return posix_vfs.EINVAL;
+                    const fl = sched_lock.lockIrqSave();
+                    const popped = p.pulses.pop();
+                    sched_lock.unlockIrqRestore(fl);
+                    const pulse = popped orelse return posix_vfs.EAGAIN;
+                    const bytes = std.mem.asBytes(&pulse);
                     @memcpy(dst[0..bytes.len], bytes);
                     return @intCast(bytes.len);
                 },
@@ -1183,7 +1271,7 @@ export fn remoxSvcDispatch(nr: u32, a0: u32, a1: u32, a2: u32) callconv(.c) i32 
                 var ready_cnt: i32 = 0;
                 for (0..nfds) |i| {
                     const pfd = fds_ptr[i];
-                    const rev: i16 = if (pfd.fd < 0) 0 else if (p.fds.get(pfd.fd)) |e| pollFdRevents(e, pfd.events) else posix_vfs.POLLNVAL;
+                    const rev: i16 = if (pfd.fd < 0) 0 else if (p.fds.get(pfd.fd)) |e| pollFdRevents(p, e, pfd.events) else posix_vfs.POLLNVAL;
                     fds_ptr[i].revents = rev;
                     if (rev != 0) ready_cnt += 1;
                 }
@@ -1231,6 +1319,91 @@ export fn remoxSvcDispatch(nr: u32, a0: u32, a1: u32, a2: u32) callconv(.c) i32 
                 remox_yield_now();
             }
             return 0;
+        },
+        SYS_SET_PARTITION => {
+            const slot = core_stats[cid].cur_slot;
+            if (slot < 4 or slot >= MAX_PROCS) return posix_vfs.EPERM;
+            const part = rt.TimePartition.configure(a0, a1, a2, hw.nowUs()) orelse return posix_vfs.EINVAL;
+            const fl = sched_lock.lockIrqSave();
+            procs[slot].part = part;
+            sched_lock.unlockIrqRestore(fl);
+            return 0;
+        },
+        SYS_PULSE_SEND => {
+            const slot = core_stats[cid].cur_slot;
+            if (slot >= MAX_PROCS) return posix_vfs.EBADF;
+            const target_pid: u32 = if (a0 == 0) procs[slot].pid else a0;
+            const fl = sched_lock.lockIrqSave();
+            defer sched_lock.unlockIrqRestore(fl);
+            for (4..MAX_PROCS) |idx| {
+                if (procs[idx].pid == target_pid and procs[idx].state != .unused and procs[idx].state != .zombie and procs[idx].state != .sin_city) {
+                    procs[idx].pulses.push(.{
+                        .code = @truncate(a1),
+                        .priority = pi_table.eff_prio[slot],
+                        .value = a2,
+                        .timestamp_us = hw.nowUs(),
+                    });
+                    if (procs[idx].state == .sleeping and pi_table.waiting_on[idx] < 0 and !procs[idx].part.isThrottled(hw.nowUs())) {
+                        procs[idx].wake_us = 0;
+                        procs[idx].state = .ready;
+                    }
+                    return 0;
+                }
+            }
+            return posix_vfs.ENOENT;
+        },
+        SYS_PI_MUTEX => {
+            const slot = core_stats[cid].cur_slot;
+            if (slot < 4 or slot >= MAX_PROCS) return posix_vfs.EPERM;
+            const mid: usize = a1;
+            if (mid >= rt.MAX_PI_MUTEXES) return posix_vfs.EINVAL;
+            switch (a0) {
+                0 => { // lock (blocking with Priority Inheritance!)
+                    while (true) {
+                        const fl = sched_lock.lockIrqSave();
+                        const res = pi_table.tryLockOrBoost(slot, mid, true);
+                        sched_lock.unlockIrqRestore(fl);
+                        switch (res) {
+                            .acquired => return 0,
+                            .deadlock => return posix_vfs.EINVAL,
+                            .invalid => return posix_vfs.EINVAL,
+                            .would_block => {
+                                if (cid != 0 and hw.IS_ARMV7) {
+                                    const remox_yield_now = @extern(*const fn () callconv(.c) void, .{ .name = "remox_yield_now" });
+                                    remox_yield_now();
+                                } else return posix_vfs.EAGAIN;
+                            },
+                        }
+                    }
+                },
+                1 => { // trylock
+                    const fl = sched_lock.lockIrqSave();
+                    const res = pi_table.tryLockOrBoost(slot, mid, false);
+                    sched_lock.unlockIrqRestore(fl);
+                    return switch (res) {
+                        .acquired => 0,
+                        .would_block, .deadlock => posix_vfs.EAGAIN,
+                        .invalid => posix_vfs.EINVAL,
+                    };
+                },
+                2 => { // unlock (restores priority & wakes highest-priority waiter!)
+                    const fl = sched_lock.lockIrqSave();
+                    const owner_ok = pi_table.mutexes[mid].owner_slot == @as(i16, @intCast(slot));
+                    if (!owner_ok) {
+                        sched_lock.unlockIrqRestore(fl);
+                        return posix_vfs.EPERM;
+                    }
+                    if (pi_table.unlock(slot, mid)) |w| {
+                        if (procs[w].state == .sleeping) {
+                            procs[w].wake_us = 0;
+                            procs[w].state = .ready;
+                        }
+                    }
+                    sched_lock.unlockIrqRestore(fl);
+                    return 0;
+                },
+                else => return posix_vfs.EINVAL,
+            }
         },
         SYS_EXIT => {
             exitCurrentProcess(@bitCast(a0));
@@ -1283,7 +1456,7 @@ export fn remoxSecurityTrap(kind: u32, fsr: u32, far: u32, fault_pc: u32) callco
     }
 
     // Pick next healthy task on this core and switch DACR!
-    const next_slot = if (cid != 0) pickNextSlotLocked(cid) else 0;
+    const next_slot = if (cid != 0) pickNextSlotLocked(cid, hw.nowUs()) else 0;
     procs[next_slot].state = .running;
     procs[next_slot].running_core = @truncate(cid);
     core_stats[cid].cur_slot = next_slot;
@@ -1361,6 +1534,60 @@ pub fn formatTrace(out: []u8) []const u8 {
             out[pos..],
             "{d: >12}    C{d}  {s}  PID {d: >2} -> PID {d: >2}\n",
             .{ ev.t_us, ev.core, why, ev.from_pid, ev.to_pid },
+        ) catch break;
+        pos += line.len;
+    }
+    return out[0..pos];
+}
+
+/// Format INTEGRITY Periodic Time Partitions, QNX Pulses & Priority Inheritance telemetry (`ssh ... "rt"`).
+pub fn formatRt(out: []u8) []const u8 {
+    const flags = sched_lock.lockIrqSave();
+    defer sched_lock.unlockIrqRestore(flags);
+
+    var pos: usize = 0;
+    const hdr = std.fmt.bufPrint(
+        out[pos..],
+        "REMOX THE MATRIX // PHASE-B REAL-TIME PARTITIONS, PULSES & PRIORITY INHERITANCE\n" ++
+            "  PI MUTEXES : {d} slots | total_boosts={d}\n",
+        .{ rt.MAX_PI_MUTEXES, pi_table.total_boosts },
+    ) catch return out[0..0];
+    pos += hdr.len;
+
+    for (0..rt.MAX_PI_MUTEXES) |m| {
+        const mx = pi_table.mutexes[m];
+        if (mx.lock_count == 0 and mx.owner_slot < 0) continue;
+        const line = std.fmt.bufPrint(
+            out[pos..],
+            "    M{d}: owner_slot={d} locks={d} contentions={d} pi_boosts={d}\n",
+            .{ m, mx.owner_slot, mx.lock_count, mx.contentions, mx.boosts },
+        ) catch break;
+        pos += line.len;
+    }
+
+    const th = std.fmt.bufPrint(
+        out[pos..],
+        "  PID  PRIO(B/E)  PERIOD_US  BUDGET_US  OVERRUNS  PULSES(DEL/DRP)  NAME\n",
+        .{},
+    ) catch return out[0..pos];
+    pos += th.len;
+
+    for (&procs, 0..) |*p, idx| {
+        if (p.state == .unused) continue;
+        const line = std.fmt.bufPrint(
+            out[pos..],
+            "  {d:<3}  {d}/{d}        {d:>9}  {d:>9}  {d:>8}  {d:>6}/{d:<8}  {s}\n",
+            .{
+                p.pid,
+                pi_table.base_prio[idx],
+                pi_table.eff_prio[idx],
+                p.part.period_us,
+                p.part.budget_us,
+                p.part.overruns_total,
+                p.pulses.delivered,
+                p.pulses.dropped,
+                p.nameSlice(),
+            },
         ) catch break;
         pos += line.len;
     }

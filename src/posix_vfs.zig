@@ -131,6 +131,7 @@ pub const FdKind = enum(u8) {
     dev_input = 7,
     dev_display = 8,
     fs_file = 9,
+    dev_pulse = 10,
 };
 
 pub const FdEntry = struct {
@@ -213,6 +214,7 @@ pub fn resolvePath(raw: []const u8) ResolvedPath {
     if (std.mem.eql(u8, raw, "/dev/urandom")) return .{ .device = .dev_urandom };
     if (std.mem.eql(u8, raw, "/dev/input0")) return .{ .device = .dev_input };
     if (std.mem.eql(u8, raw, "/dev/display0")) return .{ .device = .dev_display };
+    if (std.mem.eql(u8, raw, "/dev/pulse")) return .{ .device = .dev_pulse };
     if (std.mem.startsWith(u8, raw, "/dev/")) return .invalid;
 
     // Strip leading slashes for REMOXFS relative path
@@ -267,6 +269,10 @@ pub fn openRights(kind: FdKind, proc_caps: u32, flags: u32) ?u32 {
         .dev_display => blk: {
             if (want_w and (proc_caps & CAP_DEV_DISPLAY) == 0) break :blk null;
             break :blk RIGHT_READ | RIGHT_STAT | RIGHT_POLL | (if (want_w) RIGHT_WRITE else 0);
+        },
+        .dev_pulse => blk: {
+            if (want_w) break :blk null;
+            break :blk RIGHT_READ | RIGHT_STAT | RIGHT_POLL;
         },
         .fs_file => blk: {
             if (want_w) break :blk null; // Phase A REMOXFS POSIX access is read-only for PL0 sandboxes

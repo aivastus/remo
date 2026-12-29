@@ -58,6 +58,26 @@ pub const SYS_CLOCK_GETTIME: u32 = 263;
 pub const SYS_CLOCK_US: u32 = 265;
 pub const SYS_CLOCK_NANOSLEEP: u32 = 266;
 pub const SYS_GETCPU: u32 = 345;
+pub const SYS_SET_PARTITION: u32 = 350;
+pub const SYS_PULSE_SEND: u32 = 351;
+pub const SYS_PI_MUTEX: u32 = 352;
+
+pub const PULSE_VSYNC: u16 = 1;
+pub const PULSE_AUDIO: u16 = 2;
+pub const PULSE_INPUT: u16 = 3;
+pub const PULSE_USER: u16 = 4;
+
+pub const PI_LOCK: u32 = 0;
+pub const PI_TRYLOCK: u32 = 1;
+pub const PI_UNLOCK: u32 = 2;
+
+pub const Pulse = extern struct {
+    code: u16 = 0,
+    priority: u8 = 0,
+    _pad: u8 = 0,
+    value: u32 = 0,
+    timestamp_us: u64 = 0,
+};
 
 pub const O_RDONLY: u32 = 0;
 pub const O_WRONLY: u32 = 1;
@@ -183,6 +203,39 @@ pub inline fn clock_nanosleep(clk_id: u32, flags: u32, req: *const Timespec) i32
           [a0] "{r0}" (clk_id),
           [a1] "{r1}" (flags),
           [a2] "{r2}" (@intFromPtr(req)),
+        : .{ .r3 = true, .r12 = true, .lr = true, .memory = true }
+    );
+}
+
+pub inline fn rt_set_partition(period_us: u32, budget_us: u32, max_overruns: u32) i32 {
+    return asm volatile ("svc #0"
+        : [ret] "={r0}" (-> i32),
+        : [n] "{r7}" (SYS_SET_PARTITION),
+          [a0] "{r0}" (period_us),
+          [a1] "{r1}" (budget_us),
+          [a2] "{r2}" (max_overruns),
+        : .{ .r3 = true, .r12 = true, .lr = true, .memory = true }
+    );
+}
+
+pub inline fn pulse_send(target_pid: u32, code: u16, value: u32) i32 {
+    return asm volatile ("svc #0"
+        : [ret] "={r0}" (-> i32),
+        : [n] "{r7}" (SYS_PULSE_SEND),
+          [a0] "{r0}" (target_pid),
+          [a1] "{r1}" (@as(u32, code)),
+          [a2] "{r2}" (value),
+        : .{ .r3 = true, .r12 = true, .lr = true, .memory = true }
+    );
+}
+
+pub inline fn pi_mutex(op: u32, mutex_id: u32) i32 {
+    return asm volatile ("svc #0"
+        : [ret] "={r0}" (-> i32),
+        : [n] "{r7}" (SYS_PI_MUTEX),
+          [a0] "{r0}" (op),
+          [a1] "{r1}" (mutex_id),
+          [a2] "{r2}" (@as(u32, 0)),
         : .{ .r3 = true, .r12 = true, .lr = true, .memory = true }
     );
 }
