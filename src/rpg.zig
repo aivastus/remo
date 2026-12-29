@@ -97,6 +97,28 @@ pub const Program = struct {
     }
 };
 
+pub fn loadMember(package_path: []const u8, member_name: []const u8, workspace: []u8, dst: []u8) ![]const u8 {
+    const fs = @import("remoxfs.zig");
+    const v = if (fs.live) |*p| p else return error.RequiresV3;
+    const file = try v.lookup(package_path, false) orelse return error.MissingPackage;
+    var header: [header_len]u8 = undefined;
+    try v.readAt(&file, 0, &header);
+    const h = try Header.parse(&header, file.size);
+    if (workspace.len < h.indexSize() + chunk_limit) return error.NoWorkspace;
+    const index = workspace[0..h.indexSize()];
+    try v.readAt(&file, header_len, index);
+    const m = try h.find(index, member_name);
+    if (m.size == 0 or m.size > dst.len) return error.BadMember;
+    const wire = workspace[index.len..][0..chunk_limit];
+    const arena = workspace[index.len + wire.len ..];
+    for (0..m.table.len / chunk_len) |i| {
+        const c = try m.chunk(i);
+        try v.readAt(&file, c.offset, wire[0..c.stored]);
+        try c.unpack(wire[0..c.stored], dst[i * chunk_limit ..][0..c.raw], arena);
+    }
+    return dst[0..@intCast(m.size)];
+}
+
 pub fn loadProgram(path: []const u8, workspace: []u8, dst: []u8) ![]const u8 {
     const fs = @import("remoxfs.zig");
     const v = if (fs.live) |*p| p else return error.RequiresV3;

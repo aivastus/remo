@@ -9,8 +9,10 @@ The Pi 2 resident image contains the PL2 Foundation, the PL1 Matrix, provisionin
 | `scenes.rms` | Gyroscope geometry and the optional P2D3 geometry module |
 | `quickjs.rms` | JavaScript interpreter |
 | `nexus7.rms` | Native player, mixer and scene submission |
+| `quake.rms` | Quake 1 Shareware engine (ARMv7 NEON + 3-Core SMP + 4K HVS) |
+| `doom3.rms` | [Bare-metal Doom 3 engine](doom3.md) (12-QPU TMU0 T-Format, `.proc` PVS, 8-voice PCM, DualSense) |
 
-The desktop, TV Calib and scenes use separate 6 MiB banks beginning at 336, 342 and 348 MiB. Each bank has 2 MiB each of code, constants and writable storage. Keep the signed interface and host definitions in sync. The system checks all entry pointers before invoking them. A desktop refresh occurs at re-entry via `app desktop`. Save open work before replacing the desktop because a new service starts with fresh state. TV Calib picks up changes on its next launch.
+The desktop, TV Calib and scenes use separate 6 MiB banks beginning at 336, 342 and 348 MiB. Quake (`quake.rms`, Role 5) occupies 512–520 MiB and Doom 3 (`doom3.rms`, Role 6) occupies 552–558 MiB (with its unpacked `doom3-data.rpg` RAM cache at 560–576 MiB). Each bank has separate code, constants and writable storage regions sealed W^X by PL2 Hyp. Keep the signed interface and host definitions in sync. The system checks all entry pointers before invoking them. A desktop refresh occurs at re-entry via `app desktop`. Save open work before replacing the desktop because a new service starts with fresh state. TV Calib and Doom 3 pick up changes on their next launch.
 
 ## Build and install
 

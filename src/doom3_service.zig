@@ -1,7 +1,11 @@
 //! REMOX: MARS HELL — Ed25519-Signed, Stage-2 W^X Live-Reloadable Matrix Service (`sys/services/doom3.rms`)!
-//! Zero kernel dependencies: talks exclusively via `abi.Doom3Host` so the ENTIRE Doom 3 engine
-//! (512x512 T-format texture atlas, 12-light Blinn-Phong + OLED fog + Reinhard lighting, 3D frustum clipper,
-//! sculpted monsters/AI, weapons, HUD, 44.1 kHz audio synth) can be hot-swapped live in 0.1s with ZERO reboot!
+//! Full playable Doom 3–class FPS engine:
+//!   - 512x512 T-Format Hardware Bilinear TMU0 Atlas (Riveted Steel, Diamond Grate, CRT Monitors, Explosive Barrels, Mars Horizon!)
+//!   - 12 simultaneous real-time dynamic lights + Blinn-Phong specular + OLED Darkness Fog + Reinhard tone-mapping
+//!   - 3 distinct 3D first-person weapons (7-pellet Combat Shotgun, Plasma Rifle w/ Diegetic Ammo Gauge, BFG-9000 Overdrive!)
+//!   - 4 monster archetypes (Z-Sec Trooper, Hell Imp, Cyber-Pinky Charger, Cyber-Hellknight Boss w/ Boss HP Bar!)
+//!   - Shootable Explosive Red UAC Fuel Barrels + 64-particle 3D sparks/embers + Screen Shake + Mars Observation Window
+//!   - 44.1 kHz Stereo Procedural Doom 3 SFX (Shotgun, Plasma, BFG, Explosion Boom, Demon Growl, Pickup Chime, Footsteps!)
 const std = @import("std");
 const abi = @import("service_abi.zig");
 const tex = @import("doom3_tex.zig");
@@ -61,7 +65,7 @@ const DynLight = struct {
     spot_inv_span: f32 = 10.0,
 };
 
-const EnemyKind = enum(u8) { trooper, imp, hellknight };
+const EnemyKind = enum(u8) { trooper, imp, pinky, hellknight };
 
 const Enemy = struct {
     alive: bool = false,
@@ -73,13 +77,28 @@ const Enemy = struct {
     hit_flash: f32 = 0,
     attack_cd: f32 = 1.0,
     anim_t: f32 = 0,
-    death_t: f32 = 0,
+    strafe_dir: f32 = 1.0,
+};
+
+const Barrel = struct {
+    active: bool = false,
+    pos: Vec3 = .{ .x = 0, .y = 0, .z = 0 },
+    hp: f32 = 25.0,
+};
+
+const Particle = struct {
+    active: bool = false,
+    pos: Vec3 = .{ .x = 0, .y = 0, .z = 0 },
+    vel: Vec3 = .{ .x = 0, .y = 0, .z = 0 },
+    col: Rgb = .{ .r = 1, .g = 0.6, .b = 0.1 },
+    life: f32 = 0,
+    size: f32 = 0.08,
 };
 
 const Projectile = struct {
     active: bool = false,
     from_player: bool = true,
-    kind: u8 = 1,
+    kind: u8 = 1, // 1=plasma, 2=bfg, 3=imp_fireball, 4=trooper_bolt
     pos: Vec3 = .{ .x = 0, .y = 0, .z = 0 },
     vel: Vec3 = .{ .x = 0, .y = 0, .z = 0 },
     life: f32 = 0,
@@ -87,7 +106,7 @@ const Projectile = struct {
 
 const Pickup = struct {
     active: bool = false,
-    kind: u8 = 0,
+    kind: u8 = 0, // 0=medkit, 1=plasma_cells, 2=bfg_core
     pos: Vec3 = .{ .x = 0, .y = 0, .z = 0 },
 };
 
@@ -96,7 +115,9 @@ const Box2D = struct { min_x: f32, max_x: f32, min_z: f32, max_z: f32 };
 const MAX_QUADS = 2600;
 const MAX_COLLIDERS = 64;
 const MAX_ENEMIES = 16;
-const MAX_PROJS = 24;
+const MAX_BARRELS = 10;
+const MAX_PARTICLES = 64;
+const MAX_PROJS = 28;
 const MAX_PICKUPS = 12;
 const MAX_LIGHTS = 12;
 
@@ -105,6 +126,8 @@ var g_num_quads: usize = 0;
 var g_colliders: [MAX_COLLIDERS]Box2D = undefined;
 var g_num_colliders: usize = 0;
 var g_enemies: [MAX_ENEMIES]Enemy = undefined;
+var g_barrels: [MAX_BARRELS]Barrel = undefined;
+var g_particles: [MAX_PARTICLES]Particle = undefined;
 var g_projs: [MAX_PROJS]Projectile = undefined;
 var g_pickups: [MAX_PICKUPS]Pickup = undefined;
 var g_lights: [MAX_LIGHTS]DynLight = undefined;
@@ -120,19 +143,167 @@ var g_yaw: f32 = 0.0;
 var g_pitch: f32 = 0.0;
 var g_hp: f32 = 100.0;
 var g_ammo_shells: i32 = 32;
-var g_ammo_cells: i32 = 120;
+var g_ammo_cells: i32 = 160;
 var g_weapon: u8 = 1;
 var g_flashlight_on: bool = true;
 var g_fire_cd: f32 = 0.0;
 var g_recoil: f32 = 0.0;
 var g_muzzle_t: f32 = 0.0;
 var g_damage_flash: f32 = 0.0;
+var g_pickup_flash: f32 = 0.0;
 var g_hit_marker_t: f32 = 0.0;
+var g_target_locked: bool = false;
+var g_boom_t: f32 = 0.0;
+var g_boom_pos: Vec3 = .{ .x = 0, .y = 1.0, .z = 0 };
+var g_shake_t: f32 = 0.0;
 var g_walk_bob: f32 = 0.0;
+var g_prev_step_sign: bool = false;
 var g_kills: u32 = 0;
+var g_total_enemies: u32 = 12;
+var g_boss_alive: bool = true;
+var g_boss_hp: f32 = 450.0;
+var g_boss_max_hp: f32 = 450.0;
+var g_victory: bool = false;
 var g_world_time: f32 = 0.0;
+var g_spark_cd: f32 = 0.6;
+var g_rng: u32 = 0x1D4F_D003;
+var g_using_real_assets: bool = false;
+var g_has_proc_map: bool = false;
+var g_cur_area: u32 = 0;
+var g_feet_y: f32 = 0.0;
+var g_vel_y: f32 = 0.0;
+
+// Zero-copy real id Tech 4 .proc/.map binary structures (loaded directly from WBWA RAM 0x2300_0000!)
+const MapArea = extern struct {
+    min_x: f32,
+    min_y: f32,
+    min_z: f32,
+    max_x: f32,
+    max_y: f32,
+    max_z: f32,
+    first_tri: u32,
+    num_tris: u32,
+    pvs_mask: u32,
+    adj_mask: u32,
+};
+const MapVert = extern struct {
+    x: f32,
+    y: f32,
+    z: f32,
+    u: f32,
+    v: f32,
+    nx: i8,
+    ny: i8,
+    nz: i8,
+    pad: u8,
+    lr: u8,
+    lg: u8,
+    lb: u8,
+    la: u8,
+};
+const MapTri = extern struct {
+    v0: u32,
+    v1: u32,
+    v2: u32,
+    tex_id: u8,
+    emissive: u8,
+    spec: u8,
+    flags: u8,
+};
+const MapLight = extern struct {
+    x: f32,
+    y: f32,
+    z: f32,
+    r: f32,
+    g: f32,
+    b: f32,
+    radius: f32,
+};
+const MapSpawn = extern struct {
+    x: f32,
+    y: f32,
+    z: f32,
+    yaw: f32,
+};
+comptime {
+    if (@sizeOf(MapArea) != 40) @compileError("MapArea size");
+    if (@sizeOf(MapVert) != 28) @compileError("MapVert size");
+    if (@sizeOf(MapTri) != 16) @compileError("MapTri size");
+    if (@sizeOf(MapLight) != 28) @compileError("MapLight size");
+    if (@sizeOf(MapSpawn) != 16) @compileError("MapSpawn size");
+}
+
+var g_map_areas: []align(1) const MapArea = &.{};
+var g_map_verts: []align(1) const MapVert = &.{};
+var g_map_tris: []align(1) const MapTri = &.{};
+var g_map_lights: []align(1) const MapLight = &.{};
+var g_map_spawns: []align(1) const MapSpawn = &.{};
+var g_map_spawn_pos: Vec3 = .{ .x = 0, .y = 0, .z = 0 };
+var g_map_spawn_yaw: f32 = 0.0;
+
+inline fn randF() f32 {
+    var x = g_rng;
+    x ^= x << 13;
+    x ^= x >> 17;
+    x ^= x << 5;
+    g_rng = x;
+    return @as(f32, @floatFromInt(x & 0xFFFF)) * (1.0 / 65535.0);
+}
+
+fn spawnSparks(pos: Vec3, col: Rgb, count: usize, speed: f32, size: f32) void {
+    var n: usize = 0;
+    for (&g_particles) |*pt| {
+        if (pt.active) continue;
+        const a = randF() * 6.283185;
+        const sp = (0.35 + randF() * 0.65) * speed;
+        pt.* = .{
+            .active = true,
+            .pos = pos,
+            .vel = .{ .x = @cos(a) * sp, .y = (0.4 + randF() * 1.1) * speed, .z = @sin(a) * sp },
+            .col = col,
+            .life = 0.25 + randF() * 0.45,
+            .size = size,
+        };
+        n += 1;
+        if (n >= count) break;
+    }
+}
+
+// ============================================================================
+// 44.1 kHz Stereo Doom 3 Audio Engine:
+//   - 8-Voice Polyphonic Real Doom 3 PCM Mixer (22.05 kHz -> 44.1 kHz linear interp!)
+//   - Automatic Fallback to Procedural Industrial Horror SFX when doom3.d3p absent
+// ============================================================================
+const MAX_SFX_CLIPS = 10;
+const MAX_VOICES = 8;
+
+const PcmClip = struct {
+    ptr: ?[*]const u8 = null,
+    frames: u32 = 0,
+};
+
+const Voice = struct {
+    active: bool = false,
+    clip_idx: u8 = 0,
+    pos_q16: u32 = 0,
+    gain: f32 = 0.75,
+};
+
+inline fn readS16LE(base: [*]const u8, idx: u32) f32 {
+    const off = @as(usize, idx) * 2;
+    const lo: u16 = base[off];
+    const hi: u16 = base[off + 1];
+    const u: u16 = lo | (hi << 8);
+    const s: i16 = @bitCast(u);
+    return @as(f32, @floatFromInt(s)) * (1.0 / 32768.0);
+}
 
 const SfxState = struct {
+    clips: [MAX_SFX_CLIPS]PcmClip = @splat(.{}),
+    voices: [MAX_VOICES]Voice = @splat(.{}),
+    voice_rr: u8 = 0,
+    amb_pos_q16: u32 = 0,
+    has_real_pcm: bool = false,
     drone_ph0: f32 = 0,
     drone_ph1: f32 = 0,
     shot_env: f32 = 0,
@@ -141,6 +312,13 @@ const SfxState = struct {
     plasma_ph: f32 = 0,
     bfg_env: f32 = 0,
     bfg_ph: f32 = 0,
+    boom_env: f32 = 0,
+    boom_ph: f32 = 0,
+    growl_env: f32 = 0,
+    growl_ph: f32 = 0,
+    chime_env: f32 = 0,
+    chime_ph: f32 = 0,
+    step_env: f32 = 0,
     hit_env: f32 = 0,
     pain_env: f32 = 0,
     lp_noise: f32 = 0,
@@ -159,6 +337,33 @@ const SfxState = struct {
     }
 
     fn trigger(self: *SfxState, kind: u8) void {
+        if (kind < MAX_SFX_CLIPS) {
+            const c = self.clips[kind];
+            if (c.ptr != null and c.frames > 2) {
+                const gain: f32 = switch (kind) {
+                    0 => 0.82, // shotgun
+                    1 => 0.62, // plasma
+                    2 => 0.88, // bfg
+                    3 => 0.55, // hit thud
+                    4 => 0.72, // player pain
+                    5 => 0.92, // barrel explosion
+                    6 => 0.78, // imp death roar
+                    7 => 0.65, // pickup
+                    8 => 0.24, // metal footstep
+                    else => 0.50,
+                };
+                var slot: usize = self.voice_rr;
+                for (&self.voices, 0..) |*v, i| {
+                    if (!v.active) {
+                        slot = i;
+                        break;
+                    }
+                }
+                self.voice_rr = @intCast((slot + 1) % MAX_VOICES);
+                self.voices[slot] = .{ .active = true, .clip_idx = kind, .pos_q16 = 0, .gain = gain };
+                return;
+            }
+        }
         switch (kind) {
             0 => {
                 self.shot_env = 1.0;
@@ -173,7 +378,20 @@ const SfxState = struct {
                 self.bfg_ph = 0;
             },
             3 => self.hit_env = 0.85,
-            4 => self.pain_env = 0.80,
+            4 => self.pain_env = 0.85,
+            5 => {
+                self.boom_env = 1.0;
+                self.boom_ph = 0;
+            },
+            6 => {
+                self.growl_env = 1.0;
+                self.growl_ph = 0;
+            },
+            7 => {
+                self.chime_env = 0.90;
+                self.chime_ph = 0;
+            },
+            8 => self.step_env = 0.35,
             else => {},
         }
     }
@@ -188,43 +406,107 @@ const SfxState = struct {
         while (buffered < target_frames) {
             const want_frames: u32 = @min(target_frames - buffered, 1024);
             for (0..want_frames) |i| {
-                self.drone_ph0 += 55.0 * 6.283185 * inv_sr;
-                if (self.drone_ph0 > 6.283185) self.drone_ph0 -= 6.283185;
-                self.drone_ph1 += 110.0 * 6.283185 * inv_sr;
-                if (self.drone_ph1 > 6.283185) self.drone_ph1 -= 6.283185;
-                var mix: f32 = (@sin(self.drone_ph0) * 0.055 + @sin(self.drone_ph1) * 0.018);
+                var mix: f32 = 0.0;
 
-                if (self.shot_env > 0.002) {
-                    const freq = 35.0 + self.shot_env * 85.0;
-                    self.shot_ph += freq * 6.283185 * inv_sr;
-                    const body = @sin(self.shot_ph) * 0.55 + self.nextNoise() * 0.55;
-                    mix += body * self.shot_env * 0.65;
-                    self.shot_env *= 0.99945;
-                }
-                if (self.plasma_env > 0.002) {
-                    const freq = 240.0 + self.plasma_env * 920.0;
-                    self.plasma_ph += freq * 6.283185 * inv_sr;
-                    const wave = @sin(self.plasma_ph + @sin(self.plasma_ph * 2.0) * 0.9);
-                    mix += wave * self.plasma_env * 0.36;
-                    self.plasma_env *= 0.99915;
-                }
-                if (self.bfg_env > 0.002) {
-                    const freq = 48.0 + self.bfg_env * 130.0;
-                    self.bfg_ph += freq * 6.283185 * inv_sr;
-                    const wave = @sin(self.bfg_ph) * 0.6 + @sin(self.bfg_ph * 3.0) * 0.30;
-                    mix += wave * self.bfg_env * 0.60;
-                    self.bfg_env *= 0.99972;
-                }
-                if (self.hit_env > 0.003) {
-                    mix += (self.nextNoise() * 0.4 + @sin(self.drone_ph1 * 2.5) * 0.35) * self.hit_env * 0.35;
-                    self.hit_env *= 0.9986;
-                }
-                if (self.pain_env > 0.003) {
-                    mix += @sin(self.drone_ph0 * 1.4) * self.pain_env * 0.45;
-                    self.pain_env *= 0.9992;
+                if (self.has_real_pcm) {
+                    // Authentic Doom 3 looping ambient soundscape (slot 9: loop_flames_01.ogg)
+                    const amb = self.clips[9];
+                    if (amb.ptr) |ap| {
+                        if (amb.frames > 2) {
+                            const idx = self.amb_pos_q16 >> 16;
+                            const nxt = if (idx + 1 < amb.frames) idx + 1 else 0;
+                            const frac = @as(f32, @floatFromInt(self.amb_pos_q16 & 0xFFFF)) * (1.0 / 65536.0);
+                            const s0 = readS16LE(ap, idx);
+                            const s1 = readS16LE(ap, nxt);
+                            mix += (s0 + (s1 - s0) * frac) * 0.16;
+                            self.amb_pos_q16 +%= 32768; // 22050 Hz -> 44100 Hz
+                            if ((self.amb_pos_q16 >> 16) >= amb.frames) self.amb_pos_q16 = 0;
+                        }
+                    }
+                    // 8-Voice Polyphonic Real Doom 3 SFX Mixer
+                    for (&self.voices) |*v| {
+                        if (!v.active) continue;
+                        const c = self.clips[v.clip_idx];
+                        const p = c.ptr orelse {
+                            v.active = false;
+                            continue;
+                        };
+                        const idx = v.pos_q16 >> 16;
+                        if (idx + 1 >= c.frames) {
+                            v.active = false;
+                            continue;
+                        }
+                        const frac = @as(f32, @floatFromInt(v.pos_q16 & 0xFFFF)) * (1.0 / 65536.0);
+                        const s0 = readS16LE(p, idx);
+                        const s1 = readS16LE(p, idx + 1);
+                        mix += (s0 + (s1 - s0) * frac) * v.gain;
+                        v.pos_q16 += 32768;
+                    }
+                } else {
+                    self.drone_ph0 += 55.0 * 6.283185 * inv_sr;
+                    if (self.drone_ph0 > 6.283185) self.drone_ph0 -= 6.283185;
+                    self.drone_ph1 += 110.0 * 6.283185 * inv_sr;
+                    if (self.drone_ph1 > 6.283185) self.drone_ph1 -= 6.283185;
+                    mix = (@sin(self.drone_ph0) * 0.052 + @sin(self.drone_ph1) * 0.016);
+
+                    if (self.shot_env > 0.002) {
+                        const freq = 34.0 + self.shot_env * 92.0;
+                        self.shot_ph += freq * 6.283185 * inv_sr;
+                        const body = @sin(self.shot_ph) * 0.58 + self.nextNoise() * 0.62;
+                        mix += body * self.shot_env * 0.68;
+                        self.shot_env *= 0.99945;
+                    }
+                    if (self.plasma_env > 0.002) {
+                        const freq = 240.0 + self.plasma_env * 940.0;
+                        self.plasma_ph += freq * 6.283185 * inv_sr;
+                        const wave = @sin(self.plasma_ph + @sin(self.plasma_ph * 2.0) * 0.9);
+                        mix += wave * self.plasma_env * 0.36;
+                        self.plasma_env *= 0.99915;
+                    }
+                    if (self.bfg_env > 0.002) {
+                        const freq = 46.0 + self.bfg_env * 135.0;
+                        self.bfg_ph += freq * 6.283185 * inv_sr;
+                        const wave = @sin(self.bfg_ph) * 0.6 + @sin(self.bfg_ph * 3.0) * 0.32;
+                        mix += wave * self.bfg_env * 0.62;
+                        self.bfg_env *= 0.99972;
+                    }
+                    if (self.boom_env > 0.002) {
+                        const freq = 26.0 + self.boom_env * 58.0;
+                        self.boom_ph += freq * 6.283185 * inv_sr;
+                        const blast = @sin(self.boom_ph) * 0.68 + self.nextNoise() * 0.72;
+                        mix += blast * self.boom_env * 0.78;
+                        self.boom_env *= 0.99978;
+                    }
+                    if (self.growl_env > 0.002) {
+                        const freq = 62.0 + self.growl_env * 68.0;
+                        self.growl_ph += freq * 6.283185 * inv_sr;
+                        const roar = @sin(self.growl_ph + @sin(self.growl_ph * 1.5) * 1.4);
+                        mix += roar * self.growl_env * 0.42;
+                        self.growl_env *= 0.99958;
+                    }
+                    if (self.chime_env > 0.002) {
+                        const freq = 520.0 + (1.0 - self.chime_env) * 440.0;
+                        self.chime_ph += freq * 6.283185 * inv_sr;
+                        mix += @sin(self.chime_ph) * self.chime_env * 0.28;
+                        self.chime_env *= 0.9994;
+                    }
+                    if (self.step_env > 0.003) {
+                        mix += (self.nextNoise() * 0.45 + @sin(self.drone_ph0 * 1.6) * 0.35) * self.step_env * 0.28;
+                        self.step_env *= 0.9965;
+                    }
+                    if (self.hit_env > 0.003) {
+                        mix += (self.nextNoise() * 0.4 + @sin(self.drone_ph1 * 2.5) * 0.35) * self.hit_env * 0.35;
+                        self.hit_env *= 0.9986;
+                    }
+                    if (self.pain_env > 0.003) {
+                        mix += @sin(self.drone_ph0 * 1.4) * self.pain_env * 0.45;
+                        self.pain_env *= 0.9992;
+                    }
                 }
 
-                const clamped = std.math.clamp(mix, -0.88, 0.88);
+                // Soft limiter so polyphonic shotgun + barrel explosion NEVER clips!
+                const soft = mix / (1.0 + @abs(mix) * 0.35);
+                const clamped = std.math.clamp(soft, -0.88, 0.88);
                 const s16: i16 = @intFromFloat(clamped * 26000.0);
                 buf[i * 2 + 0] = s16;
                 buf[i * 2 + 1] = s16;
@@ -237,6 +519,9 @@ const SfxState = struct {
 };
 var g_sfx: SfxState = .{};
 
+// ============================================================================
+// Mars Base -> Hell Breach World Architecture
+// ============================================================================
 fn addQuadTex(p0: Vec3, p1: Vec3, p2: Vec3, p3: Vec3, n: Vec3, col: Rgb, spec: f32, emissive: f32, tid: TexId) void {
     if (g_num_quads >= MAX_QUADS) return;
     g_quads[g_num_quads] = .{
@@ -342,8 +627,11 @@ fn buildMarsHellWorld() void {
     addQuadTex(.{ .x = -1.1, .y = 4.35, .z = 6.2 }, .{ .x = 1.1, .y = 4.35, .z = 6.2 }, .{ .x = 1.1, .y = 4.35, .z = 8.0 }, .{ .x = -1.1, .y = 4.35, .z = 8.0 }, .{ .x = 0, .y = -1, .z = 0 }, .{ .r = 1.0, .g = 1.0, .b = 1.0 }, 0.0, 0.95, .light_grille);
     addQuadTex(.{ .x = -0.35, .y = 4.35, .z = 12.0 }, .{ .x = 0.35, .y = 4.35, .z = 12.0 }, .{ .x = 0.35, .y = 4.35, .z = 12.7 }, .{ .x = -0.35, .y = 4.35, .z = 12.7 }, .{ .x = 0, .y = -1, .z = 0 }, .{ .r = 1.0, .g = 0.14, .b = 0.08 }, 0.0, 1.0, .white_emissive);
 
-    // SECTOR 1: Main Security Hall
+    // SECTOR 1: Main Security Hall + Giant Panoramic Mars Surface Observation Window!
     addRoomShellTex(-8.0, 8.0, 0.0, 5.2, 16.0, 32.0, steel_w, steel_f, steel_c, true, true, false, false, .uac_wall, .floor_grate, .tech_ceil);
+    // Iconic Doom 3 Mars City Reinforced Viewport Window overlooking Blood-Red Martian Canyons & Phobos!
+    addBoxTex(-8.0, 1.05, 19.6, -7.84, 4.25, 29.4, .{ .r = 0.20, .g = 0.24, .b = 0.30 }, 0.7, 0.0, false, .hazard_rib);
+    addQuadTex(.{ .x = -7.80, .y = 1.25, .z = 20.0 }, .{ .x = -7.80, .y = 1.25, .z = 29.0 }, .{ .x = -7.80, .y = 4.05, .z = 29.0 }, .{ .x = -7.80, .y = 4.05, .z = 20.0 }, .{ .x = 1, .y = 0, .z = 0 }, .{ .r = 1.0, .g = 1.0, .b = 1.0 }, 0.0, 0.96, .mars_vista);
     addBoxTex(-8.0, 0.0, 15.6, -4.0, 5.2, 16.2, rib_c, 0.7, 0.0, true, .hazard_rib);
     addBoxTex(4.0, 0.0, 15.6, 8.0, 5.2, 16.2, rib_c, 0.7, 0.0, true, .hazard_rib);
     addBoxTex(-5.2, 0.0, 20.0, -3.6, 5.2, 21.6, rib_c, 0.8, 0.0, true, .hazard_rib);
@@ -370,7 +658,7 @@ fn buildMarsHellWorld() void {
     addBoxTex(4.0, 0.0, 49.6, 10.0, 6.4, 50.4, hell_w, 0.4, 0.0, true, .hell_stone);
     addRibArch(54.0, 4.0, 4.5, hell_w);
 
-    // SECTOR 4: The Hell Breach Sanctum
+    // SECTOR 4: The Hell Breach Sanctum (Boss Arena!)
     addRoomShellTex(-10.0, 10.0, 0.0, 7.0, 58.0, 76.0, hell_w, hell_f, hell_f, true, false, false, false, .hell_stone, .hell_stone, .hell_stone);
     addBoxTex(-10.0, 0.0, 57.6, -4.0, 7.0, 58.4, hell_w, 0.4, 0.0, true, .hell_stone);
     addBoxTex(4.0, 0.0, 57.6, 10.0, 7.0, 58.4, hell_w, 0.4, 0.0, true, .hell_stone);
@@ -390,39 +678,108 @@ fn buildMarsHellWorld() void {
 
 fn resetGameplay() void {
     g_px = 0.0;
+    g_feet_y = 0.0;
+    g_vel_y = 0.0;
     g_py = 1.65;
     g_pz = 2.5;
     g_yaw = 0.0;
     g_pitch = 0.0;
     g_hp = 100.0;
     g_ammo_shells = 32;
-    g_ammo_cells = 140;
+    g_ammo_cells = 160;
     g_weapon = 1;
     g_flashlight_on = true;
     g_fire_cd = 0;
     g_recoil = 0;
     g_muzzle_t = 0;
     g_damage_flash = 0;
+    g_pickup_flash = 0;
     g_hit_marker_t = 0;
+    g_target_locked = false;
+    g_boom_t = 0;
+    g_shake_t = 0;
     g_kills = 0;
+    g_victory = false;
+    g_boss_alive = true;
+    g_boss_hp = 450.0;
+    g_boss_max_hp = 450.0;
     g_world_time = 0;
 
     for (&g_projs) |*p| p.active = false;
+    for (&g_particles) |*pt| pt.active = false;
     for (&g_enemies) |*e| e.alive = false;
+    for (&g_barrels) |*b| b.active = false;
+    for (&g_pickups) |*pk| pk.active = false;
+
+    if (g_has_proc_map and g_map_areas.len > 0) {
+        g_px = g_map_spawn_pos.x;
+        g_feet_y = g_map_spawn_pos.y;
+        g_pz = g_map_spawn_pos.z;
+        g_yaw = g_map_spawn_yaw;
+        g_cur_area = findAreaAt(g_px, g_feet_y + 0.8, g_pz);
+        if (findFloorY(g_cur_area, g_px, g_feet_y + 0.8, g_pz)) |fy| g_feet_y = fy;
+        g_py = g_feet_y + 1.55;
+
+        // Populate authentic Doom 3 arena spawns with demons, explosive barrels & pickups!
+        // Skip spawning right on top of the player (<5.5m) so you enter with a crisp dramatic sightline!
+        const sp_n = @min(g_map_spawns.len, MAX_ENEMIES);
+        var spawned: u32 = 0;
+        for (0..sp_n) |i| {
+            const sp = g_map_spawns[i];
+            const dpx = sp.x - g_px;
+            const dpz = sp.z - g_pz;
+            if (dpx * dpx + dpz * dpz < 5.5 * 5.5) continue;
+            const ea = findAreaAt(sp.x, sp.y + 0.8, sp.z);
+            const ey = findFloorY(ea, sp.x, sp.y + 0.8, sp.z) orelse sp.y;
+            const kind: EnemyKind = if (i + 1 == sp_n) .hellknight else switch (spawned % 4) {
+                0 => .imp,
+                1 => .trooper,
+                2 => .pinky,
+                else => .imp,
+            };
+            const hp: f32 = switch (kind) {
+                .trooper => 65,
+                .imp => 90,
+                .pinky => 125,
+                .hellknight => 450,
+            };
+            g_enemies[spawned] = .{
+                .alive = true,
+                .kind = kind,
+                .pos = .{ .x = sp.x, .y = ey, .z = sp.z },
+                .yaw = sp.yaw,
+                .hp = hp,
+                .max_hp = hp,
+                .attack_cd = 1.6 + @as(f32, @floatFromInt(spawned % 4)) * 0.4,
+                .strafe_dir = if ((spawned & 1) == 0) 1.0 else -1.0,
+            };
+            if (spawned < 8) {
+                g_barrels[spawned] = .{ .active = true, .pos = .{ .x = sp.x + 1.1, .y = ey, .z = sp.z - 0.8 }, .hp = 20.0 };
+            }
+            if (spawned < 6) {
+                g_pickups[spawned] = .{ .active = true, .kind = @intCast(spawned % 3), .pos = .{ .x = sp.x - 1.1, .y = ey, .z = sp.z + 0.8 } };
+            }
+            spawned += 1;
+        }
+        g_total_enemies = spawned;
+        return;
+    }
 
     const spawns = [_]struct { k: EnemyKind, x: f32, z: f32, hp: f32 }{
         .{ .k = .trooper, .x = -1.6, .z = 12.5, .hp = 55 },
-        .{ .k = .imp, .x = 2.2, .z = 19.5, .hp = 85 },
-        .{ .k = .trooper, .x = -2.4, .z = 25.0, .hp = 55 },
-        .{ .k = .imp, .x = 5.8, .z = 24.0, .hp = 85 },
+        .{ .k = .imp, .x = 2.0, .z = 14.2, .hp = 80 },
+        .{ .k = .trooper, .x = -2.4, .z = 24.5, .hp = 60 },
+        .{ .k = .pinky, .x = 2.6, .z = 22.0, .hp = 110 },
+        .{ .k = .imp, .x = 5.8, .z = 26.0, .hp = 85 },
         .{ .k = .imp, .x = -5.8, .z = 29.5, .hp = 85 },
-        .{ .k = .imp, .x = -4.2, .z = 36.5, .hp = 95 },
+        .{ .k = .pinky, .x = -3.8, .z = 36.5, .hp = 125 },
         .{ .k = .imp, .x = 4.5, .z = 44.5, .hp = 95 },
-        .{ .k = .trooper, .x = 0.0, .z = 47.5, .hp = 65 },
+        .{ .k = .trooper, .x = 0.0, .z = 47.5, .hp = 70 },
         .{ .k = .imp, .x = -4.5, .z = 62.0, .hp = 100 },
         .{ .k = .imp, .x = 4.5, .z = 62.0, .hp = 100 },
-        .{ .k = .hellknight, .x = 0.0, .z = 69.5, .hp = 420 },
+        .{ .k = .hellknight, .x = 0.0, .z = 69.5, .hp = 450 },
     };
+    g_total_enemies = spawns.len;
     for (spawns, 0..) |sp, i| {
         g_enemies[i] = .{
             .alive = true,
@@ -432,15 +789,85 @@ fn resetGameplay() void {
             .hp = sp.hp,
             .max_hp = sp.hp,
             .attack_cd = 1.2 + @as(f32, @floatFromInt(i % 4)) * 0.4,
+            .strafe_dir = if ((i & 1) == 0) 1.0 else -1.0,
         };
     }
 
-    for (&g_pickups) |*pk| pk.active = false;
-    g_pickups[0] = .{ .active = true, .kind = 0, .pos = .{ .x = -6.5, .y = 0.5, .z = 18.0 } };
-    g_pickups[1] = .{ .active = true, .kind = 1, .pos = .{ .x = 6.5, .y = 0.5, .z = 18.0 } };
-    g_pickups[2] = .{ .active = true, .kind = 0, .pos = .{ .x = -8.2, .y = 0.5, .z = 41.0 } };
-    g_pickups[3] = .{ .active = true, .kind = 2, .pos = .{ .x = 8.2, .y = 0.5, .z = 41.0 } };
-    g_pickups[4] = .{ .active = true, .kind = 0, .pos = .{ .x = -8.0, .y = 0.5, .z = 61.0 } };
+    // 8 Tactical Explosive Red UAC Fuel Barrels!
+    const b_pos = [_][2]f32{
+        .{ 2.4, 11.8 },
+        .{ -2.5, 19.2 },
+        .{ 4.2, 24.5 },
+        .{ -4.4, 35.0 },
+        .{ 4.4, 42.5 },
+        .{ -2.2, 53.5 },
+        .{ -4.2, 64.5 },
+        .{ 4.2, 64.5 },
+    };
+    for (b_pos, 0..) |bp, i| {
+        g_barrels[i] = .{ .active = true, .pos = .{ .x = bp[0], .y = 0.0, .z = bp[1] }, .hp = 20.0 };
+    }
+
+    g_pickups[0] = .{ .active = true, .kind = 0, .pos = .{ .x = -6.5, .y = 0.0, .z = 18.0 } };
+    g_pickups[1] = .{ .active = true, .kind = 1, .pos = .{ .x = 6.5, .y = 0.0, .z = 18.0 } };
+    g_pickups[2] = .{ .active = true, .kind = 0, .pos = .{ .x = -8.2, .y = 0.0, .z = 41.0 } };
+    g_pickups[3] = .{ .active = true, .kind = 2, .pos = .{ .x = 8.2, .y = 0.0, .z = 41.0 } };
+    g_pickups[4] = .{ .active = true, .kind = 0, .pos = .{ .x = -8.0, .y = 0.0, .z = 61.0 } };
+    g_pickups[5] = .{ .active = true, .kind = 1, .pos = .{ .x = 8.0, .y = 0.0, .z = 61.0 } };
+}
+
+fn detonateBarrel(idx: usize) void {
+    if (!g_barrels[idx].active) return;
+    const pos = g_barrels[idx].pos;
+    g_barrels[idx].active = false;
+    g_boom_t = 0.45;
+    g_boom_pos = .{ .x = pos.x, .y = 1.2, .z = pos.z };
+    g_shake_t = 0.42;
+    g_sfx.trigger(5);
+    spawnSparks(.{ .x = pos.x, .y = 0.9, .z = pos.z }, .{ .r = 1.0, .g = 0.55, .b = 0.12 }, 18, 7.5, 0.14);
+
+    // Massive 140 HP splash damage to all nearby enemies & chain-detonate adjacent barrels!
+    for (&g_enemies) |*e| {
+        if (!e.alive) continue;
+        const dx = e.pos.x - pos.x;
+        const dz = e.pos.z - pos.z;
+        const d2 = dx * dx + dz * dz;
+        if (d2 < 36.0) {
+            const falloff = 1.0 - @sqrt(d2) * (1.0 / 6.0);
+            damageEnemy(e, 145.0 * falloff);
+        }
+    }
+    for (&g_barrels, 0..) |*ob, j| {
+        if (j == idx or !ob.active) continue;
+        const dx = ob.pos.x - pos.x;
+        const dz = ob.pos.z - pos.z;
+        if (dx * dx + dz * dz < 18.0) detonateBarrel(j);
+    }
+}
+
+fn damageEnemy(e: *Enemy, dmg: f32) void {
+    if (!e.alive) return;
+    e.hp -= dmg;
+    e.hit_flash = 1.0;
+    g_hit_marker_t = 0.18;
+    spawnSparks(.{ .x = e.pos.x, .y = 1.25, .z = e.pos.z }, .{ .r = 1.0, .g = 0.35, .b = 0.12 }, 5, 4.2, 0.07);
+    if (e.hp <= 0.0) {
+        e.alive = false;
+        g_kills += 1;
+        g_sfx.trigger(6);
+        spawnSparks(.{ .x = e.pos.x, .y = 1.1, .z = e.pos.z }, .{ .r = 1.0, .g = 0.42, .b = 0.08 }, 12, 5.5, 0.10);
+        if (e.kind == .hellknight) {
+            g_boss_alive = false;
+            g_boss_hp = 0;
+            g_victory = true;
+            g_boom_t = 0.65;
+            g_boom_pos = .{ .x = e.pos.x, .y = 2.0, .z = e.pos.z };
+            g_shake_t = 0.55;
+            g_sfx.trigger(5);
+        }
+    } else {
+        g_sfx.trigger(3);
+    }
 }
 
 const CamCtx = struct {
@@ -466,10 +893,14 @@ const TlSnap = struct {
     cam: CamCtx = undefined,
     lights: [MAX_LIGHTS]DynLight = undefined,
     num_lights: usize = 0,
+    cur_area: u32 = 0,
     enemies: [MAX_ENEMIES]Enemy = undefined,
+    barrels: [MAX_BARRELS]Barrel = undefined,
+    particles: [MAX_PARTICLES]Particle = undefined,
     projs: [MAX_PROJS]Projectile = undefined,
     pickups: [MAX_PICKUPS]Pickup = undefined,
     weapon: u8 = 1,
+    ammo_frac: f32 = 1.0,
     walk_bob: f32 = 0,
     recoil: f32 = 0,
     muzzle_t: f32 = 0,
@@ -484,9 +915,10 @@ inline fn worldToView(cam: *const CamCtx, p: Vec3) Vec3 {
 
 inline fn shadeVertex(cam: *const CamCtx, lights: []const DynLight, p: Vec3, n: Vec3, col: Rgb, spec_k: f32, emissive: f32) Rgb {
     if (emissive >= 0.90) return .{ .r = col.r, .g = col.g, .b = col.b };
-    var lr: f32 = 0.015 + emissive;
-    var lg: f32 = 0.018 + emissive;
-    var lb: f32 = 0.025 + emissive;
+    const base_amb: f32 = if (g_has_proc_map) 0.22 else 0.015;
+    var lr: f32 = base_amb + emissive;
+    var lg: f32 = base_amb * 1.05 + emissive;
+    var lb: f32 = base_amb * 1.18 + emissive;
 
     const to_cam = cam.pos.sub(p);
     const cam_d2 = @max(to_cam.lenSq(), 0.001);
@@ -586,7 +1018,7 @@ inline fn lerpLitVert(a: LitVert, b: LitVert, t: f32) LitVert {
     };
 }
 
-fn clipPolyPlane(in_pts: []const LitVert, out_pts: *[8]LitVert, comptime plane: u8, k: f32) usize {
+fn clipPolyPlane(in_pts: []const LitVert, out_pts: *[10]LitVert, comptime plane: u8, k: f32) usize {
     if (in_pts.len < 3) return 0;
     var out_n: usize = 0;
     const z_near: f32 = 0.35;
@@ -596,23 +1028,27 @@ fn clipPolyPlane(in_pts: []const LitVert, out_pts: *[8]LitVert, comptime plane: 
         const da: f32 = switch (plane) {
             0 => a.v.z - z_near,
             1 => a.v.x + a.v.z * k,
-            else => -a.v.x + a.v.z * k,
+            2 => -a.v.x + a.v.z * k,
+            3 => a.v.y + a.v.z * k,
+            else => -a.v.y + a.v.z * k,
         };
         const db: f32 = switch (plane) {
             0 => b.v.z - z_near,
             1 => b.v.x + b.v.z * k,
-            else => -b.v.x + b.v.z * k,
+            2 => -b.v.x + b.v.z * k,
+            3 => b.v.y + b.v.z * k,
+            else => -b.v.y + b.v.z * k,
         };
         if (da >= 0.0) {
-            if (out_n < 8) {
+            if (out_n < 10) {
                 out_pts[out_n] = a;
                 out_n += 1;
             }
-            if (db < 0.0 and out_n < 8) {
+            if (db < 0.0 and out_n < 10) {
                 out_pts[out_n] = lerpLitVert(a, b, da / (da - db));
                 out_n += 1;
             }
-        } else if (db >= 0.0 and out_n < 8) {
+        } else if (db >= 0.0 and out_n < 10) {
             out_pts[out_n] = lerpLitVert(a, b, da / (da - db));
             out_n += 1;
         }
@@ -622,29 +1058,249 @@ fn clipPolyPlane(in_pts: []const LitVert, out_pts: *[8]LitVert, comptime plane: 
 
 fn emitClippedTri(cam: *CamCtx, v0: LitVert, v1: LitVert, v2: LitVert) void {
     const z_near: f32 = 0.35;
-    const k: f32 = 1.07;
+    const kx: f32 = 1.07;
+    const ky: f32 = 0.64;
     if (v0.v.z >= z_near and v1.v.z >= z_near and v2.v.z >= z_near and
-        @abs(v0.v.x) <= v0.v.z * k and @abs(v1.v.x) <= v1.v.z * k and @abs(v2.v.x) <= v2.v.z * k)
+        @abs(v0.v.x) <= v0.v.z * kx and @abs(v1.v.x) <= v1.v.z * kx and @abs(v2.v.x) <= v2.v.z * kx and
+        @abs(v0.v.y) <= v0.v.z * ky and @abs(v1.v.y) <= v1.v.z * ky and @abs(v2.v.y) <= v2.v.z * ky)
     {
         emitProjectedTri(cam, v0, v1, v2);
         return;
     }
     if ((v0.v.z < z_near and v1.v.z < z_near and v2.v.z < z_near) or
-        (v0.v.x < -v0.v.z * k and v1.v.x < -v1.v.z * k and v2.v.x < -v2.v.z * k) or
-        (v0.v.x > v0.v.z * k and v1.v.x > v1.v.z * k and v2.v.x > v2.v.z * k)) return;
+        (v0.v.x < -v0.v.z * kx and v1.v.x < -v1.v.z * kx and v2.v.x < -v2.v.z * kx) or
+        (v0.v.x > v0.v.z * kx and v1.v.x > v1.v.z * kx and v2.v.x > v2.v.z * kx) or
+        (v0.v.y < -v0.v.z * ky and v1.v.y < -v1.v.z * ky and v2.v.y < -v2.v.z * ky) or
+        (v0.v.y > v0.v.z * ky and v1.v.y > v1.v.z * ky and v2.v.y > v2.v.z * ky)) return;
 
     const p0 = [3]LitVert{ v0, v1, v2 };
-    var p1: [8]LitVert = undefined;
-    var p2: [8]LitVert = undefined;
-    var p3: [8]LitVert = undefined;
-    const n1 = clipPolyPlane(&p0, &p1, 0, k);
+    var p1: [10]LitVert = undefined;
+    var p2: [10]LitVert = undefined;
+    var p3: [10]LitVert = undefined;
+    var p4: [10]LitVert = undefined;
+    var p5: [10]LitVert = undefined;
+    const n1 = clipPolyPlane(&p0, &p1, 0, kx);
     if (n1 < 3) return;
-    const n2 = clipPolyPlane(p1[0..n1], &p2, 1, k);
+    const n2 = clipPolyPlane(p1[0..n1], &p2, 1, kx);
     if (n2 < 3) return;
-    const n3 = clipPolyPlane(p2[0..n2], &p3, 2, k);
+    const n3 = clipPolyPlane(p2[0..n2], &p3, 2, kx);
     if (n3 < 3) return;
+    const n4 = clipPolyPlane(p3[0..n3], &p4, 3, ky);
+    if (n4 < 3) return;
+    const n5 = clipPolyPlane(p4[0..n4], &p5, 4, ky);
+    if (n5 < 3) return;
     var i: usize = 1;
-    while (i + 1 < n3) : (i += 1) emitProjectedTri(cam, p3[0], p3[i], p3[i + 1]);
+    while (i + 1 < n5) : (i += 1) emitProjectedTri(cam, p5[0], p5[i], p5[i + 1]);
+}
+
+fn findAreaAt(x: f32, y: f32, z: f32) u32 {
+    if (g_map_areas.len == 0) return 0;
+    var best: u32 = g_cur_area;
+    var best_vol: f32 = 1e30;
+    var found = false;
+    for (g_map_areas, 0..) |a, i| {
+        if (a.num_tris == 0) continue;
+        if (x >= a.min_x and x <= a.max_x and y >= a.min_y and y <= a.max_y and z >= a.min_z and z <= a.max_z) {
+            const vol = (a.max_x - a.min_x) * (a.max_y - a.min_y) * (a.max_z - a.min_z);
+            if (!found or vol < best_vol) {
+                found = true;
+                best_vol = vol;
+                best = @intCast(i);
+            }
+        }
+    }
+    if (found) return best;
+    var best_d2: f32 = 1e30;
+    for (g_map_areas, 0..) |a, i| {
+        if (a.num_tris == 0) continue;
+        const cx = std.math.clamp(x, a.min_x, a.max_x);
+        const cy = std.math.clamp(y, a.min_y, a.max_y);
+        const cz = std.math.clamp(z, a.min_z, a.max_z);
+        const d2 = (x - cx) * (x - cx) + (y - cy) * (y - cy) + (z - cz) * (z - cz);
+        if (d2 < best_d2) {
+            best_d2 = d2;
+            best = @intCast(i);
+        }
+    }
+    return best;
+}
+
+fn findFloorY(area_idx: u32, x: f32, max_y: f32, z: f32) ?f32 {
+    if (g_map_areas.len == 0) return null;
+    const mask = g_map_areas[@min(area_idx, @as(u32, @intCast(g_map_areas.len - 1)))].adj_mask;
+    var best_y: f32 = -1e9;
+    var hit = false;
+    for (g_map_areas, 0..) |a, ai| {
+        if ((mask & (@as(u32, 1) << @intCast(ai))) == 0) continue;
+        if (x < a.min_x - 0.5 or x > a.max_x + 0.5 or z < a.min_z - 0.5 or z > a.max_z + 0.5) continue;
+        const tris = g_map_tris[a.first_tri .. a.first_tri + a.num_tris];
+        for (tris) |tr| {
+            if ((tr.flags & 1) == 0) continue; // floor triangles only
+            const v0 = g_map_verts[tr.v0];
+            const v1 = g_map_verts[tr.v1];
+            const v2 = g_map_verts[tr.v2];
+            const d00 = (v1.x - v0.x) * (v2.z - v0.z) - (v1.z - v0.z) * (v2.x - v0.x);
+            if (@abs(d00) < 1e-5) continue;
+            const inv = 1.0 / d00;
+            const u = ((x - v0.x) * (v2.z - v0.z) - (z - v0.z) * (v2.x - v0.x)) * inv;
+            const v = ((v1.x - v0.x) * (z - v0.z) - (v1.z - v0.z) * (x - v0.x)) * inv;
+            if (u >= -0.02 and v >= -0.02 and (u + v) <= 1.02) {
+                const y = v0.y + u * (v1.y - v0.y) + v * (v2.y - v0.y);
+                if (y <= max_y and y > best_y) {
+                    best_y = y;
+                    hit = true;
+                }
+            }
+        }
+    }
+    return if (hit) best_y else null;
+}
+
+fn canStandProc(area_idx: u32, x: f32, feet_y: f32, z: f32) bool {
+    if (g_map_areas.len == 0) return true;
+    const mask = g_map_areas[@min(area_idx, @as(u32, @intCast(g_map_areas.len - 1)))].adj_mask;
+    const rad: f32 = 0.38;
+    const y_lo = feet_y + 0.42;
+    const y_hi = feet_y + 1.55;
+    for (g_map_areas, 0..) |a, ai| {
+        if ((mask & (@as(u32, 1) << @intCast(ai))) == 0) continue;
+        if (x < a.min_x - 1.0 or x > a.max_x + 1.0 or z < a.min_z - 1.0 or z > a.max_z + 1.0) continue;
+        const tris = g_map_tris[a.first_tri .. a.first_tri + a.num_tris];
+        for (tris) |tr| {
+            if ((tr.flags & 2) == 0) continue; // wall triangles only
+            const v0 = g_map_verts[tr.v0];
+            const v1 = g_map_verts[tr.v1];
+            const v2 = g_map_verts[tr.v2];
+            const t_miny = @min(v0.y, @min(v1.y, v2.y));
+            const t_maxy = @max(v0.y, @max(v1.y, v2.y));
+            if (t_maxy < y_lo or t_miny > y_hi) continue;
+            const t_minx = @min(v0.x, @min(v1.x, v2.x)) - rad;
+            const t_maxx = @max(v0.x, @max(v1.x, v2.x)) + rad;
+            const t_minz = @min(v0.z, @min(v1.z, v2.z)) - rad;
+            const t_maxz = @max(v0.z, @max(v1.z, v2.z)) + rad;
+            if (x < t_minx or x > t_maxx or z < t_minz or z > t_maxz) continue;
+            // Distance from (x,z) to wall plane using horizontal normal
+            const nx = @as(f32, @floatFromInt(v0.nx)) * (1.0 / 127.0);
+            const nz = @as(f32, @floatFromInt(v0.nz)) * (1.0 / 127.0);
+            const nlen = @sqrt(nx * nx + nz * nz);
+            if (nlen < 0.2) continue;
+            const dist = ((x - v0.x) * nx + (z - v0.z) * nz) / nlen;
+            if (dist > -0.18 and dist < rad) return false;
+        }
+    }
+    return true;
+}
+
+inline fn shadeProcVertex(cam: *const CamCtx, lights: []const DynLight, p: Vec3, n: Vec3, baked: Rgb, spec_k: f32, emissive: f32) Rgb {
+    if (emissive >= 0.85) return .{ .r = 1.0, .g = 1.0, .b = 1.0 };
+    var lr: f32 = baked.r + emissive;
+    var lg: f32 = baked.g + emissive;
+    var lb: f32 = baked.b + emissive;
+
+    const to_cam = cam.pos.sub(p);
+    const cam_d2 = @max(to_cam.lenSq(), 0.001);
+    const view_dir = to_cam.scale(1.0 / @sqrt(cam_d2));
+
+    for (lights) |*lt| {
+        const dl = lt.pos.sub(p);
+        const dist2 = dl.lenSq();
+        if (dist2 >= lt.radius_sq) continue;
+        const inv_d = 1.0 / @sqrt(@max(dist2, 0.08));
+        const ldir = dl.scale(inv_d);
+        const ndl = n.dot(ldir);
+        if (ndl <= 0.0) continue;
+        var atten = 1.0 - dist2 * lt.inv_radius_sq;
+        atten *= atten;
+        if (lt.is_spot) {
+            const spot_dot = -(ldir.dot(lt.dir));
+            if (spot_dot <= lt.spot_cos_outer) continue;
+            const sf = std.math.clamp((spot_dot - lt.spot_cos_outer) * lt.spot_inv_span, 0.0, 1.0);
+            atten *= sf * sf;
+        }
+        var spec: f32 = 0.0;
+        if (spec_k > 0.05) {
+            const h = ldir.add(view_dir);
+            const h_inv = 1.0 / @sqrt(@max(h.lenSq(), 0.001));
+            const ndh = @max(n.dot(h) * h_inv, 0.0);
+            const s2 = ndh * ndh;
+            const s16 = s2 * s2 * s2 * s2 * s2 * s2 * s2 * s2;
+            spec = s16 * spec_k * atten * 0.95;
+        }
+        const diff = ndl * atten;
+        lr += lt.col.r * (diff + spec);
+        lg += lt.col.g * (diff + spec);
+        lb += lt.col.b * (diff + spec);
+    }
+
+    const fog = std.math.clamp(1.0 - cam_d2 * (1.0 / (78.0 * 78.0)), 0.16, 1.0);
+    const raw_r = lr * fog;
+    const raw_g = lg * fog;
+    const raw_b = lb * fog;
+    return .{
+        .r = (raw_r * 1.35) / (1.0 + raw_r),
+        .g = (raw_g * 1.35) / (1.0 + raw_g),
+        .b = (raw_b * 1.35) / (1.0 + raw_b),
+    };
+}
+
+fn emitProcMap(cam: *CamCtx, lights: []const DynLight, cur_area: u32) void {
+    if (g_map_areas.len == 0) return;
+    const pvs_mask = g_map_areas[@min(cur_area, @as(u32, @intCast(g_map_areas.len - 1)))].pvs_mask;
+    const inv127: f32 = 1.0 / 127.0;
+    const inv128: f32 = 1.0 / 128.0;
+    const inv255: f32 = 1.0 / 255.0;
+
+    for (g_map_areas, 0..) |a, ai| {
+        if (a.num_tris == 0 or (pvs_mask & (@as(u32, 1) << @intCast(ai))) == 0) continue;
+        const ac = Vec3{ .x = (a.min_x + a.max_x) * 0.5, .y = (a.min_y + a.max_y) * 0.5, .z = (a.min_z + a.max_z) * 0.5 };
+        const hx = (a.max_x - a.min_x) * 0.5;
+        const hy = (a.max_y - a.min_y) * 0.5;
+        const hz = (a.max_z - a.min_z) * 0.5;
+        const arad = @sqrt(hx * hx + hy * hy + hz * hz) + 1.0;
+        const arel = ac.sub(cam.pos);
+        const az = arel.dot(cam.fwd);
+        if (az + arad < 0.2 or az - arad > 64.0) continue;
+        const ax = arel.dot(cam.right);
+        if (@abs(ax) > @max(az + arad, 0.0) * 1.25 + arad) continue;
+
+        const tris = g_map_tris[a.first_tri .. a.first_tri + a.num_tris];
+        for (tris) |tr| {
+            if (cam.tri_cnt >= cam.max_tris) return;
+            const mv0 = g_map_verts[tr.v0];
+            const mv1 = g_map_verts[tr.v1];
+            const mv2 = g_map_verts[tr.v2];
+
+            const p0 = Vec3{ .x = mv0.x, .y = mv0.y, .z = mv0.z };
+            const n0 = Vec3{ .x = @as(f32, @floatFromInt(mv0.nx)) * inv127, .y = @as(f32, @floatFromInt(mv0.ny)) * inv127, .z = @as(f32, @floatFromInt(mv0.nz)) * inv127 };
+            if (cam.pos.sub(p0).dot(n0) <= -0.05) continue;
+
+            const vp0 = worldToView(cam, p0);
+            const p1 = Vec3{ .x = mv1.x, .y = mv1.y, .z = mv1.z };
+            const p2 = Vec3{ .x = mv2.x, .y = mv2.y, .z = mv2.z };
+            const vp1 = worldToView(cam, p1);
+            const vp2 = worldToView(cam, p2);
+            if (vp0.z < 0.35 and vp1.z < 0.35 and vp2.z < 0.35) continue;
+            if (vp0.z > 62.0 and vp1.z > 62.0 and vp2.z > 62.0) continue;
+
+            const n1 = Vec3{ .x = @as(f32, @floatFromInt(mv1.nx)) * inv127, .y = @as(f32, @floatFromInt(mv1.ny)) * inv127, .z = @as(f32, @floatFromInt(mv1.nz)) * inv127 };
+            const n2 = Vec3{ .x = @as(f32, @floatFromInt(mv2.nx)) * inv127, .y = @as(f32, @floatFromInt(mv2.ny)) * inv127, .z = @as(f32, @floatFromInt(mv2.nz)) * inv127 };
+            const em = @as(f32, @floatFromInt(tr.emissive)) * inv255;
+            const sp = @as(f32, @floatFromInt(tr.spec)) * inv255;
+
+            const b0: Rgb = .{ .r = @as(f32, @floatFromInt(mv0.lr)) * inv128, .g = @as(f32, @floatFromInt(mv0.lg)) * inv128, .b = @as(f32, @floatFromInt(mv0.lb)) * inv128 };
+            const b1: Rgb = .{ .r = @as(f32, @floatFromInt(mv1.lr)) * inv128, .g = @as(f32, @floatFromInt(mv1.lg)) * inv128, .b = @as(f32, @floatFromInt(mv1.lb)) * inv128 };
+            const b2: Rgb = .{ .r = @as(f32, @floatFromInt(mv2.lr)) * inv128, .g = @as(f32, @floatFromInt(mv2.lg)) * inv128, .b = @as(f32, @floatFromInt(mv2.lb)) * inv128 };
+            const c0 = shadeProcVertex(cam, lights, p0, n0, b0, sp, em);
+            const c1 = shadeProcVertex(cam, lights, p1, n1, b1, sp, em);
+            const c2 = shadeProcVertex(cam, lights, p2, n2, b2, sp, em);
+            emitClippedTri(
+                cam,
+                .{ .v = vp0, .r = c0.r, .g = c0.g, .b = c0.b, .u = mv0.u, .tv = mv0.v },
+                .{ .v = vp1, .r = c1.r, .g = c1.g, .b = c1.b, .u = mv1.u, .tv = mv1.v },
+                .{ .v = vp2, .r = c2.r, .g = c2.g, .b = c2.b, .u = mv2.u, .tv = mv2.v },
+            );
+        }
+    }
 }
 
 fn emitWorldQuad(cam: *CamCtx, lights: []const DynLight, q: *const WorldQuad) void {
@@ -722,10 +1378,16 @@ fn emitViewBoxTex(cam: *CamCtx, vcenter: Vec3, half: Vec3, col: Rgb, tid: TexId)
     const z1 = vcenter.z + half.z;
     const top_c = Rgb{ .r = @min(1.0, col.r * 1.25), .g = @min(1.0, col.g * 1.25), .b = @min(1.0, col.b * 1.25) };
     const side_c = Rgb{ .r = col.r * 0.72, .g = col.g * 0.72, .b = col.b * 0.72 };
+    // Top face
     emitProjectedTri(cam, .{ .v = .{ .x = x0, .y = y1, .z = z0 }, .r = top_c.r, .g = top_c.g, .b = top_c.b, .u = uv.u0, .tv = uv.v1 }, .{ .v = .{ .x = x1, .y = y1, .z = z0 }, .r = top_c.r, .g = top_c.g, .b = top_c.b, .u = uv.u1, .tv = uv.v1 }, .{ .v = .{ .x = x1, .y = y1, .z = z1 }, .r = col.r, .g = col.g, .b = col.b, .u = uv.u1, .tv = uv.v0 });
     emitProjectedTri(cam, .{ .v = .{ .x = x0, .y = y1, .z = z0 }, .r = top_c.r, .g = top_c.g, .b = top_c.b, .u = uv.u0, .tv = uv.v1 }, .{ .v = .{ .x = x1, .y = y1, .z = z1 }, .r = col.r, .g = col.g, .b = col.b, .u = uv.u1, .tv = uv.v0 }, .{ .v = .{ .x = x0, .y = y1, .z = z1 }, .r = col.r, .g = col.g, .b = col.b, .u = uv.u0, .tv = uv.v0 });
+    // Rear face (facing player — enables diegetic glowing ammo gauge on the back of the gun!)
+    emitProjectedTri(cam, .{ .v = .{ .x = x0, .y = y0, .z = z0 }, .r = col.r, .g = col.g, .b = col.b, .u = uv.u0, .tv = uv.v1 }, .{ .v = .{ .x = x1, .y = y0, .z = z0 }, .r = col.r, .g = col.g, .b = col.b, .u = uv.u1, .tv = uv.v1 }, .{ .v = .{ .x = x1, .y = y1, .z = z0 }, .r = top_c.r, .g = top_c.g, .b = top_c.b, .u = uv.u1, .tv = uv.v0 });
+    emitProjectedTri(cam, .{ .v = .{ .x = x0, .y = y0, .z = z0 }, .r = col.r, .g = col.g, .b = col.b, .u = uv.u0, .tv = uv.v1 }, .{ .v = .{ .x = x1, .y = y1, .z = z0 }, .r = top_c.r, .g = top_c.g, .b = top_c.b, .u = uv.u1, .tv = uv.v0 }, .{ .v = .{ .x = x0, .y = y1, .z = z0 }, .r = top_c.r, .g = top_c.g, .b = top_c.b, .u = uv.u0, .tv = uv.v0 });
+    // Left side
     emitProjectedTri(cam, .{ .v = .{ .x = x0, .y = y0, .z = z0 }, .r = side_c.r, .g = side_c.g, .b = side_c.b, .u = uv.u0, .tv = uv.v1 }, .{ .v = .{ .x = x0, .y = y1, .z = z0 }, .r = top_c.r, .g = top_c.g, .b = top_c.b, .u = uv.u0, .tv = uv.v0 }, .{ .v = .{ .x = x0, .y = y1, .z = z1 }, .r = side_c.r, .g = side_c.g, .b = side_c.b, .u = uv.u1, .tv = uv.v0 });
     emitProjectedTri(cam, .{ .v = .{ .x = x0, .y = y0, .z = z0 }, .r = side_c.r, .g = side_c.g, .b = side_c.b, .u = uv.u0, .tv = uv.v1 }, .{ .v = .{ .x = x0, .y = y1, .z = z1 }, .r = side_c.r, .g = side_c.g, .b = side_c.b, .u = uv.u1, .tv = uv.v0 }, .{ .v = .{ .x = x0, .y = y0, .z = z1 }, .r = side_c.r * 0.8, .g = side_c.g * 0.8, .b = side_c.b * 0.8, .u = uv.u1, .tv = uv.v1 });
+    // Right side
     emitProjectedTri(cam, .{ .v = .{ .x = x1, .y = y0, .z = z0 }, .r = side_c.r, .g = side_c.g, .b = side_c.b, .u = uv.u0, .tv = uv.v1 }, .{ .v = .{ .x = x1, .y = y1, .z = z1 }, .r = side_c.r, .g = side_c.g, .b = side_c.b, .u = uv.u1, .tv = uv.v0 }, .{ .v = .{ .x = x1, .y = y1, .z = z0 }, .r = top_c.r, .g = top_c.g, .b = top_c.b, .u = uv.u0, .tv = uv.v0 });
     emitProjectedTri(cam, .{ .v = .{ .x = x1, .y = y0, .z = z0 }, .r = side_c.r, .g = side_c.g, .b = side_c.b, .u = uv.u0, .tv = uv.v1 }, .{ .v = .{ .x = x1, .y = y0, .z = z1 }, .r = side_c.r * 0.8, .g = side_c.g * 0.8, .b = side_c.b * 0.8, .u = uv.u1, .tv = uv.v1 }, .{ .v = .{ .x = x1, .y = y1, .z = z1 }, .r = side_c.r, .g = side_c.g, .b = side_c.b, .u = uv.u1, .tv = uv.v0 });
 }
@@ -734,19 +1396,31 @@ fn emitEnemiesAndProps(snap: *TlSnap) void {
     const cam = &snap.cam;
     const lights = snap.lights[0..snap.num_lights];
     const wt = snap.world_time;
-    const r_ang = wt * 1.4;
-    const pulse = 0.80 + 0.20 * @sin(wt * 6.0);
-    emitDynBoxTex(cam, lights, .{ .x = 0, .y = 3.1, .z = 41.0 }, .{ .x = 0.65, .y = 2.4, .z = 0.65 }, r_ang, .{ .r = pulse, .g = pulse, .b = 1.0 }, 0.0, 0.96, .reactor_core);
-    emitDynBoxTex(cam, lights, .{ .x = 0, .y = 3.1, .z = 41.0 }, .{ .x = 1.15, .y = 0.22, .z = 1.15 }, -r_ang * 1.8, .{ .r = 0.9, .g = 0.95, .b = 1.0 }, 0.9, 0.0, .hazard_rib);
-    emitDynBoxTex(cam, lights, .{ .x = 0, .y = 1.9, .z = 41.0 }, .{ .x = 1.15, .y = 0.18, .z = 1.15 }, r_ang * 2.1, .{ .r = 0.9, .g = 0.95, .b = 1.0 }, 0.9, 0.0, .hazard_rib);
 
-    const h_pulse = 0.82 + 0.18 * @sin(wt * 8.5);
-    emitDynBoxTex(cam, lights, .{ .x = 0, .y = 3.3, .z = 74.6 }, .{ .x = 2.6, .y = 2.8, .z = 0.18 }, 0.0, .{ .r = 1.0 * h_pulse, .g = 0.45 * h_pulse, .b = 0.35 * h_pulse }, 0.0, 0.98, .lava_flow);
-    emitDynBoxTex(cam, lights, .{ .x = 0, .y = 3.3, .z = 74.1 }, .{ .x = 1.4, .y = 1.5, .z = 0.14 }, wt * 1.6, .{ .r = 1.0, .g = 0.85, .b = 0.45 }, 0.0, 1.0, .reactor_core);
+    // 1. Central Rotating Plasma Reactor Core & Hell Portal (built-in corridor mode only!)
+    if (!g_has_proc_map) {
+        const r_ang = wt * 1.4;
+        const pulse = 0.80 + 0.20 * @sin(wt * 6.0);
+        emitDynBoxTex(cam, lights, .{ .x = 0, .y = 3.1, .z = 41.0 }, .{ .x = 0.65, .y = 2.4, .z = 0.65 }, r_ang, .{ .r = pulse, .g = pulse, .b = 1.0 }, 0.0, 0.96, .reactor_core);
+        emitDynBoxTex(cam, lights, .{ .x = 0, .y = 3.1, .z = 41.0 }, .{ .x = 1.15, .y = 0.22, .z = 1.15 }, -r_ang * 1.8, .{ .r = 0.9, .g = 0.95, .b = 1.0 }, 0.9, 0.0, .hazard_rib);
+        emitDynBoxTex(cam, lights, .{ .x = 0, .y = 1.9, .z = 41.0 }, .{ .x = 1.15, .y = 0.18, .z = 1.15 }, r_ang * 2.1, .{ .r = 0.9, .g = 0.95, .b = 1.0 }, 0.9, 0.0, .hazard_rib);
 
+        const h_pulse = 0.82 + 0.18 * @sin(wt * 8.5);
+        emitDynBoxTex(cam, lights, .{ .x = 0, .y = 3.3, .z = 74.6 }, .{ .x = 2.6, .y = 2.8, .z = 0.18 }, 0.0, .{ .r = 1.0 * h_pulse, .g = 0.45 * h_pulse, .b = 0.35 * h_pulse }, 0.0, 0.98, .lava_flow);
+        emitDynBoxTex(cam, lights, .{ .x = 0, .y = 3.3, .z = 74.1 }, .{ .x = 1.4, .y = 1.5, .z = 0.14 }, wt * 1.6, .{ .r = 1.0, .g = 0.85, .b = 0.45 }, 0.0, 1.0, .reactor_core);
+    }
+
+    // 3. Shootable Explosive Red UAC Fuel Barrels (octagonal silhouette via twin 45-deg boxes!)
+    for (snap.barrels) |b| {
+        if (!b.active) continue;
+        emitDynBoxTex(cam, lights, .{ .x = b.pos.x, .y = b.pos.y + 0.56, .z = b.pos.z }, .{ .x = 0.30, .y = 0.56, .z = 0.30 }, 0.0, .{ .r = 1.0, .g = 1.0, .b = 1.0 }, 0.75, 0.0, .barrel_red);
+        emitDynBoxTex(cam, lights, .{ .x = b.pos.x, .y = b.pos.y + 0.56, .z = b.pos.z }, .{ .x = 0.28, .y = 0.54, .z = 0.28 }, 0.785, .{ .r = 1.0, .g = 1.0, .b = 1.0 }, 0.75, 0.0, .barrel_red);
+    }
+
+    // 4. Glowing Pickups
     for (snap.pickups) |pk| {
         if (!pk.active) continue;
-        const bob = 0.45 + 0.14 * @sin(wt * 3.8 + pk.pos.z);
+        const bob = pk.pos.y + 0.45 + 0.14 * @sin(wt * 3.8 + pk.pos.z);
         const col: Rgb = switch (pk.kind) {
             0 => .{ .r = 0.18, .g = 1.0, .b = 0.40 },
             1 => .{ .r = 0.15, .g = 0.90, .b = 1.0 },
@@ -755,90 +1429,142 @@ fn emitEnemiesAndProps(snap: *TlSnap) void {
         emitDynBoxTex(cam, lights, .{ .x = pk.pos.x, .y = bob, .z = pk.pos.z }, .{ .x = 0.32, .y = 0.22, .z = 0.32 }, wt * 2.2, col, 0.0, 0.92, .crate_uac);
     }
 
+    // 5. Four Distinct Sculpted 3D Monster Archetypes!
     for (snap.enemies) |e| {
         if (!e.alive) continue;
-        const sc: f32 = if (e.kind == .hellknight) 1.55 else if (e.kind == .imp) 1.02 else 0.98;
+        const by = e.pos.y;
+        const c = @cos(e.yaw);
+        const s = @sin(e.yaw);
+        const stride = @sin(e.anim_t * 7.5) * 0.22;
+
+        if (e.kind == .pinky) {
+            const bcol: Rgb = if (e.hit_flash > 0.01) .{ .r = 1.0, .g = 0.92, .b = 0.88 } else .{ .r = 1.0, .g = 0.46, .b = 0.44 };
+            emitDynBoxTex(cam, lights, .{ .x = e.pos.x, .y = by + 0.78, .z = e.pos.z }, .{ .x = 0.52, .y = 0.38, .z = 0.62 }, e.yaw, bcol, 0.55, e.hit_flash, .demon_flesh);
+            emitDynBoxTex(cam, lights, .{ .x = e.pos.x, .y = by + 1.18, .z = e.pos.z }, .{ .x = 0.26, .y = 0.12, .z = 0.52 }, e.yaw, .{ .r = 0.75, .g = 0.78, .b = 0.85 }, 0.85, e.hit_flash, .weapon_steel);
+            emitDynBoxTex(cam, lights, .{ .x = e.pos.x - c * 0.44 + s * 0.32, .y = by + 0.32, .z = e.pos.z + s * 0.44 + c * 0.32 + stride * 0.4 }, .{ .x = 0.14, .y = 0.32, .z = 0.14 }, e.yaw, .{ .r = 0.7, .g = 0.72, .b = 0.8 }, 0.7, e.hit_flash, .weapon_steel);
+            emitDynBoxTex(cam, lights, .{ .x = e.pos.x + c * 0.44 + s * 0.32, .y = by + 0.32, .z = e.pos.z - s * 0.44 + c * 0.32 - stride * 0.4 }, .{ .x = 0.14, .y = 0.32, .z = 0.14 }, e.yaw, .{ .r = 0.7, .g = 0.72, .b = 0.8 }, 0.7, e.hit_flash, .weapon_steel);
+            emitDynBoxTex(cam, lights, .{ .x = e.pos.x + s * 0.68, .y = by + 0.84, .z = e.pos.z + c * 0.68 }, .{ .x = 0.34, .y = 0.28, .z = 0.28 }, e.yaw, bcol, 0.4, e.hit_flash, .demon_flesh);
+            emitDynBoxTex(cam, lights, .{ .x = e.pos.x + s * 0.96, .y = by + 0.94, .z = e.pos.z + c * 0.96 }, .{ .x = 0.20, .y = 0.06, .z = 0.04 }, e.yaw, .{ .r = 1.0, .g = 0.92, .b = 0.10 }, 0.0, 0.99, .white_emissive);
+            emitDynBoxTex(cam, lights, .{ .x = e.pos.x - c * 0.24 + s * 0.98, .y = by + 0.72, .z = e.pos.z + s * 0.24 + c * 0.98 }, .{ .x = 0.05, .y = 0.16, .z = 0.06 }, e.yaw, .{ .r = 0.95, .g = 0.86, .b = 0.70 }, 0.5, 0.0, .crate_uac);
+            emitDynBoxTex(cam, lights, .{ .x = e.pos.x + c * 0.24 + s * 0.98, .y = by + 0.72, .z = e.pos.z - s * 0.24 + c * 0.98 }, .{ .x = 0.05, .y = 0.16, .z = 0.06 }, e.yaw, .{ .r = 0.95, .g = 0.86, .b = 0.70 }, 0.5, 0.0, .crate_uac);
+            continue;
+        }
+
+        const sc: f32 = if (e.kind == .hellknight) 1.62 else if (e.kind == .imp) 1.02 else 0.98;
         const tid: TexId = if (e.kind == .trooper) .trooper_armor else .demon_flesh;
         const body_col: Rgb = if (e.hit_flash > 0.01)
             .{ .r = 1.0, .g = 0.9, .b = 0.85 }
         else switch (e.kind) {
             .trooper => .{ .r = 0.90, .g = 0.95, .b = 1.0 },
             .imp => .{ .r = 1.0, .g = 0.86, .b = 0.78 },
-            .hellknight => .{ .r = 1.0, .g = 0.55, .b = 0.45 },
+            else => .{ .r = 1.0, .g = 0.52, .b = 0.42 },
         };
         const eye_col: Rgb = switch (e.kind) {
             .trooper => .{ .r = 1.0, .g = 0.10, .b = 0.10 },
             .imp => .{ .r = 1.0, .g = 0.65, .b = 0.06 },
-            .hellknight => .{ .r = 1.0, .g = 0.95, .b = 0.15 },
+            else => .{ .r = 1.0, .g = 0.95, .b = 0.15 },
         };
-        const stride = @sin(e.anim_t * 6.5) * 0.20 * sc;
-        const c = @cos(e.yaw);
-        const s = @sin(e.yaw);
-        emitDynBoxTex(cam, lights, .{ .x = e.pos.x - c * 0.20 * sc, .y = 0.24 * sc, .z = e.pos.z + s * 0.20 * sc + stride * 0.45 }, .{ .x = 0.11 * sc, .y = 0.24 * sc, .z = 0.14 * sc }, e.yaw, body_col, 0.4, e.hit_flash, tid);
-        emitDynBoxTex(cam, lights, .{ .x = e.pos.x - c * 0.19 * sc, .y = 0.64 * sc, .z = e.pos.z + s * 0.19 * sc + stride * 0.20 }, .{ .x = 0.13 * sc, .y = 0.22 * sc, .z = 0.15 * sc }, e.yaw, body_col, 0.4, e.hit_flash, tid);
-        emitDynBoxTex(cam, lights, .{ .x = e.pos.x + c * 0.20 * sc, .y = 0.24 * sc, .z = e.pos.z - s * 0.20 * sc - stride * 0.45 }, .{ .x = 0.11 * sc, .y = 0.24 * sc, .z = 0.14 * sc }, e.yaw, body_col, 0.4, e.hit_flash, tid);
-        emitDynBoxTex(cam, lights, .{ .x = e.pos.x + c * 0.19 * sc, .y = 0.64 * sc, .z = e.pos.z - s * 0.19 * sc - stride * 0.20 }, .{ .x = 0.13 * sc, .y = 0.22 * sc, .z = 0.15 * sc }, e.yaw, body_col, 0.4, e.hit_flash, tid);
-        emitDynBoxTex(cam, lights, .{ .x = e.pos.x, .y = 0.96 * sc, .z = e.pos.z }, .{ .x = 0.24 * sc, .y = 0.16 * sc, .z = 0.17 * sc }, e.yaw, body_col, 0.5, e.hit_flash, tid);
-        emitDynBoxTex(cam, lights, .{ .x = e.pos.x + s * 0.08 * sc, .y = 1.32 * sc, .z = e.pos.z + c * 0.08 * sc }, .{ .x = 0.36 * sc, .y = 0.26 * sc, .z = 0.23 * sc }, e.yaw, body_col, 0.70, e.hit_flash, tid);
-        emitDynBoxTex(cam, lights, .{ .x = e.pos.x - c * 0.42 * sc + s * 0.06 * sc, .y = 1.48 * sc, .z = e.pos.z + s * 0.42 * sc + c * 0.06 * sc }, .{ .x = 0.15 * sc, .y = 0.12 * sc, .z = 0.16 * sc }, e.yaw + 0.35, body_col, 0.75, e.hit_flash, if (e.kind == .trooper) .hazard_rib else tid);
-        emitDynBoxTex(cam, lights, .{ .x = e.pos.x + c * 0.42 * sc + s * 0.06 * sc, .y = 1.48 * sc, .z = e.pos.z - s * 0.42 * sc + c * 0.06 * sc }, .{ .x = 0.15 * sc, .y = 0.12 * sc, .z = 0.16 * sc }, e.yaw - 0.35, body_col, 0.75, e.hit_flash, if (e.kind == .trooper) .hazard_rib else tid);
-        emitDynBoxTex(cam, lights, .{ .x = e.pos.x - c * 0.45 * sc + s * 0.18 * sc, .y = 1.20 * sc, .z = e.pos.z + s * 0.45 * sc + c * 0.18 * sc }, .{ .x = 0.10 * sc, .y = 0.12 * sc, .z = 0.28 * sc }, e.yaw, body_col, 0.45, e.hit_flash, tid);
-        emitDynBoxTex(cam, lights, .{ .x = e.pos.x + c * 0.45 * sc + s * 0.24 * sc, .y = 1.20 * sc, .z = e.pos.z - s * 0.45 * sc + c * 0.24 * sc }, .{ .x = 0.10 * sc, .y = 0.12 * sc, .z = 0.34 * sc }, e.yaw, body_col, 0.45, e.hit_flash, if (e.kind == .trooper) .weapon_steel else tid);
+        emitDynBoxTex(cam, lights, .{ .x = e.pos.x - c * 0.20 * sc, .y = by + 0.24 * sc, .z = e.pos.z + s * 0.20 * sc + stride * 0.45 * sc }, .{ .x = 0.11 * sc, .y = 0.24 * sc, .z = 0.14 * sc }, e.yaw, body_col, 0.4, e.hit_flash, tid);
+        emitDynBoxTex(cam, lights, .{ .x = e.pos.x - c * 0.19 * sc, .y = by + 0.64 * sc, .z = e.pos.z + s * 0.19 * sc + stride * 0.20 * sc }, .{ .x = 0.13 * sc, .y = 0.22 * sc, .z = 0.15 * sc }, e.yaw, body_col, 0.4, e.hit_flash, tid);
+        emitDynBoxTex(cam, lights, .{ .x = e.pos.x + c * 0.20 * sc, .y = by + 0.24 * sc, .z = e.pos.z - s * 0.20 * sc - stride * 0.45 * sc }, .{ .x = 0.11 * sc, .y = 0.24 * sc, .z = 0.14 * sc }, e.yaw, body_col, 0.4, e.hit_flash, tid);
+        emitDynBoxTex(cam, lights, .{ .x = e.pos.x + c * 0.19 * sc, .y = by + 0.64 * sc, .z = e.pos.z - s * 0.19 * sc - stride * 0.20 * sc }, .{ .x = 0.13 * sc, .y = 0.22 * sc, .z = 0.15 * sc }, e.yaw, body_col, 0.4, e.hit_flash, tid);
+        emitDynBoxTex(cam, lights, .{ .x = e.pos.x, .y = by + 0.96 * sc, .z = e.pos.z }, .{ .x = 0.24 * sc, .y = 0.16 * sc, .z = 0.17 * sc }, e.yaw, body_col, 0.5, e.hit_flash, tid);
+        emitDynBoxTex(cam, lights, .{ .x = e.pos.x + s * 0.08 * sc, .y = by + 1.32 * sc, .z = e.pos.z + c * 0.08 * sc }, .{ .x = 0.36 * sc, .y = 0.26 * sc, .z = 0.23 * sc }, e.yaw, body_col, 0.70, e.hit_flash, tid);
+        emitDynBoxTex(cam, lights, .{ .x = e.pos.x - c * 0.42 * sc + s * 0.06 * sc, .y = by + 1.48 * sc, .z = e.pos.z + s * 0.42 * sc + c * 0.06 * sc }, .{ .x = 0.15 * sc, .y = 0.12 * sc, .z = 0.16 * sc }, e.yaw + 0.35, body_col, 0.75, e.hit_flash, if (e.kind == .trooper) .hazard_rib else tid);
+        emitDynBoxTex(cam, lights, .{ .x = e.pos.x + c * 0.42 * sc + s * 0.06 * sc, .y = by + 1.48 * sc, .z = e.pos.z - s * 0.42 * sc + c * 0.06 * sc }, .{ .x = 0.15 * sc, .y = 0.12 * sc, .z = 0.16 * sc }, e.yaw - 0.35, body_col, 0.75, e.hit_flash, if (e.kind == .trooper) .hazard_rib else tid);
+        emitDynBoxTex(cam, lights, .{ .x = e.pos.x - c * 0.45 * sc + s * 0.18 * sc, .y = by + 1.20 * sc, .z = e.pos.z + s * 0.45 * sc + c * 0.18 * sc }, .{ .x = 0.10 * sc, .y = 0.12 * sc, .z = 0.28 * sc }, e.yaw, body_col, 0.45, e.hit_flash, tid);
+        emitDynBoxTex(cam, lights, .{ .x = e.pos.x + c * 0.45 * sc + s * 0.24 * sc, .y = by + 1.20 * sc, .z = e.pos.z - s * 0.45 * sc + c * 0.24 * sc }, .{ .x = 0.10 * sc, .y = 0.12 * sc, .z = 0.34 * sc }, e.yaw, body_col, 0.45, e.hit_flash, if (e.kind == .trooper) .weapon_steel else tid);
         if (e.kind == .imp) {
             const fb_s: f32 = (0.11 + 0.03 * @sin(wt * 12.0)) * sc;
-            emitDynBoxTex(cam, lights, .{ .x = e.pos.x + c * 0.45 * sc + s * 0.56 * sc, .y = 1.22 * sc, .z = e.pos.z - s * 0.45 * sc + c * 0.56 * sc }, .{ .x = fb_s, .y = fb_s, .z = fb_s }, wt * 7.0, .{ .r = 1.0, .g = 0.70, .b = 0.15 }, 0.0, 0.99, .lava_flow);
+            emitDynBoxTex(cam, lights, .{ .x = e.pos.x + c * 0.45 * sc + s * 0.56 * sc, .y = by + 1.22 * sc, .z = e.pos.z - s * 0.45 * sc + c * 0.56 * sc }, .{ .x = fb_s, .y = fb_s, .z = fb_s }, wt * 7.0, .{ .r = 1.0, .g = 0.70, .b = 0.15 }, 0.0, 0.99, .lava_flow);
         } else if (e.kind == .trooper) {
-            emitDynBoxTex(cam, lights, .{ .x = e.pos.x + c * 0.44 * sc + s * 0.62 * sc, .y = 1.22 * sc, .z = e.pos.z - s * 0.44 * sc + c * 0.62 * sc }, .{ .x = 0.04 * sc, .y = 0.04 * sc, .z = 0.18 * sc }, e.yaw, .{ .r = 0.7, .g = 0.75, .b = 0.85 }, 0.8, 0.0, .weapon_steel);
-            emitDynBoxTex(cam, lights, .{ .x = e.pos.x + c * 0.44 * sc + s * 0.80 * sc, .y = 1.22 * sc, .z = e.pos.z - s * 0.44 * sc + c * 0.80 * sc }, .{ .x = 0.035 * sc, .y = 0.035 * sc, .z = 0.035 * sc }, e.yaw, .{ .r = 1.0, .g = 0.12, .b = 0.08 }, 0.0, 0.99, .white_emissive);
+            emitDynBoxTex(cam, lights, .{ .x = e.pos.x + c * 0.44 * sc + s * 0.62 * sc, .y = by + 1.22 * sc, .z = e.pos.z - s * 0.44 * sc + c * 0.62 * sc }, .{ .x = 0.04 * sc, .y = 0.04 * sc, .z = 0.18 * sc }, e.yaw, .{ .r = 0.7, .g = 0.75, .b = 0.85 }, 0.8, 0.0, .weapon_steel);
+            emitDynBoxTex(cam, lights, .{ .x = e.pos.x + c * 0.44 * sc + s * 0.80 * sc, .y = by + 1.22 * sc, .z = e.pos.z - s * 0.44 * sc + c * 0.80 * sc }, .{ .x = 0.035 * sc, .y = 0.035 * sc, .z = 0.035 * sc }, e.yaw, .{ .r = 1.0, .g = 0.12, .b = 0.08 }, 0.0, 0.99, .white_emissive);
         }
-        emitDynBoxTex(cam, lights, .{ .x = e.pos.x + s * 0.14 * sc, .y = 1.72 * sc, .z = e.pos.z + c * 0.14 * sc }, .{ .x = 0.18 * sc, .y = 0.20 * sc, .z = 0.20 * sc }, e.yaw, body_col, 0.55, e.hit_flash, tid);
-        emitDynBoxTex(cam, lights, .{ .x = e.pos.x + s * 0.34 * sc, .y = 1.74 * sc, .z = e.pos.z + c * 0.34 * sc }, .{ .x = 0.14 * sc, .y = 0.045 * sc, .z = 0.035 * sc }, e.yaw, eye_col, 0.0, 0.99, .white_emissive);
+        emitDynBoxTex(cam, lights, .{ .x = e.pos.x + s * 0.14 * sc, .y = by + 1.72 * sc, .z = e.pos.z + c * 0.14 * sc }, .{ .x = 0.18 * sc, .y = 0.20 * sc, .z = 0.20 * sc }, e.yaw, body_col, 0.55, e.hit_flash, tid);
+        emitDynBoxTex(cam, lights, .{ .x = e.pos.x + s * 0.34 * sc, .y = by + 1.74 * sc, .z = e.pos.z + c * 0.34 * sc }, .{ .x = 0.14 * sc, .y = 0.045 * sc, .z = 0.035 * sc }, e.yaw, eye_col, 0.0, 0.99, .white_emissive);
         if (e.kind == .trooper) {
-            emitDynBoxTex(cam, lights, .{ .x = e.pos.x + s * 0.12 * sc, .y = 1.94 * sc, .z = e.pos.z + c * 0.12 * sc }, .{ .x = 0.14 * sc, .y = 0.06 * sc, .z = 0.16 * sc }, e.yaw, .{ .r = 0.55, .g = 0.62, .b = 0.72 }, 0.85, 0.0, .weapon_steel);
+            emitDynBoxTex(cam, lights, .{ .x = e.pos.x + s * 0.12 * sc, .y = by + 1.94 * sc, .z = e.pos.z + c * 0.12 * sc }, .{ .x = 0.14 * sc, .y = 0.06 * sc, .z = 0.16 * sc }, e.yaw, .{ .r = 0.55, .g = 0.62, .b = 0.72 }, 0.85, 0.0, .weapon_steel);
         } else {
-            emitDynBoxTex(cam, lights, .{ .x = e.pos.x - c * 0.16 * sc + s * 0.10 * sc, .y = 1.98 * sc, .z = e.pos.z + s * 0.16 * sc + c * 0.10 * sc }, .{ .x = 0.055 * sc, .y = 0.16 * sc, .z = 0.055 * sc }, e.yaw + 0.4, .{ .r = 0.90, .g = 0.76, .b = 0.56 }, 0.6, 0.0, .crate_uac);
-            emitDynBoxTex(cam, lights, .{ .x = e.pos.x + c * 0.16 * sc + s * 0.10 * sc, .y = 1.98 * sc, .z = e.pos.z - s * 0.16 * sc + c * 0.10 * sc }, .{ .x = 0.055 * sc, .y = 0.16 * sc, .z = 0.055 * sc }, e.yaw - 0.4, .{ .r = 0.90, .g = 0.76, .b = 0.56 }, 0.6, 0.0, .crate_uac);
+            emitDynBoxTex(cam, lights, .{ .x = e.pos.x - c * 0.16 * sc + s * 0.10 * sc, .y = by + 1.98 * sc, .z = e.pos.z + s * 0.16 * sc + c * 0.10 * sc }, .{ .x = 0.055 * sc, .y = 0.16 * sc, .z = 0.055 * sc }, e.yaw + 0.4, .{ .r = 0.90, .g = 0.76, .b = 0.56 }, 0.6, 0.0, .crate_uac);
+            emitDynBoxTex(cam, lights, .{ .x = e.pos.x + c * 0.16 * sc + s * 0.10 * sc, .y = by + 1.98 * sc, .z = e.pos.z - s * 0.16 * sc + c * 0.10 * sc }, .{ .x = 0.055 * sc, .y = 0.16 * sc, .z = 0.055 * sc }, e.yaw - 0.4, .{ .r = 0.90, .g = 0.76, .b = 0.56 }, 0.6, 0.0, .crate_uac);
         }
         if (e.kind == .hellknight) {
-            emitDynBoxTex(cam, lights, .{ .x = e.pos.x + s * 0.30 * sc, .y = 1.32 * sc, .z = e.pos.z + c * 0.30 * sc }, .{ .x = 0.16 * sc, .y = 0.16 * sc, .z = 0.04 * sc }, e.yaw, .{ .r = 1.0, .g = 0.6, .b = 0.1 }, 0.0, 0.99, .lava_flow);
+            emitDynBoxTex(cam, lights, .{ .x = e.pos.x + s * 0.30 * sc, .y = by + 1.32 * sc, .z = e.pos.z + c * 0.30 * sc }, .{ .x = 0.16 * sc, .y = 0.16 * sc, .z = 0.04 * sc }, e.yaw, .{ .r = 1.0, .g = 0.6, .b = 0.1 }, 0.0, 0.99, .lava_flow);
+            emitDynBoxTex(cam, lights, .{ .x = e.pos.x - c * 0.45 * sc + s * 0.48 * sc, .y = by + 1.20 * sc, .z = e.pos.z + s * 0.45 * sc + c * 0.48 * sc }, .{ .x = 0.15 * sc, .y = 0.15 * sc, .z = 0.15 * sc }, wt * 6.0, .{ .r = 1.0, .g = 0.45, .b = 0.08 }, 0.0, 0.99, .lava_flow);
         }
     }
 
+    // 6. Glowing In-Flight Plasma Bolts, BFG Orbs & Imp Fireballs!
     for (snap.projs) |pr| {
         if (!pr.active) continue;
-        const sz: f32 = if (pr.kind == 2) 0.34 else if (pr.kind == 1) 0.12 else 0.18;
+        const sz: f32 = if (pr.kind == 2) 0.34 else if (pr.kind == 1) 0.11 else if (pr.kind == 4) 0.09 else 0.18;
         const col: Rgb = switch (pr.kind) {
             1 => .{ .r = 0.35, .g = 0.95, .b = 1.0 },
             2 => .{ .r = 0.25, .g = 1.0, .b = 0.38 },
+            4 => .{ .r = 1.0, .g = 0.15, .b = 0.12 },
             else => .{ .r = 1.0, .g = 0.65, .b = 0.18 },
         };
-        emitDynBoxTex(cam, lights, pr.pos, .{ .x = sz, .y = sz, .z = sz }, wt * 9.0, col, 0.0, 1.0, if (pr.kind == 3) .lava_flow else .reactor_core);
+        emitDynBoxTex(cam, lights, pr.pos, .{ .x = sz, .y = sz, .z = sz }, wt * 9.0, col, 0.0, 1.0, if (pr.kind >= 3) .lava_flow else .reactor_core);
     }
 
+    // 7. 3D Glowing Sparks & Explosion Embers!
+    for (snap.particles) |pt| {
+        if (!pt.active) continue;
+        const sz = pt.size * std.math.clamp(pt.life * 2.2, 0.2, 1.0);
+        emitDynBoxTex(cam, lights, pt.pos, .{ .x = sz, .y = sz, .z = sz }, wt * 14.0, pt.col, 0.0, 1.0, .white_emissive);
+    }
+
+    // 8. Three Distinct First-Person 3D Weapons + Diegetic Glowing Ammo Bar + Muzzle Flash!
     const bob_x = @sin(snap.walk_bob) * 0.018;
     const bob_y = @abs(@cos(snap.walk_bob)) * 0.016;
-    const kick = snap.recoil * 0.08;
-    const wcol: Rgb = switch (snap.weapon) {
-        0 => .{ .r = 0.85, .g = 0.82, .b = 0.78 },
-        1 => .{ .r = 0.82, .g = 0.92, .b = 1.00 },
-        else => .{ .r = 0.78, .g = 0.98, .b = 0.82 },
-    };
-    const glow_col: Rgb = switch (snap.weapon) {
-        0 => .{ .r = 1.0, .g = 0.45, .b = 0.10 },
-        1 => .{ .r = 0.20, .g = 0.95, .b = 1.0 },
-        else => .{ .r = 0.25, .g = 1.0, .b = 0.35 },
-    };
-    emitViewBoxTex(cam, .{ .x = 0.24 + bob_x, .y = -0.25 - bob_y, .z = 0.50 - kick }, .{ .x = 0.068, .y = 0.060, .z = 0.22 }, wcol, .weapon_steel);
-    emitViewBoxTex(cam, .{ .x = 0.175 + bob_x, .y = -0.23 - bob_y, .z = 0.54 - kick }, .{ .x = 0.018, .y = 0.036, .z = 0.17 }, .{ .r = wcol.r * 0.7, .g = wcol.g * 0.7, .b = wcol.b * 0.78 }, .weapon_steel);
-    emitViewBoxTex(cam, .{ .x = 0.305 + bob_x, .y = -0.23 - bob_y, .z = 0.54 - kick }, .{ .x = 0.018, .y = 0.036, .z = 0.17 }, .{ .r = wcol.r * 0.7, .g = wcol.g * 0.7, .b = wcol.b * 0.78 }, .weapon_steel);
-    emitViewBoxTex(cam, .{ .x = 0.24 + bob_x, .y = -0.185 - bob_y, .z = 0.55 - kick }, .{ .x = 0.022, .y = 0.015, .z = 0.18 }, glow_col, .reactor_core);
-    emitViewBoxTex(cam, .{ .x = 0.24 + bob_x, .y = -0.22 - bob_y, .z = 0.74 - kick }, .{ .x = 0.032, .y = 0.028, .z = 0.04 }, .{ .r = 0.5, .g = 0.55, .b = 0.62 }, .weapon_steel);
-    if (snap.muzzle_t > 0.0) {
-        emitViewBoxTex(cam, .{ .x = 0.24 + bob_x, .y = -0.20 - bob_y, .z = 0.79 - kick }, .{ .x = 0.09, .y = 0.09, .z = 0.04 }, glow_col, .white_emissive);
+    const kick = snap.recoil * 0.09;
+    const rise = snap.recoil * 0.032;
+
+    if (snap.weapon == 0) {
+        // [1] UAC COMBAT SHOTGUN: Twin dark-steel barrels + ribbed tactical pump + amber tritium sight!
+        emitViewBoxTex(cam, .{ .x = 0.22 + bob_x, .y = -0.24 - bob_y + rise, .z = 0.52 - kick }, .{ .x = 0.056, .y = 0.048, .z = 0.24 }, .{ .r = 0.72, .g = 0.74, .b = 0.78 }, .weapon_steel);
+        emitViewBoxTex(cam, .{ .x = 0.195 + bob_x, .y = -0.19 - bob_y + rise, .z = 0.62 - kick }, .{ .x = 0.018, .y = 0.020, .z = 0.26 }, .{ .r = 0.52, .g = 0.56, .b = 0.62 }, .weapon_steel);
+        emitViewBoxTex(cam, .{ .x = 0.245 + bob_x, .y = -0.19 - bob_y + rise, .z = 0.62 - kick }, .{ .x = 0.018, .y = 0.020, .z = 0.26 }, .{ .r = 0.52, .g = 0.56, .b = 0.62 }, .weapon_steel);
+        // Warm ribbed pump forend
+        emitViewBoxTex(cam, .{ .x = 0.22 + bob_x, .y = -0.25 - bob_y + rise, .z = 0.64 - kick * 1.4 }, .{ .x = 0.048, .y = 0.034, .z = 0.11 }, .{ .r = 0.85, .g = 0.56, .b = 0.34 }, .pipe_rust);
+        // Glowing amber front sight
+        emitViewBoxTex(cam, .{ .x = 0.22 + bob_x, .y = -0.165 - bob_y + rise, .z = 0.78 - kick }, .{ .x = 0.010, .y = 0.012, .z = 0.012 }, .{ .r = 1.0, .g = 0.55, .b = 0.10 }, .white_emissive);
+        if (snap.muzzle_t > 0.0) {
+            emitViewBoxTex(cam, .{ .x = 0.22 + bob_x, .y = -0.19 - bob_y + rise, .z = 0.86 - kick }, .{ .x = 0.13, .y = 0.11, .z = 0.05 }, .{ .r = 1.0, .g = 0.65, .b = 0.18 }, .lava_flow);
+        }
+    } else if (snap.weapon == 1) {
+        // [2] UAC PLASMA RIFLE: Twin rails + glowing cyan plasma coil + 3D Diegetic Glowing Ammo Bar on rear!
+        const wcol: Rgb = .{ .r = 0.82, .g = 0.92, .b = 1.00 };
+        const gcol: Rgb = .{ .r = 0.20, .g = 0.95, .b = 1.0 };
+        emitViewBoxTex(cam, .{ .x = 0.24 + bob_x, .y = -0.25 - bob_y + rise, .z = 0.50 - kick }, .{ .x = 0.068, .y = 0.060, .z = 0.22 }, wcol, .weapon_steel);
+        emitViewBoxTex(cam, .{ .x = 0.175 + bob_x, .y = -0.23 - bob_y + rise, .z = 0.54 - kick }, .{ .x = 0.018, .y = 0.036, .z = 0.17 }, .{ .r = 0.58, .g = 0.65, .b = 0.78 }, .weapon_steel);
+        emitViewBoxTex(cam, .{ .x = 0.305 + bob_x, .y = -0.23 - bob_y + rise, .z = 0.54 - kick }, .{ .x = 0.018, .y = 0.036, .z = 0.17 }, .{ .r = 0.58, .g = 0.65, .b = 0.78 }, .weapon_steel);
+        emitViewBoxTex(cam, .{ .x = 0.24 + bob_x, .y = -0.185 - bob_y + rise, .z = 0.55 - kick }, .{ .x = 0.022, .y = 0.015, .z = 0.18 }, gcol, .reactor_core);
+        // Diegetic Doom 3 Glowing Ammo Display Bar on back of receiver!
+        const bar_hw: f32 = 0.044 * std.math.clamp(snap.ammo_frac, 0.08, 1.0);
+        const bar_c: Rgb = if (snap.ammo_frac > 0.35) .{ .r = 0.15, .g = 1.0, .b = 0.85 } else .{ .r = 1.0, .g = 0.22, .b = 0.12 };
+        emitViewBoxTex(cam, .{ .x = 0.24 + bob_x, .y = -0.225 - bob_y + rise, .z = 0.275 - kick }, .{ .x = bar_hw, .y = 0.014, .z = 0.008 }, bar_c, .white_emissive);
+        emitViewBoxTex(cam, .{ .x = 0.24 + bob_x, .y = -0.22 - bob_y + rise, .z = 0.74 - kick }, .{ .x = 0.032, .y = 0.028, .z = 0.04 }, .{ .r = 0.5, .g = 0.55, .b = 0.62 }, .weapon_steel);
+        if (snap.muzzle_t > 0.0) {
+            emitViewBoxTex(cam, .{ .x = 0.24 + bob_x, .y = -0.20 - bob_y + rise, .z = 0.79 - kick }, .{ .x = 0.09, .y = 0.09, .z = 0.04 }, gcol, .white_emissive);
+        }
+    } else {
+        // [3] BFG-9000 OVERDRIVE: Massive twin-pronged emerald accelerator cannon!
+        const bfg_g: Rgb = .{ .r = 0.25, .g = 1.0, .b = 0.38 };
+        emitViewBoxTex(cam, .{ .x = 0.22 + bob_x, .y = -0.27 - bob_y + rise, .z = 0.52 - kick }, .{ .x = 0.11, .y = 0.075, .z = 0.24 }, .{ .r = 0.72, .g = 0.86, .b = 0.78 }, .weapon_steel);
+        emitViewBoxTex(cam, .{ .x = 0.12 + bob_x, .y = -0.22 - bob_y + rise, .z = 0.60 - kick }, .{ .x = 0.032, .y = 0.055, .z = 0.22 }, .{ .r = 0.52, .g = 0.66, .b = 0.58 }, .hazard_rib);
+        emitViewBoxTex(cam, .{ .x = 0.32 + bob_x, .y = -0.22 - bob_y + rise, .z = 0.60 - kick }, .{ .x = 0.032, .y = 0.055, .z = 0.22 }, .{ .r = 0.52, .g = 0.66, .b = 0.58 }, .hazard_rib);
+        const core_s = 0.048 + 0.008 * @sin(wt * 12.0);
+        emitViewBoxTex(cam, .{ .x = 0.22 + bob_x, .y = -0.19 - bob_y + rise, .z = 0.62 - kick }, .{ .x = core_s, .y = core_s, .z = 0.15 }, bfg_g, .reactor_core);
+        if (snap.muzzle_t > 0.0) {
+            emitViewBoxTex(cam, .{ .x = 0.22 + bob_x, .y = -0.19 - bob_y + rise, .z = 0.82 - kick }, .{ .x = 0.16, .y = 0.16, .z = 0.06 }, bfg_g, .white_emissive);
+        }
     }
 }
 
 fn canStandAt(x: f32, z: f32) bool {
+    if (g_has_proc_map) return canStandProc(g_cur_area, x, g_feet_y, z);
     const r: f32 = 0.52;
     const in_s0 = (z >= 0.5 and z <= 16.2 and x >= -3.5 and x <= 3.5);
     const in_s1 = (z >= 15.8 and z <= 32.2 and x >= -7.5 and x <= 7.5);
@@ -856,44 +1582,52 @@ fn firePlayerWeapon(fwd: Vec3) void {
     if (g_fire_cd > 0.0) return;
     const muzzle_pos = Vec3{ .x = g_px + fwd.x * 0.6, .y = g_py - 0.12 + fwd.y * 0.6, .z = g_pz + fwd.z * 0.6 };
     if (g_weapon == 0) {
+        // Combat Shotgun: 7-pellet spread cone + instant barrel detonation + heavy knockback!
         g_fire_cd = 0.52;
-        g_recoil = 1.0;
-        g_muzzle_t = 0.09;
+        g_recoil = 1.05;
+        g_muzzle_t = 0.10;
+        g_shake_t = 0.14;
         g_sfx.trigger(0);
+        for (&g_barrels, 0..) |*b, bi| {
+            if (!b.active) continue;
+            const db = Vec3{ .x = b.pos.x - g_px, .y = (b.pos.y + 0.6) - g_py, .z = b.pos.z - g_pz };
+            const dist = @sqrt(@max(db.lenSq(), 0.1));
+            if (dist < 18.0 and db.scale(1.0 / dist).dot(fwd) > 0.94) detonateBarrel(bi);
+        }
         for (&g_enemies) |*e| {
             if (!e.alive) continue;
-            const de = Vec3{ .x = e.pos.x - g_px, .y = 1.15 - g_py, .z = e.pos.z - g_pz };
+            const de = Vec3{ .x = e.pos.x - g_px, .y = (e.pos.y + 1.15) - g_py, .z = e.pos.z - g_pz };
             const dist = @sqrt(@max(de.lenSq(), 0.1));
-            if (dist < 18.0 and de.scale(1.0 / dist).dot(fwd) > 0.93) {
-                e.hp -= 55.0 * (1.0 - dist / 24.0);
-                e.hit_flash = 1.0;
-                g_hit_marker_t = 0.18;
-                g_sfx.trigger(3);
-                if (e.hp <= 0) {
-                    e.alive = false;
-                    g_kills += 1;
+            if (dist < 20.0 and de.scale(1.0 / dist).dot(fwd) > 0.92) {
+                const dmg = 72.0 * (1.0 - dist / 26.0);
+                damageEnemy(e, dmg);
+                const kb = 0.45 * (1.0 - dist / 22.0);
+                if (canStandAt(e.pos.x + fwd.x * kb, e.pos.z + fwd.z * kb)) {
+                    e.pos.x += fwd.x * kb;
+                    e.pos.z += fwd.z * kb;
                 }
             }
         }
     } else if (g_weapon == 1) {
-        g_fire_cd = 0.13;
-        g_recoil = 0.45;
+        g_fire_cd = 0.115;
+        g_recoil = 0.42;
         g_muzzle_t = 0.06;
         g_sfx.trigger(1);
         for (&g_projs) |*pr| {
             if (!pr.active) {
-                pr.* = .{ .active = true, .from_player = true, .kind = 1, .pos = muzzle_pos, .vel = fwd.scale(28.0), .life = 2.4 };
+                pr.* = .{ .active = true, .from_player = true, .kind = 1, .pos = muzzle_pos, .vel = fwd.scale(32.0), .life = 2.4 };
                 break;
             }
         }
     } else {
         g_fire_cd = 0.78;
-        g_recoil = 1.3;
-        g_muzzle_t = 0.15;
+        g_recoil = 1.35;
+        g_muzzle_t = 0.16;
+        g_shake_t = 0.25;
         g_sfx.trigger(2);
         for (&g_projs) |*pr| {
             if (!pr.active) {
-                pr.* = .{ .active = true, .from_player = true, .kind = 2, .pos = muzzle_pos, .vel = fwd.scale(18.0), .life = 3.0 };
+                pr.* = .{ .active = true, .from_player = true, .kind = 2, .pos = muzzle_pos, .vel = fwd.scale(20.0), .life = 3.0 };
                 break;
             }
         }
@@ -903,102 +1637,189 @@ fn firePlayerWeapon(fwd: Vec3) void {
 fn stepSimulation(dt: f32, fwd: Vec3, bench_mode: bool) void {
     g_world_time += dt;
     if (g_fire_cd > 0) g_fire_cd = @max(0.0, g_fire_cd - dt);
-    if (g_recoil > 0) g_recoil = @max(0.0, g_recoil - dt * 5.5);
+    if (g_recoil > 0) g_recoil = @max(0.0, g_recoil - dt * 5.2);
     if (g_muzzle_t > 0) g_muzzle_t = @max(0.0, g_muzzle_t - dt);
     if (g_damage_flash > 0) g_damage_flash = @max(0.0, g_damage_flash - dt * 2.4);
+    if (g_pickup_flash > 0) g_pickup_flash = @max(0.0, g_pickup_flash - dt * 2.8);
     if (g_hit_marker_t > 0) g_hit_marker_t = @max(0.0, g_hit_marker_t - dt);
+    if (g_boom_t > 0) g_boom_t = @max(0.0, g_boom_t - dt);
+    if (g_shake_t > 0) g_shake_t = @max(0.0, g_shake_t - dt);
 
+    // Periodic sparking broken overhead conduit in Sector 0 (classic Doom 3 atmosphere!)
+    g_spark_cd -= dt;
+    if (g_spark_cd <= 0.0) {
+        g_spark_cd = 1.4 + randF() * 1.8;
+        spawnSparks(.{ .x = -2.4, .y = 3.85, .z = 9.2 }, .{ .r = 0.45, .g = 0.90, .b = 1.0 }, 5, 2.2, 0.05);
+    }
+
+    // Step 3D Particles with gravity & floor bounce!
+    for (&g_particles) |*pt| {
+        if (!pt.active) continue;
+        pt.life -= dt;
+        if (pt.life <= 0.0) {
+            pt.active = false;
+            continue;
+        }
+        pt.vel.y -= 9.8 * dt;
+        pt.pos = pt.pos.add(pt.vel.scale(dt));
+        if (pt.pos.y < 0.06) {
+            pt.pos.y = 0.06;
+            pt.vel.y = -pt.vel.y * 0.45;
+            pt.vel.x *= 0.72;
+            pt.vel.z *= 0.72;
+        }
+    }
+
+    // Update projectiles + barrel detonation + monster/player hits
     for (&g_projs) |*pr| {
         if (!pr.active) continue;
         pr.pos = pr.pos.add(pr.vel.scale(dt));
         pr.life -= dt;
-        if (pr.life <= 0.0 or pr.pos.z < 0.2 or pr.pos.z > 75.5 or pr.pos.x < -9.8 or pr.pos.x > 9.8) {
+        if (pr.life <= 0.0 or (!g_has_proc_map and (pr.pos.z < 0.2 or pr.pos.z > 75.5 or pr.pos.x < -9.8 or pr.pos.x > 9.8))) {
             pr.active = false;
             continue;
         }
         if (pr.from_player) {
-            const rad2: f32 = if (pr.kind == 2) 2.8 else 0.95;
-            const dmg: f32 = if (pr.kind == 2) 180.0 else 32.0;
+            var hit_barrel = false;
+            for (&g_barrels, 0..) |*b, bi| {
+                if (!b.active) continue;
+                const dx = pr.pos.x - b.pos.x;
+                const dz = pr.pos.z - b.pos.z;
+                if (dx * dx + dz * dz < 0.85 and @abs(pr.pos.y - (b.pos.y + 0.6)) < 1.3) {
+                    detonateBarrel(bi);
+                    if (pr.kind != 2) pr.active = false;
+                    hit_barrel = true;
+                    break;
+                }
+            }
+            if (hit_barrel and !pr.active) continue;
+
+            const rad2: f32 = if (pr.kind == 2) 4.8 else 0.95;
+            const dmg: f32 = if (pr.kind == 2) 220.0 else 34.0;
             for (&g_enemies) |*e| {
                 if (!e.alive) continue;
                 const dx = pr.pos.x - e.pos.x;
                 const dz = pr.pos.z - e.pos.z;
-                if (dx * dx + dz * dz < rad2) {
-                    e.hp -= dmg;
-                    e.hit_flash = 1.0;
-                    g_hit_marker_t = 0.16;
-                    g_sfx.trigger(3);
-                    if (e.hp <= 0) {
-                        e.alive = false;
-                        g_kills += 1;
+                if (dx * dx + dz * dz < rad2 and @abs(pr.pos.y - (e.pos.y + 1.0)) < 1.8) {
+                    damageEnemy(e, dmg);
+                    if (pr.kind == 2) {
+                        spawnSparks(pr.pos, .{ .r = 0.25, .g = 1.0, .b = 0.35 }, 14, 6.0, 0.11);
+                        g_shake_t = 0.30;
+                    } else {
+                        pr.active = false;
                     }
-                    if (pr.kind != 2) pr.active = false;
                     break;
                 }
             }
         } else if (!bench_mode) {
             const dx = pr.pos.x - g_px;
             const dz = pr.pos.z - g_pz;
-            if (dx * dx + dz * dz < 0.75) {
+            if (dx * dx + dz * dz < 0.72 and @abs(pr.pos.y - g_py) < 1.4) {
                 pr.active = false;
-                g_hp = @max(0.0, g_hp - 12.0);
+                g_hp = @max(0.0, g_hp - (if (pr.kind == 4) @as(f32, 7.0) else @as(f32, 12.0)));
                 g_damage_flash = 1.0;
+                g_shake_t = 0.18;
                 g_sfx.trigger(4);
                 if (g_hp <= 0.0) resetGameplay();
             }
         }
     }
 
+    // Update Pickups
     for (&g_pickups) |*pk| {
         if (!pk.active) continue;
         const dx = pk.pos.x - g_px;
         const dz = pk.pos.z - g_pz;
-        if (dx * dx + dz * dz < 1.6) {
+        if (dx * dx + dz * dz < 1.8 and @abs(pk.pos.y - g_feet_y) < 1.5) {
             pk.active = false;
-            if (pk.kind == 0) g_hp = @min(100.0, g_hp + 35.0) else if (pk.kind == 1) g_ammo_cells += 60 else g_weapon = 2;
+            g_pickup_flash = 1.0;
+            g_sfx.trigger(7);
+            if (pk.kind == 0) g_hp = @min(100.0, g_hp + 40.0) else if (pk.kind == 1) g_ammo_cells += 80 else g_weapon = 2;
         }
     }
 
+    // Update Enemies + Target-Lock Crosshair Detection + Boss HP Tracking!
+    g_target_locked = false;
     for (&g_enemies) |*e| {
         if (!e.alive) continue;
+        if (e.kind == .hellknight) {
+            g_boss_alive = true;
+            g_boss_hp = e.hp;
+        }
         if (e.hit_flash > 0) e.hit_flash = @max(0.0, e.hit_flash - dt * 5.0);
         const dx = g_px - e.pos.x;
         const dz = g_pz - e.pos.z;
-        const dist2 = dx * dx + dz * dz;
-        if (dist2 < 580.0) {
+        const dy_e = g_feet_y - e.pos.y;
+        const dist2 = dx * dx + dz * dz + dy_e * dy_e;
+        const to_e = Vec3{ .x = e.pos.x - g_px, .y = (e.pos.y + 1.15) - g_py, .z = e.pos.z - g_pz };
+        const edist = @sqrt(@max(to_e.lenSq(), 0.1));
+        if (edist < 26.0 and to_e.scale(1.0 / edist).dot(fwd) > 0.965) g_target_locked = true;
+
+        if (dist2 < 620.0) {
             const dist = @sqrt(@max(dist2, 0.1));
             e.yaw = std.math.atan2(dx, dz);
-            if (dist > 3.2 and !bench_mode) {
-                const spd: f32 = if (e.kind == .imp) 2.9 else if (e.kind == .hellknight) 2.1 else 1.8;
-                const nx = e.pos.x + (dx / dist) * spd * dt;
-                const nz = e.pos.z + (dz / dist) * spd * dt;
-                if (canStandAt(nx, nz)) {
-                    e.pos.x = nx;
-                    e.pos.z = nz;
-                    e.anim_t += dt;
+            if (!bench_mode) {
+                if (e.kind == .pinky) {
+                    // Cyber-Pinky sprints aggressively into melee bite range!
+                    if (dist > 1.55) {
+                        const nx = e.pos.x + (dx / dist) * 4.4 * dt;
+                        const nz = e.pos.z + (dz / dist) * 4.4 * dt;
+                        if (canStandAt(nx, nz)) {
+                            e.pos.x = nx;
+                            e.pos.z = nz;
+                            e.anim_t += dt * 1.4;
+                        }
+                    } else {
+                        e.attack_cd -= dt;
+                        if (e.attack_cd <= 0.0) {
+                            e.attack_cd = 0.85;
+                            g_hp = @max(0.0, g_hp - 15.0);
+                            g_damage_flash = 1.0;
+                            g_shake_t = 0.24;
+                            g_sfx.trigger(4);
+                            if (g_hp <= 0.0) resetGameplay();
+                        }
+                    }
+                } else {
+                    const spd: f32 = if (e.kind == .imp) 2.9 else if (e.kind == .hellknight) 2.2 else 1.8;
+                    const sx = -dz / dist;
+                    const sz = dx / dist;
+                    const weave: f32 = if (e.kind == .imp) @sin(g_world_time * 2.2 + e.pos.z) * 1.4 * e.strafe_dir else 0.0;
+                    const step_x = ((if (dist > 3.4) (dx / dist) * spd else 0.0) + sx * weave) * dt;
+                    const step_z = ((if (dist > 3.4) (dz / dist) * spd else 0.0) + sz * weave) * dt;
+                    if (canStandAt(e.pos.x + step_x, e.pos.z)) {
+                        e.pos.x += step_x;
+                        e.anim_t += dt;
+                    }
+                    if (canStandAt(e.pos.x, e.pos.z + step_z)) e.pos.z += step_z;
                 }
             }
-            e.attack_cd -= dt;
-            if (e.attack_cd <= 0.0 and dist < 20.0) {
-                e.attack_cd = if (e.kind == .hellknight) 1.35 else 2.2;
-                for (&g_projs) |*pr| {
-                    if (!pr.active) {
-                        const dir = (Vec3{ .x = dx, .y = (g_py - 1.3), .z = dz }).norm();
-                        pr.* = .{ .active = true, .from_player = false, .kind = 3, .pos = .{ .x = e.pos.x, .y = 1.4, .z = e.pos.z }, .vel = dir.scale(11.5), .life = 2.8 };
-                        break;
+            if (e.kind != .pinky) {
+                e.attack_cd -= dt;
+                if (e.attack_cd <= 0.0 and dist < 22.0) {
+                    e.attack_cd = if (e.kind == .hellknight) 1.25 else if (e.kind == .trooper) 1.75 else 2.15;
+                    const pkind: u8 = if (e.kind == .trooper) 4 else 3;
+                    const pspd: f32 = if (e.kind == .trooper) 15.0 else 11.8;
+                    for (&g_projs) |*pr| {
+                        if (!pr.active) {
+                            const dir = (Vec3{ .x = dx, .y = (g_py - (e.pos.y + 1.3)), .z = dz }).norm();
+                            pr.* = .{ .active = true, .from_player = false, .kind = pkind, .pos = .{ .x = e.pos.x, .y = e.pos.y + 1.4, .z = e.pos.z }, .vel = dir.scale(pspd), .life = 2.8 };
+                            break;
+                        }
                     }
                 }
             }
         }
     }
 
+    // Build Frame Dynamic Lights List (up to 12 real-time Doom 3 lights!)
     g_num_lights = 0;
     if (g_flashlight_on) {
         g_lights[g_num_lights] = .{
             .pos = .{ .x = g_px, .y = g_py - 0.08, .z = g_pz },
-            .col = .{ .r = 1.35, .g = 1.48, .b = 1.65 },
-            .radius_sq = 24.0 * 24.0,
-            .inv_radius_sq = 1.0 / (24.0 * 24.0),
+            .col = .{ .r = 1.40, .g = 1.52, .b = 1.70 },
+            .radius_sq = 25.0 * 25.0,
+            .inv_radius_sq = 1.0 / (25.0 * 25.0),
             .is_spot = true,
             .dir = fwd,
             .spot_cos_outer = 0.87,
@@ -1006,21 +1827,58 @@ fn stepSimulation(dt: f32, fwd: Vec3, bench_mode: bool) void {
         };
         g_num_lights += 1;
     }
-    const flick: f32 = if (@sin(g_world_time * 37.0) + @sin(g_world_time * 13.0) > -0.75) 0.85 else 0.12;
-    g_lights[g_num_lights] = .{ .pos = .{ .x = 0.0, .y = 4.0, .z = 7.2 }, .col = .{ .r = 0.72 * flick, .g = 0.84 * flick, .b = 1.00 * flick }, .radius_sq = 11.0 * 11.0, .inv_radius_sq = 1.0 / (11.0 * 11.0) };
-    g_num_lights += 1;
-    const strobe_ang = g_world_time * 2.4;
-    g_lights[g_num_lights] = .{ .pos = .{ .x = 0.0, .y = 4.0, .z = 12.4 }, .col = .{ .r = 1.35, .g = 0.10, .b = 0.05 }, .radius_sq = 14.0 * 14.0, .inv_radius_sq = 1.0 / (14.0 * 14.0), .is_spot = true, .dir = .{ .x = @cos(strobe_ang), .y = -0.35, .z = @sin(strobe_ang) }, .spot_cos_outer = 0.58, .spot_inv_span = 1.0 / (0.90 - 0.58) };
-    g_num_lights += 1;
-    g_lights[g_num_lights] = .{ .pos = .{ .x = 0.0, .y = 4.6, .z = 24.0 }, .col = .{ .r = 1.25, .g = 0.72, .b = 0.30 }, .radius_sq = 17.0 * 17.0, .inv_radius_sq = 1.0 / (17.0 * 17.0) };
-    g_num_lights += 1;
-    const rp = 1.25 + 0.35 * @sin(g_world_time * 6.0);
-    g_lights[g_num_lights] = .{ .pos = .{ .x = 0.0, .y = 3.2, .z = 41.0 }, .col = .{ .r = 0.22 * rp, .g = 1.15 * rp, .b = 1.65 * rp }, .radius_sq = 20.0 * 20.0, .inv_radius_sq = 1.0 / (20.0 * 20.0) };
-    g_num_lights += 1;
-    const hp_glow = 1.3 + 0.35 * @sin(g_world_time * 7.5);
-    g_lights[g_num_lights] = .{ .pos = .{ .x = 0.0, .y = 2.8, .z = 69.0 }, .col = .{ .r = 2.0 * hp_glow, .g = 0.36 * hp_glow, .b = 0.14 * hp_glow }, .radius_sq = 24.0 * 24.0, .inv_radius_sq = 1.0 / (24.0 * 24.0) };
-    g_num_lights += 1;
+    if (g_has_proc_map) {
+        // Static 260 Doom 3 .map lights are pre-baked into MapVert RGB (0.00ms runtime cost!).
+        // Keep 2 closest dynamic room lights for dynamic enemies/barrels + flashlight/muzzle/explosions/projectiles!
+        var best_idx: [2]usize = .{ 0, 0 };
+        var best_d2: [2]f32 = .{ 1e30, 1e30 };
+        for (g_map_lights, 0..) |ml, li| {
+            const dlx = ml.x - g_px;
+            const dly = ml.y - g_py;
+            const dlz = ml.z - g_pz;
+            const d2 = dlx * dlx + dly * dly + dlz * dlz;
+            if (d2 > 28.0 * 28.0) continue;
+            const worst: usize = if (best_d2[1] > best_d2[0]) 1 else 0;
+            if (d2 < best_d2[worst]) {
+                best_d2[worst] = d2;
+                best_idx[worst] = li;
+            }
+        }
+        for (0..2) |k| {
+            if (best_d2[k] >= 1e29 or g_num_lights >= MAX_LIGHTS) continue;
+            const ml = g_map_lights[best_idx[k]];
+            const r2 = ml.radius * ml.radius;
+            g_lights[g_num_lights] = .{
+                .pos = .{ .x = ml.x, .y = ml.y, .z = ml.z },
+                .col = .{ .r = ml.r * 0.45, .g = ml.g * 0.45, .b = ml.b * 0.45 },
+                .radius_sq = r2,
+                .inv_radius_sq = 1.0 / @max(r2, 1.0),
+            };
+            g_num_lights += 1;
+        }
+    } else {
+        const flick: f32 = if (@sin(g_world_time * 37.0) + @sin(g_world_time * 13.0) > -0.75) 0.85 else 0.12;
+        g_lights[g_num_lights] = .{ .pos = .{ .x = 0.0, .y = 4.0, .z = 7.2 }, .col = .{ .r = 0.72 * flick, .g = 0.84 * flick, .b = 1.00 * flick }, .radius_sq = 11.0 * 11.0, .inv_radius_sq = 1.0 / (11.0 * 11.0) };
+        g_num_lights += 1;
+        const strobe_ang = g_world_time * 2.4;
+        g_lights[g_num_lights] = .{ .pos = .{ .x = 0.0, .y = 4.0, .z = 12.4 }, .col = .{ .r = 1.35, .g = 0.10, .b = 0.05 }, .radius_sq = 14.0 * 14.0, .inv_radius_sq = 1.0 / (14.0 * 14.0), .is_spot = true, .dir = .{ .x = @cos(strobe_ang), .y = -0.35, .z = @sin(strobe_ang) }, .spot_cos_outer = 0.58, .spot_inv_span = 1.0 / (0.90 - 0.58) };
+        g_num_lights += 1;
+        g_lights[g_num_lights] = .{ .pos = .{ .x = -5.5, .y = 3.0, .z = 24.5 }, .col = .{ .r = 1.45, .g = 0.58, .b = 0.24 }, .radius_sq = 18.0 * 18.0, .inv_radius_sq = 1.0 / (18.0 * 18.0) };
+        g_num_lights += 1;
+        const rp = 1.25 + 0.35 * @sin(g_world_time * 6.0);
+        g_lights[g_num_lights] = .{ .pos = .{ .x = 0.0, .y = 3.2, .z = 41.0 }, .col = .{ .r = 0.22 * rp, .g = 1.15 * rp, .b = 1.65 * rp }, .radius_sq = 20.0 * 20.0, .inv_radius_sq = 1.0 / (20.0 * 20.0) };
+        g_num_lights += 1;
+        const hp_glow = 1.3 + 0.35 * @sin(g_world_time * 7.5);
+        g_lights[g_num_lights] = .{ .pos = .{ .x = 0.0, .y = 2.8, .z = 69.0 }, .col = .{ .r = 2.0 * hp_glow, .g = 0.36 * hp_glow, .b = 0.14 * hp_glow }, .radius_sq = 24.0 * 24.0, .inv_radius_sq = 1.0 / (24.0 * 24.0) };
+        g_num_lights += 1;
+    }
 
+    // Blinding Barrel / Boss Explosion Dynamic Light Flash!
+    if (g_boom_t > 0.0 and g_num_lights < MAX_LIGHTS) {
+        const bi = g_boom_t * 5.0;
+        g_lights[g_num_lights] = .{ .pos = g_boom_pos, .col = .{ .r = 2.5 * bi, .g = 1.15 * bi, .b = 0.25 * bi }, .radius_sq = 20.0 * 20.0, .inv_radius_sq = 1.0 / (20.0 * 20.0) };
+        g_num_lights += 1;
+    }
     if (g_muzzle_t > 0.0 and g_num_lights < MAX_LIGHTS) {
         const mc: Rgb = if (g_weapon == 0) .{ .r = 2.4, .g = 1.3, .b = 0.45 } else if (g_weapon == 1) .{ .r = 0.35, .g = 1.8, .b = 2.4 } else .{ .r = 0.35, .g = 2.4, .b = 0.55 };
         g_lights[g_num_lights] = .{ .pos = .{ .x = g_px + fwd.x * 0.8, .y = g_py, .z = g_pz + fwd.z * 0.8 }, .col = mc, .radius_sq = 14.0 * 14.0, .inv_radius_sq = 1.0 / (14.0 * 14.0) };
@@ -1031,6 +1889,7 @@ fn stepSimulation(dt: f32, fwd: Vec3, bench_mode: bool) void {
         const pc: Rgb = switch (pr.kind) {
             1 => .{ .r = 0.25, .g = 1.4, .b = 1.9 },
             2 => .{ .r = 0.25, .g = 2.0, .b = 0.45 },
+            4 => .{ .r = 1.6, .g = 0.2, .b = 0.15 },
             else => .{ .r = 1.8, .g = 0.65, .b = 0.12 },
         };
         g_lights[g_num_lights] = .{ .pos = pr.pos, .col = pc, .radius_sq = 10.0 * 10.0, .inv_radius_sq = 1.0 / (10.0 * 10.0) };
@@ -1049,6 +1908,113 @@ fn drawRect(fb: [*]u32, pitch: u32, w: u32, h: u32, x0: u32, y0: u32, rw: u32, r
     }
 }
 
+inline fn readU32LE(p: [*]const u8, off: usize) u32 {
+    return @as(u32, p[off]) |
+        (@as(u32, p[off + 1]) << 8) |
+        (@as(u32, p[off + 2]) << 16) |
+        (@as(u32, p[off + 3]) << 24);
+}
+
+inline fn readF32LE(p: [*]const u8, off: usize) f32 {
+    return @bitCast(readU32LE(p, off));
+}
+
+fn loadRealAssetPack(use_tformat: bool) bool {
+    g_sfx.has_real_pcm = false;
+    g_sfx.voices = @splat(.{});
+    g_sfx.clips = @splat(.{});
+    g_sfx.amb_pos_q16 = 0;
+    g_has_proc_map = false;
+    g_map_areas = &.{};
+    g_map_verts = &.{};
+    g_map_tris = &.{};
+    g_map_lights = &.{};
+    g_map_spawns = &.{};
+
+    var pack_len: u32 = 0;
+    const raw = host.asset_pack(&pack_len) orelse return false;
+    if (!use_tformat or pack_len < 128 + 512 * 512 * 4) return false;
+    const is_v1 = std.mem.eql(u8, raw[0..8], "RMXD3P01");
+    const is_v2 = std.mem.eql(u8, raw[0..8], "RMXD3P02");
+    if (!is_v1 and !is_v2) return false;
+    const atlas_bytes = readU32LE(raw, 12);
+    const num_sfx = readU32LE(raw, 16);
+    if (atlas_bytes != 512 * 512 * 4) return false;
+
+    // Copy pre-swizzled 512x512 VideoCore IV T-Format BGRA8888 Atlas straight into GPU memory (~2ms!)
+    const dst = host.tex_atlas();
+    const src_u32: [*]align(1) const u32 = @ptrCast(raw + 128);
+    for (0..(512 * 512)) |i| {
+        dst[i] = src_u32[i];
+    }
+
+    // Bind authentic id Software Doom 3 22.05 kHz PCM sound clips!
+    const clips_n = @min(num_sfx, MAX_SFX_CLIPS);
+    var loaded_clips: u32 = 0;
+    for (0..clips_n) |ci| {
+        const off = readU32LE(raw, 20 + ci * 4);
+        const frames = readU32LE(raw, 60 + ci * 4);
+        const bytes = frames * 2;
+        if (frames > 2 and off + bytes <= pack_len) {
+            g_sfx.clips[ci] = .{ .ptr = raw + off, .frames = frames };
+            loaded_clips += 1;
+        }
+    }
+    g_sfx.has_real_pcm = (loaded_clips > 0);
+
+    // Zero-copy bind authentic id Tech 4 .proc/.map section (RMXD3P02) if present!
+    if (is_v2) {
+        const map_off = readU32LE(raw, 100);
+        const map_len = readU32LE(raw, 104);
+        if (map_off > 0 and map_len >= 64 and map_off + map_len <= pack_len) {
+            const mp = raw + map_off;
+            if (std.mem.eql(u8, mp[0..4], "D3M2")) {
+                const n_areas = readU32LE(mp, 4);
+                const n_verts = readU32LE(mp, 8);
+                const n_tris = readU32LE(mp, 12);
+                const n_lights = readU32LE(mp, 16);
+                const n_spawns = readU32LE(mp, 20);
+                const a_off = readU32LE(mp, 24);
+                const v_off = readU32LE(mp, 28);
+                const t_off = readU32LE(mp, 32);
+                const l_off = readU32LE(mp, 36);
+                const s_off = readU32LE(mp, 40);
+                if (n_areas > 0 and n_areas <= 32 and
+                    a_off + n_areas * @sizeOf(MapArea) <= map_len and
+                    v_off + n_verts * @sizeOf(MapVert) <= map_len and
+                    t_off + n_tris * @sizeOf(MapTri) <= map_len and
+                    l_off + n_lights * @sizeOf(MapLight) <= map_len and
+                    s_off + n_spawns * @sizeOf(MapSpawn) <= map_len)
+                {
+                    const ap: [*]align(1) const MapArea = @ptrCast(mp + a_off);
+                    const vp: [*]align(1) const MapVert = @ptrCast(mp + v_off);
+                    const tp: [*]align(1) const MapTri = @ptrCast(mp + t_off);
+                    const lp: [*]align(1) const MapLight = @ptrCast(mp + l_off);
+                    const sp: [*]align(1) const MapSpawn = @ptrCast(mp + s_off);
+                    g_map_areas = ap[0..n_areas];
+                    g_map_verts = vp[0..n_verts];
+                    g_map_tris = tp[0..n_tris];
+                    g_map_lights = lp[0..n_lights];
+                    g_map_spawns = sp[0..n_spawns];
+                    g_map_spawn_yaw = readF32LE(mp, 44);
+                    g_map_spawn_pos = .{ .x = readF32LE(mp, 48), .y = readF32LE(mp, 52), .z = readF32LE(mp, 56) };
+                    g_has_proc_map = true;
+                }
+            }
+        }
+    }
+
+    var msg_buf: [160]u8 = undefined;
+    const msg = if (g_has_proc_map)
+        std.fmt.bufPrint(&msg_buf, "[DOOM3] REAL Doom 3 .proc MAP ACTIVE: {d} areas, {d} tris, {d} lights, {d} SFX!\r\n", .{
+            g_map_areas.len, g_map_tris.len, g_map_lights.len, loaded_clips,
+        }) catch ""
+    else
+        std.fmt.bufPrint(&msg_buf, "[DOOM3] REAL id Software Doom 3 Pack ACTIVE: 18 T-Format textures + {d} PCM SFX!\r\n", .{loaded_clips}) catch "";
+    host.log(msg.ptr, @intCast(msg.len));
+    return true;
+}
+
 // ============================================================================
 // Exported Matrix Service ABI (`sys/services/doom3.rms`)
 // ============================================================================
@@ -1058,9 +2024,12 @@ fn svcInit(callbacks: *const abi.Doom3Host, w: u32, h: u32, native_4k: u32, use_
     g_h = h;
     g_native_4k = (native_4k != 0);
     buildMarsHellWorld();
-    tex.generateAtlas(host.tex_atlas(), use_tformat != 0);
+    g_using_real_assets = loadRealAssetPack(use_tformat != 0);
+    if (!g_using_real_assets) {
+        tex.generateAtlas(host.tex_atlas(), use_tformat != 0);
+    }
     resetGameplay();
-    return @intCast(g_num_quads);
+    return if (g_has_proc_map) @intCast(g_map_tris.len) else @intCast(g_num_quads);
 }
 
 fn svcStepAndSnap(
@@ -1071,42 +2040,92 @@ fn svcStepAndSnap(
     dyaw: f32,
     dpitch: f32,
     fire: u32,
-    toggle_light: u32,
+    action_flags: u32,
     weapon_req: i32,
     buf_idx: u32,
 ) callconv(.c) u32 {
     const bench_mode = (bench_mode_u != 0);
     if (bench_mode) {
-        const t = g_world_time * 0.11;
-        g_pz = 2.5 + std.math.clamp(t, 0.0, 1.0) * 63.0;
-        g_px = @sin(g_world_time * 0.65) * 2.2;
-        g_yaw = @sin(g_world_time * 0.45) * 0.28;
-        g_pitch = @sin(g_world_time * 0.35) * 0.08;
+        if (g_has_proc_map and g_map_spawns.len >= 2) {
+            // Smooth cinematic flythrough across real Tomiko Reactor (d3dm1.proc) spawns!
+            const seg_f = g_world_time * 0.45;
+            const seg_i: usize = @intFromFloat(@floor(seg_f));
+            const frac = seg_f - @floor(seg_f);
+            const a = g_map_spawns[seg_i % g_map_spawns.len];
+            const b = g_map_spawns[(seg_i + 1) % g_map_spawns.len];
+            g_px = a.x + (b.x - a.x) * frac;
+            g_feet_y = a.y + (b.y - a.y) * frac;
+            g_py = g_feet_y + 1.6;
+            g_pz = a.z + (b.z - a.z) * frac;
+            g_yaw = std.math.atan2(b.x - a.x, b.z - a.z) + @sin(g_world_time * 0.8) * 0.3;
+            g_pitch = @sin(g_world_time * 0.4) * 0.1;
+            g_cur_area = findAreaAt(g_px, g_feet_y + 0.8, g_pz);
+        } else {
+            const t = g_world_time * 0.11;
+            g_pz = 2.5 + std.math.clamp(t, 0.0, 1.0) * 63.0;
+            g_px = @sin(g_world_time * 0.65) * 2.2;
+            g_yaw = @sin(g_world_time * 0.45) * 0.28;
+            g_pitch = @sin(g_world_time * 0.35) * 0.08;
+        }
         g_walk_bob += dt * 7.5;
         if (@sin(g_world_time * 5.0) > 0.85) {
             const sf = Vec3{ .x = @sin(g_yaw), .y = @sin(g_pitch), .z = @cos(g_yaw) };
             firePlayerWeapon(sf);
         }
     } else {
-        if (toggle_light != 0) g_flashlight_on = !g_flashlight_on;
-        if (weapon_req >= 0 and weapon_req <= 2) g_weapon = @intCast(weapon_req);
+        if ((action_flags & 4) != 0) resetGameplay(); // R / OPTIONS = Instant Restart!
+        if ((action_flags & 1) != 0) g_flashlight_on = !g_flashlight_on;
+        if (weapon_req >= 0 and weapon_req <= 2) {
+            g_weapon = @intCast(weapon_req);
+        } else if (weapon_req == 10) {
+            g_weapon = (g_weapon + 1) % 3;
+        } else if (weapon_req == 11) {
+            g_weapon = (g_weapon + 2) % 3;
+        }
         g_yaw += dyaw;
         g_pitch = std.math.clamp(g_pitch + dpitch, -0.75, 0.75);
-        const spd: f32 = 6.2 * dt;
+        const sprint_mul: f32 = if ((action_flags & 2) != 0) 1.52 else 1.0;
+        const spd: f32 = 6.2 * sprint_mul * dt;
         const sy = @sin(g_yaw);
         const cy = @cos(g_yaw);
         const dx = (sy * move_f + cy * move_s) * spd;
         const dz = (cy * move_f - sy * move_s) * spd;
         if (canStandAt(g_px + dx, g_pz)) g_px += dx;
         if (canStandAt(g_px, g_pz + dz)) g_pz += dz;
-        if (@abs(move_f) > 0.1 or @abs(move_s) > 0.1) g_walk_bob += dt * 10.5;
+        if (g_has_proc_map) {
+            g_cur_area = findAreaAt(g_px, g_feet_y + 0.8, g_pz);
+            if (findFloorY(g_cur_area, g_px, g_feet_y + 0.75, g_pz)) |fy| {
+                if (fy >= g_feet_y - 0.12) {
+                    g_feet_y = fy;
+                    g_vel_y = 0.0;
+                } else {
+                    g_vel_y -= 14.0 * dt;
+                    g_feet_y = @max(fy, g_feet_y + g_vel_y * dt);
+                }
+            }
+            g_py = g_feet_y + 1.55;
+        }
+        if (@abs(move_f) > 0.1 or @abs(move_s) > 0.1) {
+            g_walk_bob += dt * 10.5 * sprint_mul;
+            const step_sign = @sin(g_walk_bob) >= 0.0;
+            if (step_sign != g_prev_step_sign) {
+                g_prev_step_sign = step_sign;
+                g_sfx.trigger(8);
+            }
+        }
         if (fire != 0) firePlayerWeapon(.{ .x = sy * @cos(g_pitch), .y = @sin(g_pitch), .z = cy * @cos(g_pitch) });
     }
 
-    const cp = @cos(g_pitch);
-    const sp = @sin(g_pitch);
-    const sy = @sin(g_yaw);
-    const cy = @cos(g_yaw);
+    // Subtle camera screen shake on explosions/shotgun/hits!
+    const shake_yaw = if (g_shake_t > 0.0) @sin(g_world_time * 95.0) * g_shake_t * 0.04 else 0.0;
+    const shake_pit = if (g_shake_t > 0.0) @cos(g_world_time * 115.0) * g_shake_t * 0.03 else 0.0;
+    const eff_yaw = g_yaw + shake_yaw;
+    const eff_pit = std.math.clamp(g_pitch + shake_pit, -0.78, 0.78);
+
+    const cp = @cos(eff_pit);
+    const sp = @sin(eff_pit);
+    const sy = @sin(eff_yaw);
+    const cy = @cos(eff_yaw);
     const fwd: Vec3 = .{ .x = sy * cp, .y = sp, .z = cy * cp };
     const right: Vec3 = .{ .x = cy, .y = 0, .z = -sy };
     const up: Vec3 = .{ .x = -sy * sp, .y = cp, .z = -cy * sp };
@@ -1116,7 +2135,7 @@ fn svcStepAndSnap(
     g_tl_snap.cam = .{
         .vdst = host.vtx_buf(buf_idx),
         .max_tris = host.max_tris(),
-        .pos = .{ .x = g_px, .y = g_py, .z = g_pz },
+        .pos = .{ .x = g_px, .y = g_py + @abs(@cos(g_walk_bob)) * 0.04, .z = g_pz },
         .right = right,
         .up = up,
         .fwd = fwd,
@@ -1130,24 +2149,31 @@ fn svcStepAndSnap(
     };
     @memcpy(g_tl_snap.lights[0..g_num_lights], g_lights[0..g_num_lights]);
     g_tl_snap.num_lights = g_num_lights;
+    g_tl_snap.cur_area = g_cur_area;
     g_tl_snap.enemies = g_enemies;
+    g_tl_snap.barrels = g_barrels;
+    g_tl_snap.particles = g_particles;
     g_tl_snap.projs = g_projs;
     g_tl_snap.pickups = g_pickups;
     g_tl_snap.weapon = g_weapon;
+    g_tl_snap.ammo_frac = std.math.clamp(@as(f32, @floatFromInt(g_ammo_cells)) * (1.0 / 160.0), 0.1, 1.0);
     g_tl_snap.walk_bob = g_walk_bob;
     g_tl_snap.recoil = g_recoil;
     g_tl_snap.muzzle_t = g_muzzle_t;
     g_tl_snap.world_time = g_world_time;
 
-    // Pack DualSense haptic/lightbar telemetry: bits[7:0]=hp, [9:8]=weapon, [10]=muzzle, [11]=damage
     const hp_u: u32 = @intFromFloat(std.math.clamp(g_hp, 0.0, 100.0));
-    return hp_u | (@as(u32, g_weapon) << 8) | (@as(u32, @intFromBool(g_muzzle_t > 0.0)) << 10) | (@as(u32, @intFromBool(g_damage_flash > 0.1)) << 11);
+    return hp_u | (@as(u32, g_weapon) << 8) | (@as(u32, @intFromBool(g_muzzle_t > 0.0)) << 10) | (@as(u32, @intFromBool(g_damage_flash > 0.1)) << 11) | (@as(u32, @intFromBool(g_boom_t > 0.15)) << 12);
 }
 
 fn svcBuildFrame() callconv(.c) u32 {
     g_tl_snap.cam.tri_cnt = 0;
     const lights = g_tl_snap.lights[0..g_tl_snap.num_lights];
-    for (g_quads[0..g_num_quads]) |*q| emitWorldQuad(&g_tl_snap.cam, lights, q);
+    if (g_has_proc_map) {
+        emitProcMap(&g_tl_snap.cam, lights, g_tl_snap.cur_area);
+    } else {
+        for (g_quads[0..g_num_quads]) |*q| emitWorldQuad(&g_tl_snap.cam, lights, q);
+    }
     emitEnemiesAndProps(&g_tl_snap);
     return g_tl_snap.cam.tri_cnt;
 }
@@ -1161,17 +2187,33 @@ fn svcDrawHud(fb: [*]u32, w: u32, h: u32, fps_x10: u32, cpu_us: u32, gpu_us: u32
 
     drawRect(fb, w, w, h, 0, 0, w, top_h, 0xFF08_0E16);
     var top_buf: [128]u8 = undefined;
-    const top_str = std.fmt.bufPrint(&top_buf, "REMOX MARS HELL .rms | {d}x{d}->4K HVS | {d}.{d} FPS | CPU {d}us | 12-QPU {d}us | TRIS {d}", .{
-        w, h, fps_x10 / 10, fps_x10 % 10, cpu_us, gpu_us, tris,
-    }) catch "";
-    host.draw_text(vfb, w, w, h, 16, 2 * sc, top_str.ptr, @intCast(top_str.len), 0xFF58_E8FF, sc);
+    const top_str = if (g_victory)
+        "MARS BASE SECURED - CYBER-HELLKNIGHT SLAIN!  [R / OPTIONS = PLAY AGAIN]"
+    else if (g_boss_alive and g_pz > 52.0)
+        std.fmt.bufPrint(&top_buf, "BOSS: CYBER-HELLKNIGHT  HP {d}/{d}  |  {d}.{d} FPS", .{ @as(u32, @intFromFloat(@max(g_boss_hp, 0))), @as(u32, @intFromFloat(g_boss_max_hp)), fps_x10 / 10, fps_x10 % 10 }) catch ""
+    else
+        std.fmt.bufPrint(&top_buf, "{s} | {d}x{d}->4K | {d}.{d} FPS | 12-QPU {d}us | TRIS {d}", .{
+            if (g_has_proc_map) "DOOM 3 [d3dm1.proc]" else if (g_using_real_assets) "DOOM 3 [REAL PK4]" else "REMOX MARS HELL .rms",
+            w, h, fps_x10 / 10, fps_x10 % 10, gpu_us, tris,
+        }) catch "";
+    const top_col: u32 = if (g_victory) 0xFF30_FFA0 else if (g_boss_alive and g_pz > 52.0) 0xFFFF_3828 else 0xFF58_E8FF;
+    host.draw_text(vfb, w, w, h, 16, 2 * sc, top_str.ptr, @intCast(top_str.len), top_col, sc);
+    _ = cpu_us;
 
-    const ch_col: u32 = if (g_hit_marker_t > 0.0) 0xFFFF_2828 else if (g_flashlight_on) 0xFF40_F0FF else 0xFFD0_D8E0;
-    drawRect(fb, w, w, h, cx - 10, cy - 1, 7, 2, ch_col);
-    drawRect(fb, w, w, h, cx + 4, cy - 1, 7, 2, ch_col);
-    drawRect(fb, w, w, h, cx - 1, cy - 10, 2, 7, ch_col);
-    drawRect(fb, w, w, h, cx - 1, cy + 4, 2, 7, ch_col);
+    // Boss HP red progress line under top bar in Hell Breach!
+    if (g_boss_alive and g_pz > 52.0) {
+        const bw: u32 = @intFromFloat(std.math.clamp(g_boss_hp / g_boss_max_hp, 0.0, 1.0) * @as(f32, @floatFromInt(w)));
+        drawRect(fb, w, w, h, 0, top_h, bw, 5, 0xFFFF_2818);
+    }
 
+    // Dynamic Crosshair (crimson on hit, amber when locked onto a demon, cyan with flashlight!)
+    const ch_col: u32 = if (g_hit_marker_t > 0.0) 0xFFFF_2020 else if (g_target_locked) 0xFFFF_B020 else if (g_flashlight_on) 0xFF40_F0FF else 0xFFD0_D8E0;
+    drawRect(fb, w, w, h, cx - 11, cy - 1, 7, 2, ch_col);
+    drawRect(fb, w, w, h, cx + 5, cy - 1, 7, 2, ch_col);
+    drawRect(fb, w, w, h, cx - 1, cy - 11, 2, 7, ch_col);
+    drawRect(fb, w, w, h, cx - 1, cy + 5, 2, 7, ch_col);
+
+    // Bottom-left UAC Health Bar + Kills Progress
     const bar_w: u32 = w / 6;
     const bar_h: u32 = @max(14, h / 55);
     const bx: u32 = 28;
@@ -1181,9 +2223,10 @@ fn svcDrawHud(fb: [*]u32, w: u32, h: u32, fps_x10: u32, cpu_us: u32, gpu_us: u32
     const hp_col: u32 = if (g_hp >= 65.0) 0xFF18_E6A0 else if (g_hp >= 30.0) 0xFFFF_A018 else 0xFFFF_2020;
     if (hp_fill > 0) drawRect(fb, w, w, h, bx, by, hp_fill, bar_h, hp_col);
     var hp_buf: [48]u8 = undefined;
-    const hp_str = std.fmt.bufPrint(&hp_buf, "HP {d}  KILLS {d}", .{ @as(u32, @intFromFloat(g_hp)), g_kills }) catch "";
+    const hp_str = std.fmt.bufPrint(&hp_buf, "HP {d}  KILLS {d}/{d}", .{ @as(u32, @intFromFloat(g_hp)), g_kills, g_total_enemies }) catch "";
     host.draw_text(vfb, w, w, h, bx, by - 13 * sc, hp_str.ptr, @intCast(hp_str.len), hp_col, sc);
 
+    // Bottom-right Weapon & Mode Indicator
     const w_name: []const u8 = if (g_weapon == 0) "SHOTGUN" else if (g_weapon == 1) "PLASMA RIFLE" else "BFG-9000";
     var wp_buf: [48]u8 = undefined;
     const wp_str = std.fmt.bufPrint(&wp_buf, "{s} [{s}]", .{ w_name, if (g_flashlight_on) "LIGHT" else "DARK" }) catch "";
@@ -1198,6 +2241,9 @@ fn svcDrawHud(fb: [*]u32, w: u32, h: u32, fps_x10: u32, cpu_us: u32, gpu_us: u32
     if (g_damage_flash > 0.05) {
         drawRect(fb, w, w, h, 0, top_h, w, 4, 0xFFFF_1818);
         drawRect(fb, w, w, h, 0, h - 6, w, 6, 0xFFFF_1818);
+    } else if (g_pickup_flash > 0.05) {
+        drawRect(fb, w, w, h, 0, top_h, w, 4, 0xFF20_FFA0);
+        drawRect(fb, w, w, h, 0, h - 6, w, 6, 0xFF20_FFA0);
     }
 }
 

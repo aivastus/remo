@@ -170,6 +170,7 @@ pub const Doom3Host = extern struct {
     draw_text: *const fn ([*]volatile u32, u32, u32, u32, u32, u32, [*]const u8, u32, u32, u32) callconv(.c) void,
     audio_buffered: *const fn () callconv(.c) u32,
     audio_push: *const fn ([*]const i16, u32) callconv(.c) u32,
+    asset_pack: *const fn (*u32) callconv(.c) ?[*]const u8,
 };
 
 pub const Doom3 = extern struct {

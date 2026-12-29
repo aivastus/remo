@@ -6,6 +6,8 @@ const std = @import("std");
 const hw = @import("hw.zig");
 const abi = @import("service_abi.zig");
 const services = @import("matrix_services.zig");
+const remoxfs = @import("remoxfs.zig");
+const rpg = @import("rpg.zig");
 const v3d = @import("v3d.zig");
 const mailbox = @import("mailbox.zig");
 const uhd = @import("uhd.zig");
@@ -69,6 +71,69 @@ fn hostAudioPush(stereo_44k: [*]const i16, frames: u32) callconv(.c) u32 {
     return @intCast(hdmi_audio.pushUserPcmBytes(bytes[0 .. @as(usize, frames) * 4]) / 4);
 }
 
+const D3P_RAM_ADDR: usize = 0x2300_0000; // 560 MiB mark (12 MiB unpacked Doom 3 pack cache)
+const D3P_MAX_BYTES: usize = 12 * 1024 * 1024;
+const D3P_SCRATCH_ADDR: usize = 0x23C0_0000; // 572 MiB mark (4 MiB XZ decompress scratch for doom3-data.rpg)
+const D3P_SCRATCH_BYTES: usize = 4 * 1024 * 1024;
+var d3p_loaded_len: u32 = 0;
+var d3p_loaded_pkg_sz: u32 = 0;
+
+fn ensureAssetPackLoaded() void {
+    const dst_ptr: [*]u8 = @ptrFromInt(D3P_RAM_ADDR);
+    // 1. Primary path: Native REMOX Package (`usr/share/doom3-data.rpg` -> member `doom3.d3p`, XZ + per-chunk CRC32!)
+    if (remoxfs.statFileSize("usr/share/doom3-data.rpg")) |pkg_sz| {
+        if (pkg_sz > 0 and d3p_loaded_len > 0 and d3p_loaded_pkg_sz == pkg_sz) return;
+        const t0 = hw.nowUs();
+        const scratch_ptr: [*]u8 = @ptrFromInt(D3P_SCRATCH_ADDR);
+        multikernel.beat(0);
+        if (rpg.loadMember("usr/share/doom3-data.rpg", "doom3.d3p", scratch_ptr[0..D3P_SCRATCH_BYTES], dst_ptr[0..D3P_MAX_BYTES])) |unpacked| {
+            d3p_loaded_len = @intCast(unpacked.len);
+            d3p_loaded_pkg_sz = pkg_sz;
+            const ms = (hw.nowUs() -% t0) / 1000;
+            log_mod.logFmt("[DOOM3] Unpacked usr/share/doom3-data.rpg ({d} B -> {d} B, CRC32 OK) @ 0x{X:0>8} in {d} ms", .{
+                pkg_sz, unpacked.len, D3P_RAM_ADDR, ms,
+            });
+            return;
+        } else |err| {
+            log_mod.logFmt("[DOOM3] RPG load failed for usr/share/doom3-data.rpg ({s}), trying assets/doom3.d3p", .{@errorName(err)});
+        }
+    }
+
+    // 2. Fallback path: raw `assets/doom3.d3p`
+    const total_sz = remoxfs.statFileSize("assets/doom3.d3p") orelse return;
+    if (total_sz == 0 or total_sz > D3P_MAX_BYTES) return;
+    if (d3p_loaded_len == total_sz and d3p_loaded_pkg_sz == 0) return;
+    const t0 = hw.nowUs();
+    var off: usize = 0;
+    const chunk: usize = 256 * 1024;
+    while (off < total_sz) {
+        multikernel.beat(0);
+        const want = @min(chunk, total_sz - off);
+        const got = remoxfs.readRange("assets/doom3.d3p", off, dst_ptr[off .. off + want]) orelse {
+            log_mod.logFmt("[DOOM3] Failed reading assets/doom3.d3p at off={d}", .{off});
+            return;
+        };
+        if (got == 0) break;
+        off += got;
+    }
+    if (off != total_sz) return;
+    d3p_loaded_len = total_sz;
+    d3p_loaded_pkg_sz = 0;
+    const ms = (hw.nowUs() -% t0) / 1000;
+    log_mod.logFmt("[DOOM3] Cached real Doom 3 pack assets/doom3.d3p ({d} B) @ 0x{X:0>8} in {d} ms", .{
+        total_sz, D3P_RAM_ADDR, ms,
+    });
+}
+
+fn hostAssetPack(out_len: *u32) callconv(.c) ?[*]const u8 {
+    if (d3p_loaded_len == 0) {
+        out_len.* = 0;
+        return null;
+    }
+    out_len.* = d3p_loaded_len;
+    return @ptrFromInt(D3P_RAM_ADDR);
+}
+
 const host_table: abi.Doom3Host = .{
     .now = hostNow,
     .log = hostLog,
@@ -78,6 +143,7 @@ const host_table: abi.Doom3Host = .{
     .draw_text = hostDrawText,
     .audio_buffered = hostAudioBuffered,
     .audio_push = hostAudioPush,
+    .asset_pack = hostAssetPack,
 };
 
 // Lock-free Core 1 Async T&L Worker state (Priority 2, non-kernel -> round-robins cleanly with lan9514-rx!)
@@ -152,10 +218,9 @@ pub fn run(stats: *net_mod.LiveStats, net_stack: *net_mod.NetStack) u8 {
     const mt_qpu = req_mt_qpu;
 
     const svc = api();
+    ensureAssetPackLoaded();
     const quads = svc.init(&host_table, w, h, @intFromBool(native_4k), @intFromBool(v3d.info.tex_mode == 1));
     hw.dsb();
-    if (!bench_mode) svc.pump_audio();
-    hdmi_audio.resetAudioQuality();
 
     var uhd_second = false;
     if (native_4k) {
@@ -164,6 +229,8 @@ pub fn run(stats: *net_mod.LiveStats, net_stack: *net_mod.NetStack) u8 {
     } else {
         _ = mailbox.setUhdPlaneScaled(uhd.base, w, h, w * 4);
     }
+    if (!bench_mode) svc.pump_audio();
+    hdmi_audio.resetAudioQuality();
     stats.testcard_on = false;
     stats.stage_label = if (native_4k)
         "REMOX: MARS HELL .rms NATIVE 4K UHD (3840x2160, 12-QPU)"
@@ -204,10 +271,6 @@ pub fn run(stats: *net_mod.LiveStats, net_stack: *net_mod.NetStack) u8 {
     var last_ps_us: u64 = 0;
     var prev_pad_btns: u32 = 0;
     var last_fb_us: u64 = 0;
-    var key_w = false;
-    var key_s = false;
-    var key_a = false;
-    var key_d = false;
     var mouse_l = false;
 
     const bench_frames: u32 = if (native_4k) 120 else 600;
@@ -235,12 +298,14 @@ pub fn run(stats: *net_mod.LiveStats, net_stack: *net_mod.NetStack) u8 {
         var dyaw: f32 = 0;
         var dpitch: f32 = 0;
         var want_fire: u32 = 0;
-        var toggle_light: u32 = 0;
-        var weapon_req: i32 = -1;
+        var action_flags: u32 = 0; // bit0=toggle_light, bit1=sprint, bit2=restart
+        var weapon_req: i32 = -1; // -1=keep, 0..2=set, 10=next, 11=prev
 
         if (!bench_mode) {
-            const hid = net_stack.eth.pollHid();
-            if (hid.has_event) {
+            // Drain all queued HID events this frame so 500 Hz mouse deltas never lag!
+            for (0..12) |_| {
+                const hid = net_stack.eth.pollHid();
+                if (!hid.has_event) break;
                 const k = hid.key_pressed;
                 if (k == 0x29 and !hid.key_repeat) {
                     if ((now -% last_esc_us) < 600_000) {
@@ -249,29 +314,41 @@ pub fn run(stats: *net_mod.LiveStats, net_stack: *net_mod.NetStack) u8 {
                     } else esc_count = 1;
                     last_esc_us = now;
                 }
-                if (k == 0x09 and !hid.key_repeat) toggle_light = 1;
-                if (k == 0x1E) weapon_req = 0;
-                if (k == 0x1F) weapon_req = 1;
-                if (k == 0x20) weapon_req = 2;
-                key_w = (k == 0x1A or k == 0x52);
-                key_s = (k == 0x16 or k == 0x51);
-                key_a = (k == 0x04 or k == 0x50);
-                key_d = (k == 0x07 or k == 0x4F);
+                if (k == 0x09 and !hid.key_repeat) action_flags |= 1; // F = Flashlight
+                if (k == 0x15 and !hid.key_repeat) action_flags |= 4; // R = Quick Restart
+                if (k == 0x1E) weapon_req = 0; // 1 = Shotgun
+                if (k == 0x1F) weapon_req = 1; // 2 = Plasma Rifle
+                if (k == 0x20) weapon_req = 2; // 3 = BFG-9000
+                if (k == 0x14 and !hid.key_repeat) weapon_req = 10; // Q = Cycle Weapon
                 mouse_l = (hid.mouse_buttons & 1) != 0;
-                if (hid.mouse_click_right) toggle_light = 1;
-                dyaw += @as(f32, @floatFromInt(hid.mouse_dx)) * 0.0045;
-                dpitch -= @as(f32, @floatFromInt(hid.mouse_dy)) * 0.0038;
-            } else {
-                key_w = false;
-                key_s = false;
-                key_a = false;
-                key_d = false;
+                if (hid.mouse_click_right) action_flags |= 1;
+                if (hid.mouse_click_mid) weapon_req = 10;
+                dyaw += @as(f32, @floatFromInt(hid.mouse_dx)) * 0.0042;
+                dpitch -= @as(f32, @floatFromInt(hid.mouse_dy)) * 0.0036;
             }
 
-            move_f = (if (key_w) @as(f32, 1.0) else 0.0) - (if (key_s) @as(f32, 1.0) else 0.0);
-            move_s = (if (key_d) @as(f32, 1.0) else 0.0) - (if (key_a) @as(f32, 1.0) else 0.0);
-            if (mouse_l) want_fire = 1;
+            // Read live 6-key simultaneous HID keyboard state (`prev_keys`) for butter-smooth diagonal WASD + Shift sprint!
+            var kw = false;
+            var ks = false;
+            var ka = false;
+            var kd = false;
+            var kspace = false;
+            for (net_stack.eth.prev_keys) |pk| {
+                if (pk == 0x1A or pk == 0x52) kw = true; // W / Up
+                if (pk == 0x16 or pk == 0x51) ks = true; // S / Down
+                if (pk == 0x04 or pk == 0x50) ka = true; // A / Left
+                if (pk == 0x07 or pk == 0x4F) kd = true; // D / Right
+                if (pk == 0x2C) kspace = true; // Space = Fire
+            }
+            if ((net_stack.eth.prev_modifiers & 0x22) != 0) action_flags |= 2; // Left/Right Shift = Sprint!
+            move_f = (if (kw) @as(f32, 1.0) else 0.0) - (if (ks) @as(f32, 1.0) else 0.0);
+            move_s = (if (kd) @as(f32, 1.0) else 0.0) - (if (ka) @as(f32, 1.0) else 0.0);
+            if (mouse_l or kspace) want_fire = 1;
 
+            // Full Sony PS5 DualSense Controls:
+            //   L-Stick = Move/Strafe | R-Stick = Look | L2 = 6-Axis Gyro Fine Aim | R2 = Adaptive Trigger Fire
+            //   R1/L1 = Next/Prev Weapon (Shotgun -> Plasma -> BFG-9000) | TRIANGLE = Flashlight
+            //   CROSS/L3 = Sprint | OPTIONS = Quick Restart | Double-PS = Exit to 4K Desktop
             if (net_stack.eth.gamepad.present) {
                 const pad = net_stack.eth.getGamepadState();
                 const ps_down = (pad.buttons & usb_eth.PadBtn.PS) != 0;
@@ -286,19 +363,29 @@ pub fn run(stats: *net_mod.LiveStats, net_stack: *net_mod.NetStack) u8 {
 
                 const rising = pad.buttons & ~prev_pad_btns;
                 prev_pad_btns = pad.buttons;
-                if ((rising & usb_eth.PadBtn.TRIANGLE) != 0) toggle_light = 1;
-                if ((rising & usb_eth.PadBtn.R1) != 0) weapon_req = 1;
-                if ((rising & usb_eth.PadBtn.L1) != 0) weapon_req = 0;
+                if ((rising & usb_eth.PadBtn.TRIANGLE) != 0) action_flags |= 1;
+                if ((rising & usb_eth.PadBtn.OPTIONS) != 0) action_flags |= 4;
+                if ((rising & usb_eth.PadBtn.R1) != 0) weapon_req = 10;
+                if ((rising & usb_eth.PadBtn.L1) != 0) weapon_req = 11;
+                if ((rising & usb_eth.PadBtn.SQUARE) != 0) weapon_req = 0;
+                if ((rising & usb_eth.PadBtn.CIRCLE) != 0) weapon_req = 2;
+                if ((pad.buttons & (usb_eth.PadBtn.CROSS | usb_eth.PadBtn.L3)) != 0) action_flags |= 2;
 
-                if (@abs(pad.ly) > 16) move_f -= @as(f32, @floatFromInt(pad.ly)) / 127.0;
-                if (@abs(pad.lx) > 16) move_s += @as(f32, @floatFromInt(pad.lx)) / 127.0;
-                if (@abs(pad.rx) > 16) dyaw += (@as(f32, @floatFromInt(pad.rx)) / 127.0) * 2.6 * dt;
-                if (@abs(pad.ry) > 16) dpitch -= (@as(f32, @floatFromInt(pad.ry)) / 127.0) * 1.9 * dt;
-                if (pad.l2 > 45) {
+                if (@abs(pad.ly) > 14) move_f -= @as(f32, @floatFromInt(pad.ly)) / 127.0;
+                if (@abs(pad.lx) > 14) move_s += @as(f32, @floatFromInt(pad.lx)) / 127.0;
+                if (@abs(pad.rx) > 14) {
+                    const nx = @as(f32, @floatFromInt(pad.rx)) / 127.0;
+                    dyaw += (nx * @abs(nx) * 2.1 + nx * 1.1) * dt; // Smooth non-linear FPS response curve!
+                }
+                if (@abs(pad.ry) > 14) {
+                    const ny = @as(f32, @floatFromInt(pad.ry)) / 127.0;
+                    dpitch -= (ny * @abs(ny) * 1.5 + ny * 0.8) * dt;
+                }
+                if (pad.l2 > 40) {
                     dyaw -= @as(f32, @floatFromInt(pad.gyro_yaw)) * 0.000045;
                     dpitch += @as(f32, @floatFromInt(pad.gyro_pitch)) * 0.000040;
                 }
-                if (pad.r2 > 60 or (pad.buttons & usb_eth.PadBtn.R2_DIG) != 0) want_fire = 1;
+                if (pad.r2 > 55 or (pad.buttons & usb_eth.PadBtn.R2_DIG) != 0) want_fire = 1;
             }
         }
 
@@ -310,7 +397,7 @@ pub fn run(stats: *net_mod.LiveStats, net_stack: *net_mod.NetStack) u8 {
 
         if (!use_c1_tl) {
             vtx_buf_idx ^= 1;
-            feedback_bits = svc.step_and_snap(dt, @intFromBool(bench_mode), move_f, move_s, dyaw, dpitch, want_fire, toggle_light, weapon_req, vtx_buf_idx);
+            feedback_bits = svc.step_and_snap(dt, @intFromBool(bench_mode), move_f, move_s, dyaw, dpitch, want_fire, action_flags, weapon_req, vtx_buf_idx);
             const t0 = hw.nowUs();
             render_tris = svc.build_frame();
             hw.dsb();
@@ -318,7 +405,7 @@ pub fn run(stats: *net_mod.LiveStats, net_stack: *net_mod.NetStack) u8 {
             render_buf = vtx_buf_idx;
         } else {
             if (!c1_primed) {
-                feedback_bits = svc.step_and_snap(dt, @intFromBool(bench_mode), move_f, move_s, dyaw, dpitch, want_fire, toggle_light, weapon_req, 0);
+                feedback_bits = svc.step_and_snap(dt, @intFromBool(bench_mode), move_f, move_s, dyaw, dpitch, want_fire, action_flags, weapon_req, 0);
                 const t0 = hw.nowUs();
                 render_tris = svc.build_frame();
                 hw.dsb();
@@ -334,7 +421,7 @@ pub fn run(stats: *net_mod.LiveStats, net_stack: *net_mod.NetStack) u8 {
             }
             const next_buf: u32 = render_buf ^ 1;
             c1_in_flight_buf = next_buf;
-            feedback_bits = svc.step_and_snap(dt, @intFromBool(bench_mode), move_f, move_s, dyaw, dpitch, want_fire, toggle_light, weapon_req, next_buf);
+            feedback_bits = svc.step_and_snap(dt, @intFromBool(bench_mode), move_f, move_s, dyaw, dpitch, want_fire, action_flags, weapon_req, next_buf);
             hw.dsb();
             @atomicStore(u32, &g_tl_req_seq, @atomicLoad(u32, &g_tl_req_seq, .acquire) +% 1, .release);
             if (hw.IS_ARMV7) asm volatile ("sev" ::: .{ .memory = true });
@@ -346,13 +433,14 @@ pub fn run(stats: *net_mod.LiveStats, net_stack: *net_mod.NetStack) u8 {
             const wep = (feedback_bits >> 8) & 3;
             const muzzle = (feedback_bits & (1 << 10)) != 0;
             const dmg = (feedback_bits & (1 << 11)) != 0;
+            const boom = (feedback_bits & (1 << 12)) != 0;
             net_stack.eth.setDualSenseFeedback(.{
-                .r = if (dmg or hp_i < 35) 255 else if (wep == 0) 255 else if (wep == 1) 20 else 40,
-                .g = if (dmg or hp_i < 35) 20 else if (wep == 0) 110 else if (wep == 1) 210 else 255,
-                .b = if (dmg or hp_i < 35) 20 else if (wep == 0) 20 else if (wep == 1) 255 else 70,
+                .r = if (boom) 255 else if (dmg or hp_i < 35) 255 else if (wep == 0) 255 else if (wep == 1) 20 else 40,
+                .g = if (boom) 130 else if (dmg or hp_i < 35) 20 else if (wep == 0) 110 else if (wep == 1) 210 else 255,
+                .b = if (boom) 10 else if (dmg or hp_i < 35) 20 else if (wep == 0) 20 else if (wep == 1) 255 else 70,
                 .player_leds = 0x1B,
-                .rumble_right = if (muzzle) 170 else 0,
-                .rumble_left = if (dmg) 210 else 0,
+                .rumble_right = if (boom) 255 else if (muzzle) 180 else 0,
+                .rumble_left = if (boom) 255 else if (dmg) 220 else if (muzzle and wep != 1) 150 else 0,
                 .r2_mode = if (wep == 1) 0x06 else 0x02,
                 .r2_p0 = if (wep == 1) 28 else 0x24,
                 .r2_p1 = if (wep == 1) 0xB0 else 0x62,
@@ -360,7 +448,7 @@ pub fn run(stats: *net_mod.LiveStats, net_stack: *net_mod.NetStack) u8 {
                 .l2_mode = 0x01,
                 .l2_p0 = 0x30,
                 .l2_p1 = 0x45,
-            }, if (muzzle or dmg) 85 else 0);
+            }, if (boom) 180 else if (muzzle or dmg) 90 else 0);
         }
 
         // 2. Submit directly to all 12 VideoCore IV QPUs + Hardware Bilinear TMU0 + 24-bit Z-Buffer + Early-Z!

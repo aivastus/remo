@@ -92,7 +92,17 @@ The Python builder and Zig reader use little-endian integers. All checksums in t
 | Payloads | Each chunk holds up to 256 KiB of input. An independent XZ stream uses LZMA2 with a 256 KiB dictionary and CRC32. Equal stored and raw lengths indicate uncompressed bytes. |
 | PRG descriptor, 272 bytes | `RMXPRG01`, 16-byte registered service, 64-bit package size, index CRC, 120-byte package path, 112-byte member path, CRC over the preceding 268 bytes |
 
-The current loader permits 4,096 files and 65,536 chunks per archive. These are package index budgets, separate from the filesystem's directory size. The only registered PRG service is `p2d3.corridor.v1`. Its kernel adapter reads the descriptor, checks the exact package size and index CRC, extracts only the requested mesh into a bounded workspace and validates vertices before enabling the renderer. The PRG contains no native instructions.
+The current loader permits 4,096 files and 65,536 chunks per archive. These are package index budgets, separate from the filesystem's directory size. In addition to `rpg.loadProgram` (used by `p2d3.corridor.v1` PRG descriptors), `rpg.loadMember` allows Matrix services to unpack a verified member directly from an installed `.rpg` archive into a bounded RAM cache.
+
+### Doom 3 asset package (`usr/share/doom3-data.rpg`)
+
+Users with a purchased copy of Classic Doom 3 (1.3.1 `pak000.pk4`..`pak004.pk4`) can pack authentic T-Format textures, 22.05 kHz PCM SFX, and pre-baked `.proc` map geometry into a private `doom3-data.rpg` archive and install it on REMOXFS v3 (see [docs/doom3.md](doom3.md)):
+
+```sh
+python3 tools/doom3_pack.py --src /path/to/doom3/base --out /tmp/doom3.d3p --rpg /tmp/doom3-data.rpg
+python3 tools/fs3.py --ip "$PI" put /tmp/doom3-data.rpg usr/share/doom3-data.rpg
+python3 tools/fs3.py --ip "$PI" stat usr/share/doom3-data.rpg
+```
 
 The UDP client paces 1,400-byte fragments, resends missing fragments, checks prefix and final CRCs, then compares the first, middle and last reads. The client skips an existing file only when size, CRC and sample bytes agree. For files up to 1,024 bytes this compares every byte, including the complete PRG descriptor. Use a full scrub if you need to recheck the SD data independently.
 

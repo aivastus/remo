@@ -24,22 +24,31 @@ pub const TexId = enum(u8) {
     pipe_rust = 12, // (0,3) Corrugated brushed copper-iron hydraulic conduit
     weapon_steel = 13, // (1,3) Machined carbon-steel gun receiver with cooling vents
     reactor_core = 14, // (2,3) Electric cyan plasma containment field rings
-    white_emissive = 15, // (3,3) Pure bright emissive (eyes, muzzle, glow strips)
+    white_emissive = 15, // (3,3) top-left 32x32 pure bright emissive (eyes, muzzle, LEDs)
+    barrel_red = 16, // (3,3) top-right 96x64 Crimson UAC Explosive Fuel Barrel w/ yellow hazard stripe!
+    mars_vista = 17, // (3,3) bottom 128x64 Blood-Red Martian Surface Canyon & Phobos Horizon!
 };
 
 pub const UvRect = struct { u0: f32, v0: f32, u1: f32, v1: f32 };
 
-/// Inset by 2 texels so hardware bilinear filtering NEVER bleeds across 128x128 atlas tile borders!
+/// Inset by 2 texels so hardware bilinear filtering NEVER bleeds across atlas tile borders!
 pub fn tileUv(id: TexId) UvRect {
-    const idx: usize = @intFromEnum(id);
-    const tx: f32 = @floatFromInt(idx & 3);
-    const ty: f32 = @floatFromInt(idx >> 2);
     const pad: f32 = 2.0 / 512.0;
-    return .{
-        .u0 = tx * 0.25 + pad,
-        .v0 = ty * 0.25 + pad,
-        .u1 = (tx + 1.0) * 0.25 - pad,
-        .v1 = (ty + 1.0) * 0.25 - pad,
+    return switch (id) {
+        .white_emissive => .{ .u0 = 0.75 + pad, .v0 = 0.75 + pad, .u1 = 0.75 + 30.0 / 512.0, .v1 = 0.75 + 30.0 / 512.0 },
+        .barrel_red => .{ .u0 = 0.75 + 34.0 / 512.0, .v0 = 0.75 + pad, .u1 = 1.0 - pad, .v1 = 0.75 + 62.0 / 512.0 },
+        .mars_vista => .{ .u0 = 0.75 + pad, .v0 = 0.75 + 66.0 / 512.0, .u1 = 1.0 - pad, .v1 = 1.0 - pad },
+        else => blk: {
+            const idx: usize = @intFromEnum(id);
+            const tx: f32 = @floatFromInt(idx & 3);
+            const ty: f32 = @floatFromInt(idx >> 2);
+            break :blk .{
+                .u0 = tx * 0.25 + pad,
+                .v0 = ty * 0.25 + pad,
+                .u1 = (tx + 1.0) * 0.25 - pad,
+                .v1 = (ty + 1.0) * 0.25 - pad,
+            };
+        },
     };
 }
 
@@ -299,8 +308,52 @@ pub fn generateAtlas(atlas: [*]volatile u32, use_tformat: bool) void {
                 setPx(atlas, .reactor_core, x, y, packBgra(v * 0.15, v * 0.86, 1.0));
             }
 
-            // 15: Pure Bright Emissive (Eyes, Hazard LEDs, Muzzle Flash)
-            setPx(atlas, .white_emissive, x, y, 0xFFFF_FFFF);
+            // 15: Multi-Subtile Atlas (Top-Left=Pure White Emissive, Top-Right=Crimson Explosive Barrel, Bottom=Mars Surface & Phobos!)
+            if (y < 64) {
+                if (x < 32) {
+                    setPx(atlas, .white_emissive, x, y, 0xFFFF_FFFF);
+                } else {
+                    // Crimson UAC Explosive Fuel Drum with embossed steel ribs & yellow/black hazard band!
+                    const bx = @as(f32, @floatFromInt(x - 32)) / 96.0;
+                    const cyl = 0.62 + 0.38 * @sin(bx * 3.14159);
+                    if (y >= 24 and y <= 38) {
+                        const stripe = ((x + y) / 8) & 1;
+                        if (stripe == 0) {
+                            setPx(atlas, .white_emissive, x, y, packBgra(0.95 * cyl, 0.78 * cyl, 0.08));
+                        } else {
+                            setPx(atlas, .white_emissive, x, y, packBgra(0.10, 0.10, 0.12));
+                        }
+                    } else if (y == 14 or y == 15 or y == 48 or y == 49) {
+                        setPx(atlas, .white_emissive, x, y, packBgra(0.35 * cyl, 0.08, 0.08)); // Drum steel seam rib
+                    } else {
+                        const v = std.math.clamp((0.88 * cyl) + grain - grime * 0.3, 0.15, 1.0);
+                        setPx(atlas, .white_emissive, x, y, packBgra(v, v * 0.14, v * 0.10));
+                    }
+                }
+            } else {
+                // Panoramic Blood-Red Martian Surface Horizon + Jagged Canyons + Phobos Moon!
+                const my = @as(f32, @floatFromInt(y - 64)) / 64.0; // 0=sky top, 1=canyon floor
+                const ridge = 0.56 + 0.12 * @sin(nx * 11.5) + 0.07 * @sin(nx * 29.0 + 1.3);
+                const d_phobos = (nx - 0.74) * (nx - 0.74) + (my - 0.24) * (my - 0.24) * 0.35;
+                if (my > ridge) {
+                    // Dark volcanic Martian basalt mesa silhouettes
+                    const rock = 0.14 + (my - ridge) * 0.35 + grain;
+                    setPx(atlas, .white_emissive, x, y, packBgra(rock * 1.15, rock * 0.32, rock * 0.18));
+                } else if (d_phobos < 0.0045) {
+                    // Glowing cratered Phobos moon in Martian sky!
+                    const crater = 0.72 + (noiseF(@intCast(x >> 1), @intCast(y >> 1)) - 0.5) * 0.35;
+                    setPx(atlas, .white_emissive, x, y, packBgra(crater * 1.0, crater * 0.76, crater * 0.62));
+                } else {
+                    // Dusty crimson-amber Martian atmosphere gradient + faint stars at top
+                    const star: f32 = if (my < 0.35 and (hash2(@intCast(x), @intCast(y)) & 0xFF) == 0) 0.85 else 0.0;
+                    const glow = my / ridge;
+                    setPx(atlas, .white_emissive, x, y, packBgra(
+                        std.math.clamp(0.16 + glow * 0.76 + star, 0.0, 1.0),
+                        std.math.clamp(0.04 + glow * glow * 0.34 + star * 0.8, 0.0, 1.0),
+                        std.math.clamp(0.03 + glow * 0.12 + star * 0.7, 0.0, 1.0),
+                    ));
+                }
+            }
         }
     }
 }

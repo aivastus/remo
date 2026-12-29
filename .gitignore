@@ -11,6 +11,8 @@ firmware/*.dat
 *.rpg
 *.prg
 *.pak
+*.pk4
+*.d3p
 __pycache__/
 .remox/
 *.rms
