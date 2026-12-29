@@ -173,7 +173,7 @@ fn mixEngineAudio(eng: *engine.DemoEngine, out: []i16) void {
 }
 
 fn mixSilence(_: *engine.DemoEngine, out: []i16) void {
-    @memset(out, 0);
+    hdmi_audio.popUserPcmMix(out);
 }
 
 fn doHotload(sz: usize) noreturn {

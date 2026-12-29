@@ -50,10 +50,13 @@ pub const SYS_OPEN: u32 = 5;
 pub const SYS_CLOSE: u32 = 6;
 pub const SYS_LSEEK: u32 = 19;
 pub const SYS_GETPID: u32 = 20;
+pub const SYS_MUNMAP: u32 = 91;
 pub const SYS_FSTAT: u32 = 108;
+pub const SYS_WAITPID: u32 = 114;
 pub const SYS_YIELD: u32 = 158;
 pub const SYS_USLEEP: u32 = 162;
 pub const SYS_POLL: u32 = 168;
+pub const SYS_MMAP2: u32 = 192;
 pub const SYS_CLOCK_GETTIME: u32 = 263;
 pub const SYS_CLOCK_US: u32 = 265;
 pub const SYS_CLOCK_NANOSLEEP: u32 = 266;
@@ -61,6 +64,23 @@ pub const SYS_GETCPU: u32 = 345;
 pub const SYS_SET_PARTITION: u32 = 350;
 pub const SYS_PULSE_SEND: u32 = 351;
 pub const SYS_PI_MUTEX: u32 = 352;
+pub const SYS_POSIX_SPAWN: u32 = 353;
+pub const SYS_SHM_OPEN: u32 = 354;
+
+pub const O_CREAT: u32 = 0x40;
+pub const PROT_READ: u32 = 1;
+pub const PROT_WRITE: u32 = 2;
+pub const PROT_EXEC: u32 = 4;
+pub const WNOHANG: u32 = 1;
+
+pub const V3dInfo = extern struct {
+    ready: u32 = 0,
+    qpus: u32 = 0,
+    gpu_mhz: u32 = 0,
+    frames: u32 = 0,
+    triangles: u32 = 0,
+    render_us: u32 = 0,
+};
 
 pub const PULSE_VSYNC: u16 = 1;
 pub const PULSE_AUDIO: u16 = 2;
@@ -235,6 +255,61 @@ pub inline fn pi_mutex(op: u32, mutex_id: u32) i32 {
         : [n] "{r7}" (SYS_PI_MUTEX),
           [a0] "{r0}" (op),
           [a1] "{r1}" (mutex_id),
+          [a2] "{r2}" (@as(u32, 0)),
+        : .{ .r3 = true, .r12 = true, .lr = true, .memory = true }
+    );
+}
+
+pub inline fn posix_spawn(name: [*:0]const u8, arg: u32, wcet_budget_us: u32) i32 {
+    return asm volatile ("svc #0"
+        : [ret] "={r0}" (-> i32),
+        : [n] "{r7}" (SYS_POSIX_SPAWN),
+          [a0] "{r0}" (@intFromPtr(name)),
+          [a1] "{r1}" (arg),
+          [a2] "{r2}" (wcet_budget_us),
+        : .{ .r3 = true, .r12 = true, .lr = true, .memory = true }
+    );
+}
+
+pub inline fn waitpid(pid: i32, status: ?*i32, options: u32) i32 {
+    return asm volatile ("svc #0"
+        : [ret] "={r0}" (-> i32),
+        : [n] "{r7}" (SYS_WAITPID),
+          [a0] "{r0}" (@as(u32, @bitCast(pid))),
+          [a1] "{r1}" (if (status) |p| @intFromPtr(p) else @as(usize, 0)),
+          [a2] "{r2}" (options),
+        : .{ .r3 = true, .r12 = true, .lr = true, .memory = true }
+    );
+}
+
+pub inline fn shm_open(name: [*:0]const u8, flags: u32) i32 {
+    return asm volatile ("svc #0"
+        : [ret] "={r0}" (-> i32),
+        : [n] "{r7}" (SYS_SHM_OPEN),
+          [a0] "{r0}" (@intFromPtr(name)),
+          [a1] "{r1}" (flags),
+          [a2] "{r2}" (@as(u32, 0)),
+        : .{ .r3 = true, .r12 = true, .lr = true, .memory = true }
+    );
+}
+
+pub inline fn mmap_shm(fd: i32, len: u32, prot: u32) i32 {
+    return asm volatile ("svc #0"
+        : [ret] "={r0}" (-> i32),
+        : [n] "{r7}" (SYS_MMAP2),
+          [a0] "{r0}" (@as(u32, @bitCast(fd))),
+          [a1] "{r1}" (len),
+          [a2] "{r2}" (prot),
+        : .{ .r3 = true, .r12 = true, .lr = true, .memory = true }
+    );
+}
+
+pub inline fn munmap(addr: u32, len: u32) i32 {
+    return asm volatile ("svc #0"
+        : [ret] "={r0}" (-> i32),
+        : [n] "{r7}" (SYS_MUNMAP),
+          [a0] "{r0}" (addr),
+          [a1] "{r1}" (len),
           [a2] "{r2}" (@as(u32, 0)),
         : .{ .r3 = true, .r12 = true, .lr = true, .memory = true }
     );

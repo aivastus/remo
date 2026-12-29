@@ -170,18 +170,17 @@ Every design decision in REMOX is measured against real Raspberry Pi silicon (BC
 - **The Matrix & Signed Services:** 525 KB compact Pi 2 kernel, Ed25519-signed `.rms` disk services (`desktop`, `tvcal`, `scenes`, `quickjs`, `nexus7`), `N7STATE1` live frame-preserving service swaps, and LZ4 XOR kernel deltas ([matrix-services.md](matrix-services.md)).
 - **Transactional Storage (Pure REMOXFS v3):** Legacy REMOXFS v1/v2 has been retired. Native 64-bit [REMOXFS v3](remoxfs3.md) ([remoxfs.zig](../src/remoxfs.zig)) provides alternating roots, 256 KiB CRC32 records, resumable uploads, zero-copy snapshots, background `fs-scrub`, and `.rpg`/`.prg` packages (with a minimal read-only `RMXBRG03` locator for previously migrated SD cards).
 - **Native 4K & 1080p60 Hardware Graphics:** Direct 12-QPU VideoCore IV driver, tear-free HVS scanout confirmation, native `3840×2160 @ 30 Hz` desktop, `torus4k-live`, and `rgb4k` ([torus4k.md](torus4k.md)).
-- **Phase A & B of The Matrix (POSIX VFS, `/dev/*` Resource Managers, Sin City Tribunal, Periodic Partitions, Pulses & Priority Inheritance):**
-  - Per-process static capability-bearing FD tables ([posix_vfs.zig](../src/posix_vfs.zig)) with `open`, `close`, `read`, `write`, `lseek`, `fstat`, `poll`, `clock_gettime`, and drift-free `clock_nanosleep(TIMER_ABSTIME)` over ARMv7 `svc #0` — with confused-deputy sandbox + W^X pointer validation and path-traversal blocking (`EACCES`).
-  - QNX-style `/dev/*` resource managers (`/dev/null`, `/dev/zero`, `/dev/console`, `/dev/vsync`, `/dev/clock`, `/dev/urandom`, `/dev/input0`, `/dev/display0`, `/dev/pulse`) + read-only REMOXFS v3 file access.
-  - INTEGRITY-178B periodic ARINC 653 time partitions (`SYS_SET_PARTITION`), QNX non-blocking 16-byte Pulses (`SYS_PULSE_SEND` + `/dev/pulse` + VSync broadcast into `poll()`), and Priority Inheritance mutexes (`SYS_PI_MUTEX` with automatic exit/Sin City lock release) ([rt_partition.zig](../src/rt_partition.zig)), verified live on Pi 2B by [posix_rtos.zig](../apps/posix_rtos.zig) (`9/9 ALL PASSED`).
-  - The Judge Thread's Sin City Jurisdiction ([sin_city.zig](../src/sin_city.zig)): recoverable faults (`WCET_OVERRUN`) enter **Probation** with tightened budgets up to 3 strikes (`rehab <name>`), while security attackers (`MMU_DOMAIN_FAULT`, etc.) and 3-strike repeat offenders are **Banished Forever** by `(name, CRC32)` until redeemed by uploading a repaired build.
+- **Phase A, B & C of The Matrix (Complete Demoscene POSIX Runtime, Periodic Partitions, Pulses, PI Mutexes, Hardware-Isolated SHM & Sin City Tribunal):**
+  - **Unified POSIX VFS & `/dev/*` Resource Managers** ([posix_vfs.zig](../src/posix_vfs.zig)): Per-process static capability-bearing FD tables (`open`, `close`, `read`, `write`, `lseek`, `fstat`, `poll`, `clock_gettime`, drift-free `clock_nanosleep(TIMER_ABSTIME)`) over ARMv7 `svc #0` with confused-deputy sandbox + W^X validation and traversal rejection (`EACCES`). Devices: `/dev/null`, `/dev/zero`, `/dev/console`, `/dev/vsync`, `/dev/clock`, `/dev/urandom`, `/dev/input0`, `/dev/display0`, `/dev/pulse`, `/dev/audio0` (44.1 kHz stereo PCM ring into Core 2 HDMI MAI DMA), and `/dev/v3d0` (12-QPU telemetry), plus read-only REMOXFS v3 files.
+  - **INTEGRITY-178B & QNX Real-Time Primitives** ([rt_partition.zig](../src/rt_partition.zig)): Repeating periodic time partitions (`SYS_SET_PARTITION`), non-blocking 16-byte QNX Pulses (`SYS_PULSE_SEND` + `/dev/pulse` + VSync broadcast into `poll()`), and Priority Inheritance mutexes (`SYS_PI_MUTEX` with automatic exit/Sin City lock release).
+  - **Deterministic Process Lifecycle & Zero-Copy Hardware SHM** ([posix_shm.zig](../src/posix_shm.zig), [mmu.zig](../src/mmu.zig)): `posix_spawn` + `waitpid` (no `fork()` CoW) and `shm_open` + bounded W^X `mmap`/`munmap` backed by 4 × 1 MiB hardware MMU Domains `9..12` (`DESC_XN` + Stage-2 `S2_XN`, `PROT_EXEC` rejected `-13`). Verified live on Pi 2B across two isolated USR domains by [posix_rtos.zig](../apps/posix_rtos.zig) + [posix_child.zig](../apps/posix_child.zig) (`12/12 ALL PASSED`).
+  - **The Judge Thread's Sin City Jurisdiction** ([sin_city.zig](../src/sin_city.zig)): Recoverable faults (`WCET_OVERRUN`) enter **Probation** with tightened budgets up to 3 strikes (`rehab <name>`), while security attackers (`MMU_DOMAIN_FAULT`, etc.) and 3-strike repeat offenders are **Banished Forever** by `(name, CRC32)` until redeemed by uploading a repaired build.
 
-### Planned Evolution (Phased & Continuously Verified)
+### Next Horizons
 
-1. **Phase C — Complete Demoscene POSIX Runtime & Hardened User Sandboxes**
-   - Migrate PL0 display apps (`torus4k`, `rgb4k`) onto `/dev/display0` + `/dev/vsync` / `/dev/pulse`.
-   - Add `posix_spawn`, `waitpid`, bounded W^X `mmap`, and capability-gated `shm_open` for zero-copy `/dev/audio0` and `/dev/v3d0` streaming from standalone POSIX C/Zig/Rust demos.
-   - Expand authenticated SSH client keys and authenticated REMO-NET control so REMOX can safely operate beyond isolated development LANs.
+- Migrate PL0 display apps (`torus4k`, `rgb4k`) onto `/dev/display0` + `/dev/pulse` VSync wakeups.
+- Add authenticated SSH client public-key verification and authenticated REMO-NET control so REMOX can safely operate beyond isolated development LANs.
+- Port The Foundation's thin hardware adapter to BCM2711/BCM2712 (Pi 4 / Pi 5, AArch64 EL2 + hardware `CRC32C` + IOMMU/DMA fencing).
 
 ---
 

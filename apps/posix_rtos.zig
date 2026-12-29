@@ -169,13 +169,67 @@ export fn _rapp_entry(_: *const posix.RemoxApi) linksection(".text.entry") callc
         passed += 1;
     }
 
+    // [10] Phase C: Bounded W^X Shared Memory (shm_open + PROT_EXEC rejected -13 + RW mmap)
+    total += 1;
+    const shm_fd = posix.shm_open("/demo_shm", posix.O_RDWR | posix.O_CREAT);
+    var shm_addr: u32 = 0;
+    if (shm_fd >= 3) {
+        const bad_rwx = posix.mmap_shm(shm_fd, 4096, posix.PROT_READ | posix.PROT_WRITE | posix.PROT_EXEC);
+        const good_rw = posix.mmap_shm(shm_fd, 4096, posix.PROT_READ | posix.PROT_WRITE);
+        if (bad_rwx == -13 and good_rw > 0) {
+            shm_addr = @bitCast(good_rw);
+            const words: [*]volatile u32 = @ptrFromInt(shm_addr);
+            words[0] = 0x1994_CAFE;
+            words[1] = 0;
+            words[2] = 0;
+            passed += 1;
+        }
+    }
+
+    // [11] Phase C: posix_spawn("posix_child") + waitpid + cross-domain zero-copy SHM reply!
+    total += 1;
+    if (shm_addr != 0) {
+        const cpid = posix.posix_spawn("posix_child", 777, 500_000);
+        var wstatus: i32 = 0;
+        if (cpid > 0 and posix.waitpid(cpid, &wstatus, 0) == cpid) {
+            const words: [*]const volatile u32 = @ptrFromInt(shm_addr);
+            if (wstatus == (42 << 8) and words[1] == 0x5245_4D58 and words[2] == 777) {
+                passed += 1;
+            }
+        }
+        _ = posix.munmap(shm_addr, 4096);
+    }
+    if (shm_fd >= 3) _ = posix.close(shm_fd);
+
+    // [12] Phase C: /dev/v3d0 (12-QPU telemetry) + /dev/audio0 (44.1 kHz stereo PCM ring to Core 2!)
+    total += 1;
+    const v3d_fd = posix.open("/dev/v3d0", posix.O_RDONLY);
+    const aud_fd = posix.open("/dev/audio0", posix.O_WRONLY);
+    if (v3d_fd >= 3 and aud_fd >= 3) {
+        var vinfo: posix.V3dInfo = .{};
+        const vr = posix.read(v3d_fd, std.mem.asBytes(&vinfo));
+        var pcm: [128]i16 = @splat(0); // 64 stereo frames (256 bytes)
+        var i: usize = 0;
+        while (i < 64) : (i += 1) {
+            const s: i16 = if ((i & 16) != 0) 900 else -900;
+            pcm[i * 2] = s;
+            pcm[i * 2 + 1] = s;
+        }
+        const aw = posix.write(@intCast(aud_fd), std.mem.asBytes(&pcm));
+        if (vr == @sizeOf(posix.V3dInfo) and vinfo.qpus == 12 and aw == 256) {
+            passed += 1;
+        }
+    }
+    if (v3d_fd >= 3) _ = posix.close(v3d_fd);
+    if (aud_fd >= 3) _ = posix.close(aud_fd);
+
     var msg: [128]u8 = undefined;
     var pos: usize = 0;
     putStr(&msg, &pos, "[posix_rtos] pid=");
     putDec(&msg, &pos, posix.getpid());
     putStr(&msg, &pos, " core=");
     putDec(&msg, &pos, posix.sched_getcpu());
-    putStr(&msg, &pos, " PHASE-A+B RTOS: ");
+    putStr(&msg, &pos, " PHASE-A+B+C RTOS: ");
     putDec(&msg, &pos, passed);
     putStr(&msg, &pos, "/");
     putDec(&msg, &pos, total);

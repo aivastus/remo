@@ -61,7 +61,11 @@ pub const CAP_FS_READ: u32 = 1 << 3;
 pub const CAP_DEV_VSYNC: u32 = 1 << 4;
 pub const CAP_DEV_INPUT: u32 = 1 << 5;
 pub const CAP_DEV_DISPLAY: u32 = 1 << 6;
-pub const CAP_DEFAULT_USER: u32 = CAP_STDOUT | CAP_CLOCK | CAP_SLEEP | CAP_FS_READ | CAP_DEV_VSYNC | CAP_DEV_INPUT;
+pub const CAP_DEV_AUDIO: u32 = 1 << 7;
+pub const CAP_DEV_V3D: u32 = 1 << 8;
+pub const CAP_SPAWN: u32 = 1 << 9;
+pub const CAP_SHM: u32 = 1 << 10;
+pub const CAP_DEFAULT_USER: u32 = CAP_STDOUT | CAP_CLOCK | CAP_SLEEP | CAP_FS_READ | CAP_DEV_VSYNC | CAP_DEV_INPUT | CAP_DEV_AUDIO | CAP_DEV_V3D | CAP_SPAWN | CAP_SHM;
 pub const CAP_ALL: u32 = 0xFFFF_FFFF;
 
 /// Clean POSIX 64-bit Timespec (16 bytes, strictly aligned).
@@ -120,6 +124,16 @@ pub const InputEvent = extern struct {
     timestamp_us: u32 = 0,
 };
 
+/// Structured 24-byte hardware telemetry returned by `read("/dev/v3d0")`.
+pub const V3dInfo = extern struct {
+    ready: u32 = 0,
+    qpus: u32 = 0,
+    gpu_mhz: u32 = 0,
+    frames: u32 = 0,
+    triangles: u32 = 0,
+    render_us: u32 = 0,
+};
+
 pub const FdKind = enum(u8) {
     unused = 0,
     dev_null = 1,
@@ -132,6 +146,9 @@ pub const FdKind = enum(u8) {
     dev_display = 8,
     fs_file = 9,
     dev_pulse = 10,
+    dev_audio = 11,
+    dev_v3d = 12,
+    shm_obj = 13,
 };
 
 pub const FdEntry = struct {
@@ -215,6 +232,8 @@ pub fn resolvePath(raw: []const u8) ResolvedPath {
     if (std.mem.eql(u8, raw, "/dev/input0")) return .{ .device = .dev_input };
     if (std.mem.eql(u8, raw, "/dev/display0")) return .{ .device = .dev_display };
     if (std.mem.eql(u8, raw, "/dev/pulse")) return .{ .device = .dev_pulse };
+    if (std.mem.eql(u8, raw, "/dev/audio0")) return .{ .device = .dev_audio };
+    if (std.mem.eql(u8, raw, "/dev/v3d0")) return .{ .device = .dev_v3d };
     if (std.mem.startsWith(u8, raw, "/dev/")) return .invalid;
 
     // Strip leading slashes for REMOXFS relative path
@@ -273,6 +292,18 @@ pub fn openRights(kind: FdKind, proc_caps: u32, flags: u32) ?u32 {
         .dev_pulse => blk: {
             if (want_w) break :blk null;
             break :blk RIGHT_READ | RIGHT_STAT | RIGHT_POLL;
+        },
+        .dev_audio => blk: {
+            if ((proc_caps & CAP_DEV_AUDIO) == 0) break :blk null;
+            break :blk RIGHT_STAT | RIGHT_POLL | (if (want_w) RIGHT_WRITE else 0);
+        },
+        .dev_v3d => blk: {
+            if (want_w or (proc_caps & CAP_DEV_V3D) == 0) break :blk null;
+            break :blk RIGHT_READ | RIGHT_STAT | RIGHT_POLL;
+        },
+        .shm_obj => blk: {
+            if ((proc_caps & CAP_SHM) == 0) break :blk null;
+            break :blk RIGHT_READ | RIGHT_WRITE | RIGHT_STAT;
         },
         .fs_file => blk: {
             if (want_w) break :blk null; // Phase A REMOXFS POSIX access is read-only for PL0 sandboxes

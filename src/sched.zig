@@ -17,6 +17,7 @@ const foundation = @import("foundation.zig");
 const posix_vfs = @import("posix_vfs.zig");
 const remoxfs = @import("remoxfs.zig");
 const rt = @import("rt_partition.zig");
+const posix_shm = @import("posix_shm.zig");
 
 pub const MAX_PROCS: usize = 16;
 const STACK_SIZE: usize = 16384; // 16 KB stack per process
@@ -54,12 +55,15 @@ pub const CAP_ALL: u32 = posix_vfs.CAP_ALL;
 
 pub const PCB = struct {
     pid: u32 = 0,
+    parent_pid: u32 = 0,
     state: ProcState = .unused,
     priority: u8 = 2, // 0=realtime, 1=interactive, 2=normal, 3=idle
     core_affinity: i8 = -1, // -1 = any worker core (1..3), 0..3 = pinned
     running_core: u8 = 255,
     is_kernel: bool = true,
     domain_id: u8 = 0, // 0 = Kernel SVC, 1..8 = Hardware-isolated ARMv7 USR MMU Domain!
+    shm_domain_mask: u8 = 0, // Bits 0..3 = hardware-enforced SHM MMU Domains 9..12!
+    reaped: bool = false,
     sandbox_base: usize = 0, // 0x0600_0000 + slot*1MB (validated on every SVC pointer!)
     image_crc32: u32 = 0,
     caps: u32 = CAP_ALL,
@@ -139,6 +143,7 @@ fn recordTraceLocked(t_us: u64, cid: u32, reason: u8, from_pid: u32, to_pid: u32
 var sched_lock: smp.SpinLock = .{};
 pub var procs: [MAX_PROCS]PCB = @splat(.{});
 var pi_table: rt.PiTable = .{};
+var shm_table: posix_shm.ShmTable = .{};
 var last_pulse_vsync_seq: u32 = 0;
 var proc_stacks: [MAX_PROCS][STACK_SIZE]u8 align(16) = undefined;
 pub var core_stats: [4]CoreStats = @splat(.{});
@@ -177,9 +182,25 @@ fn recordSecurityTrapLocked(kind: []const u8, pid: u32, proc_name: []const u8, d
 inline fn applyProcDacr(slot: usize) void {
     if (!hw.IS_ARMV7) return;
     if (slot < MAX_PROCS and !procs[slot].is_kernel and procs[slot].domain_id > 0) {
-        mmu.setDacr(mmu.dacrForUserDomain(procs[slot].domain_id));
+        mmu.setDacr(mmu.dacrForUserAndShm(procs[slot].domain_id, procs[slot].shm_domain_mask));
     } else {
         mmu.setDacr(mmu.DACR_KERNEL);
+    }
+}
+
+fn releaseProcShmLocked(p: *PCB) void {
+    var s: u3 = 0;
+    while (s < posix_shm.MAX_SHM_REGIONS) : (s += 1) {
+        if ((p.shm_domain_mask & (@as(u8, 1) << s)) != 0) {
+            shm_table.release(s);
+        }
+    }
+    p.shm_domain_mask = 0;
+    for (&p.fds.slots) |*f| {
+        if (f.kind == .shm_obj) {
+            shm_table.release(f.last_seq);
+            f.* = .{};
+        }
     }
 }
 
@@ -191,10 +212,13 @@ pub const SYS_OPEN: u32 = 5;
 pub const SYS_CLOSE: u32 = 6;
 pub const SYS_LSEEK: u32 = 19;
 pub const SYS_GETPID: u32 = 20;
+pub const SYS_MUNMAP: u32 = 91;
 pub const SYS_FSTAT: u32 = 108;
+pub const SYS_WAITPID: u32 = 114;
 pub const SYS_YIELD: u32 = 158;
 pub const SYS_USLEEP: u32 = 162;
 pub const SYS_POLL: u32 = 168;
+pub const SYS_MMAP2: u32 = 192;
 pub const SYS_CLOCK_GETTIME: u32 = 263;
 pub const SYS_CLOCK_US: u32 = 265;
 pub const SYS_CLOCK_NANOSLEEP: u32 = 266;
@@ -202,6 +226,8 @@ pub const SYS_GETCPU: u32 = 345;
 pub const SYS_SET_PARTITION: u32 = 350;
 pub const SYS_PULSE_SEND: u32 = 351;
 pub const SYS_PI_MUTEX: u32 = 352;
+pub const SYS_POSIX_SPAWN: u32 = 353;
+pub const SYS_SHM_OPEN: u32 = 354;
 
 // POSIX-callable wrappers (invoke real ARM `svc #0` on ARMv7!)
 pub fn posixWrite(fd: u32, buf: []const u8) i32 {
@@ -329,7 +355,8 @@ pub fn exitCurrentProcess(code: i32) noreturn {
     const flags = sched_lock.lockIrqSave();
     const slot = core_stats[cid].cur_slot;
     if (slot < MAX_PROCS and procs[slot].pid != 0) {
-        // Release any PI mutexes held by this process and wake blocked waiters!
+        // Release any SHM domains & PI mutexes held by this process and wake blocked waiters!
+        releaseProcShmLocked(&procs[slot]);
         var woken: [rt.MAX_PI_MUTEXES]usize = undefined;
         const wn = pi_table.releaseAllOwned(slot, &woken);
         for (0..wn) |wi| {
@@ -418,6 +445,10 @@ pub fn spawnBound(name: []const u8, entry_addr: usize, sandbox_base: usize, doma
 }
 
 pub fn spawnBoundWithCrc(name: []const u8, entry_addr: usize, sandbox_base: usize, domain_id: u8, arg: usize, wcet_budget_us: u64, image_crc32: u32, bind: ?*const fn (u32) void) u32 {
+    return spawnBoundEx(name, entry_addr, sandbox_base, domain_id, arg, wcet_budget_us, image_crc32, 0, bind);
+}
+
+pub fn spawnBoundEx(name: []const u8, entry_addr: usize, sandbox_base: usize, domain_id: u8, arg: usize, wcet_budget_us: u64, image_crc32: u32, parent_pid: u32, bind: ?*const fn (u32) void) u32 {
     const flags = sched_lock.lockIrqSave();
     defer sched_lock.unlockIrqRestore(flags);
 
@@ -449,6 +480,7 @@ pub fn spawnBoundWithCrc(name: []const u8, entry_addr: usize, sandbox_base: usiz
 
     procs[s] = .{
         .pid = pid,
+        .parent_pid = parent_pid,
         .state = .ready,
         .priority = 2,
         .core_affinity = -1,
@@ -497,6 +529,7 @@ fn banishToSinCityLocked(
     p.kill_requested = false;
     p.sp = 0;
     p.pulses.clear();
+    releaseProcShmLocked(p);
     var woken: [rt.MAX_PI_MUTEXES]usize = undefined;
     const wn = pi_table.releaseAllOwned(slot, &woken);
     for (0..wn) |wi| {
@@ -557,6 +590,7 @@ pub fn init() void {
     for (&procs) |*p| p.* = .{};
     for (&core_stats) |*cs| cs.* = .{};
     pi_table = .{};
+    shm_table = .{};
     next_pid = 1;
 
     // Slot 0: PID 1 = Core 0 Master UI / Desktop / Net / Audio OS thread (pinned to Core 0)
@@ -1009,7 +1043,7 @@ fn pollFdRevents(p: *const PCB, entry: *const posix_vfs.FdEntry, events: i16) i1
     var rev: i16 = 0;
     switch (entry.kind) {
         .unused => return posix_vfs.POLLNVAL,
-        .dev_null, .dev_zero, .dev_clock, .dev_urandom, .dev_display => {
+        .dev_null, .dev_zero, .dev_clock, .dev_urandom, .dev_display, .dev_v3d, .dev_audio, .shm_obj => {
             if ((events & posix_vfs.POLLIN) != 0 and (entry.rights & posix_vfs.RIGHT_READ) != 0) rev |= posix_vfs.POLLIN;
             if ((events & posix_vfs.POLLOUT) != 0 and (entry.rights & posix_vfs.RIGHT_WRITE) != 0) rev |= posix_vfs.POLLOUT;
         },
@@ -1133,7 +1167,15 @@ export fn remoxSvcDispatch(nr: u32, a0: u32, a1: u32, a2: u32) callconv(.c) i32 
         SYS_CLOSE => {
             const slot = core_stats[cid].cur_slot;
             if (slot >= MAX_PROCS) return posix_vfs.EBADF;
-            return procs[slot].fds.close(@bitCast(a0));
+            const fd: i32 = @bitCast(a0);
+            if (procs[slot].fds.get(fd)) |e| {
+                if (e.kind == .shm_obj) {
+                    const fl = sched_lock.lockIrqSave();
+                    shm_table.release(e.last_seq);
+                    sched_lock.unlockIrqRestore(fl);
+                }
+            }
+            return procs[slot].fds.close(fd);
         },
         SYS_READ => {
             const slot = core_stats[cid].cur_slot;
@@ -1196,6 +1238,22 @@ export fn remoxSvcDispatch(nr: u32, a0: u32, a1: u32, a2: u32) callconv(.c) i32 
                     @memcpy(dst[0..bytes.len], bytes);
                     return @intCast(bytes.len);
                 },
+                .dev_v3d => {
+                    if (len < @sizeOf(posix_vfs.V3dInfo)) return posix_vfs.EINVAL;
+                    const v3d = @import("v3d.zig");
+                    const info = posix_vfs.V3dInfo{
+                        .ready = if (v3d.info.available) 1 else 0,
+                        .qpus = v3d.info.total_qpus,
+                        .gpu_mhz = v3d.info.v3d_hz / 1_000_000,
+                        .frames = v3d.info.frames_rendered,
+                        .triangles = v3d.info.last_tris,
+                        .render_us = v3d.info.last_ren_us,
+                    };
+                    const bytes = std.mem.asBytes(&info);
+                    @memcpy(dst[0..bytes.len], bytes);
+                    return @intCast(bytes.len);
+                },
+                .dev_audio, .shm_obj => return posix_vfs.EBADF,
                 .fs_file => {
                     var chunk: [512]u8 = undefined;
                     const to_read = @min(len, chunk.len);
@@ -1214,17 +1272,22 @@ export fn remoxSvcDispatch(nr: u32, a0: u32, a1: u32, a2: u32) callconv(.c) i32 
             const p = &procs[slot];
             const entry = p.fds.get(@bitCast(a0)) orelse return posix_vfs.EBADF;
             if ((entry.rights & posix_vfs.RIGHT_WRITE) == 0) return posix_vfs.EPERM;
-            const len: usize = @min(a2, 256);
+            const max_w: usize = if (entry.kind == .dev_audio) 4096 else 256;
+            const len: usize = @min(a2, max_w);
             if (len == 0) return 0;
             if (!validateUserBuf(p, a1, len, false)) return posix_vfs.EFAULT;
+            const ptr: [*]const u8 = @ptrFromInt(a1);
             switch (entry.kind) {
                 .dev_null, .dev_zero => return @intCast(len),
                 .dev_console => {
-                    const ptr: [*]const u8 = @ptrFromInt(a1);
                     const slice = ptr[0..len];
                     hw.uartPuts(slice);
                     log_mod.append(slice);
                     return @intCast(len);
+                },
+                .dev_audio => {
+                    const pushed = hdmi_audio.pushUserPcmBytes(ptr[0..len]);
+                    return @intCast(pushed);
                 },
                 else => return posix_vfs.EBADF,
             }
@@ -1403,6 +1466,115 @@ export fn remoxSvcDispatch(nr: u32, a0: u32, a1: u32, a2: u32) callconv(.c) i32 
                     return 0;
                 },
                 else => return posix_vfs.EINVAL,
+            }
+        },
+        SYS_SHM_OPEN => {
+            const slot = core_stats[cid].cur_slot;
+            if (slot >= MAX_PROCS) return posix_vfs.EBADF;
+            const p = &procs[slot];
+            if ((p.caps & posix_vfs.CAP_SHM) == 0) return posix_vfs.EPERM;
+            var name_buf: [64]u8 = undefined;
+            const name = readUserCstr(p, a0, &name_buf) orelse return posix_vfs.EFAULT;
+            const create = (a1 & 0x40) != 0; // O_CREAT = 0x40
+            const fl = sched_lock.lockIrqSave();
+            const shm_idx = shm_table.open(name, create) orelse {
+                sched_lock.unlockIrqRestore(fl);
+                return posix_vfs.ENOENT;
+            };
+            const fd = p.fds.allocFd() orelse {
+                shm_table.release(shm_idx);
+                sched_lock.unlockIrqRestore(fl);
+                return posix_vfs.EMFILE;
+            };
+            p.fds.slots[fd] = .{
+                .kind = .shm_obj,
+                .rights = posix_vfs.RIGHT_READ | posix_vfs.RIGHT_WRITE | posix_vfs.RIGHT_STAT,
+                .flags = a1,
+                .file_size = posix_shm.SHM_STRIDE,
+                .last_seq = @intCast(shm_idx),
+            };
+            sched_lock.unlockIrqRestore(fl);
+            return @intCast(fd);
+        },
+        SYS_MMAP2 => {
+            // mmap(fd, len, prot) -> strictly W^X (forbids PROT_EXEC!), enables hardware SHM Domain 9..12!
+            const slot = core_stats[cid].cur_slot;
+            if (slot >= MAX_PROCS) return posix_vfs.EBADF;
+            const p = &procs[slot];
+            if ((p.caps & posix_vfs.CAP_SHM) == 0) return posix_vfs.EPERM;
+            if (!posix_shm.ShmTable.validateMmap(a2, a1)) return posix_vfs.EACCES;
+            const entry = p.fds.get(@bitCast(a0)) orelse return posix_vfs.EBADF;
+            if (entry.kind != .shm_obj or entry.last_seq >= posix_shm.MAX_SHM_REGIONS) return posix_vfs.EINVAL;
+            const s: u3 = @intCast(entry.last_seq);
+            const fl = sched_lock.lockIrqSave();
+            if ((p.shm_domain_mask & (@as(u8, 1) << s)) == 0) {
+                p.shm_domain_mask |= (@as(u8, 1) << s);
+                shm_table.regions[s].ref_count +|= 1;
+            }
+            applyProcDacr(slot);
+            sched_lock.unlockIrqRestore(fl);
+            return @bitCast(@as(u32, @truncate(posix_shm.ShmTable.baseAddr(s))));
+        },
+        SYS_MUNMAP => {
+            const slot = core_stats[cid].cur_slot;
+            if (slot >= MAX_PROCS) return posix_vfs.EBADF;
+            const p = &procs[slot];
+            const s_idx = posix_shm.ShmTable.slotForAddr(a0) orelse return posix_vfs.EINVAL;
+            const s: u3 = @intCast(s_idx);
+            const fl = sched_lock.lockIrqSave();
+            if ((p.shm_domain_mask & (@as(u8, 1) << s)) != 0) {
+                p.shm_domain_mask &= ~(@as(u8, 1) << s);
+                shm_table.release(s);
+                applyProcDacr(slot);
+            }
+            sched_lock.unlockIrqRestore(fl);
+            return 0;
+        },
+        SYS_POSIX_SPAWN => {
+            const slot = core_stats[cid].cur_slot;
+            if (slot >= MAX_PROCS) return posix_vfs.EBADF;
+            const p = &procs[slot];
+            if ((p.caps & posix_vfs.CAP_SPAWN) == 0) return posix_vfs.EPERM;
+            var name_buf: [64]u8 = undefined;
+            const query = readUserCstr(p, a0, &name_buf) orelse return posix_vfs.EFAULT;
+            const child_pid = @import("app_loader.zig").spawnForParent(query, a1, a2, p.pid);
+            if (child_pid == 0) return posix_vfs.ENOENT;
+            return @intCast(child_pid);
+        },
+        SYS_WAITPID => {
+            // waitpid(pid_or_neg1, status_ptr_or_0, options) — WNOHANG = 1
+            const slot = core_stats[cid].cur_slot;
+            if (slot >= MAX_PROCS) return posix_vfs.EBADF;
+            const p = &procs[slot];
+            const want_pid: i32 = @bitCast(a0);
+            if (a1 != 0 and !validateUserBuf(p, a1, 4, true)) return posix_vfs.EFAULT;
+            const nohang = (a2 & 1) != 0;
+
+            while (true) {
+                const fl = sched_lock.lockIrqSave();
+                var has_child = false;
+                for (4..MAX_PROCS) |idx| {
+                    const ch = &procs[idx];
+                    if (ch.state == .unused or ch.reaped or ch.parent_pid != p.pid) continue;
+                    if (want_pid > 0 and ch.pid != @as(u32, @intCast(want_pid))) continue;
+                    has_child = true;
+                    if (ch.state == .zombie or ch.state == .sin_city) {
+                        const cpid = ch.pid;
+                        const wstatus: i32 = if (ch.state == .sin_city) 9 else (@as(i32, ch.exit_code & 0xFF) << 8);
+                        ch.reaped = true;
+                        ch.parent_pid = 0;
+                        sched_lock.unlockIrqRestore(fl);
+                        if (a1 != 0) {
+                            const out_p: *align(1) i32 = @ptrFromInt(a1);
+                            out_p.* = wstatus;
+                        }
+                        return @intCast(cpid);
+                    }
+                }
+                sched_lock.unlockIrqRestore(fl);
+                if (!has_child) return posix_vfs.ENOENT;
+                if (nohang) return 0;
+                sleepUntilUs(cid, hw.nowUs() + 2000);
             }
         },
         SYS_EXIT => {

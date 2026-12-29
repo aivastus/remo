@@ -1,3 +1,4 @@
+const std = @import("std");
 const hw = @import("hw.zig");
 
 // BCM2835/2836/2837 HD block (PERIPH_BASE + 0x808000)
@@ -118,6 +119,57 @@ pub fn popTapStereo1024(out_l: *[1024]i16, out_r: *[1024]i16) bool {
     }
     @atomicStore(u32, &tap_rd, rd +% 1024, .release);
     return true;
+}
+
+// Lock-free SPSC User-Space `/dev/audio0` 44.1 kHz Stereo PCM Ring (8192 stereo frames = ~185 ms).
+// Standalone PL0 POSIX apps write stereo i16 PCM frames via `/dev/audio0`; Core 2 mixes them smoothly into HDMI MAI!
+const USER_PCM_FRAMES: usize = 8192;
+const USER_PCM_MASK: usize = USER_PCM_FRAMES - 1;
+var user_pcm_l: [USER_PCM_FRAMES]i16 align(32) = @splat(0);
+var user_pcm_r: [USER_PCM_FRAMES]i16 align(32) = @splat(0);
+var user_pcm_wr: u32 align(32) = 0;
+var user_pcm_rd: u32 align(32) = 0;
+pub var user_pcm_writes: u32 = 0;
+
+pub fn pushUserPcmBytes(bytes: []const u8) usize {
+    const frames = bytes.len / 4; // 4 bytes per stereo i16 frame (L, R)
+    if (frames == 0) return 0;
+    var wr = @atomicLoad(u32, &user_pcm_wr, .monotonic);
+    const rd = @atomicLoad(u32, &user_pcm_rd, .acquire);
+    const free: usize = USER_PCM_FRAMES - 1 - @as(usize, @intCast((wr -% rd) & USER_PCM_MASK));
+    const n = @min(frames, free);
+    var i: usize = 0;
+    while (i < n) : (i += 1) {
+        const idx: usize = @intCast((wr +% @as(u32, @intCast(i))) & USER_PCM_MASK);
+        user_pcm_l[idx] = std.mem.readInt(i16, bytes[i * 4 ..][0..2], .little);
+        user_pcm_r[idx] = std.mem.readInt(i16, bytes[i * 4 + 2 ..][0..2], .little);
+    }
+    wr +%= @intCast(n);
+    @atomicStore(u32, &user_pcm_wr, wr, .release);
+    if (n > 0) _ = @atomicRmw(u32, &user_pcm_writes, .Add, 1, .monotonic);
+    return n * 4;
+}
+
+pub fn popUserPcmMix(out: []i16) void {
+    const frames = out.len / 2;
+    const wr = @atomicLoad(u32, &user_pcm_wr, .acquire);
+    var rd = @atomicLoad(u32, &user_pcm_rd, .monotonic);
+    const avail: usize = @intCast((wr -% rd) & USER_PCM_MASK);
+    const n = @min(frames, avail);
+    var i: usize = 0;
+    while (i < n) : (i += 1) {
+        const idx: usize = @intCast((rd +% @as(u32, @intCast(i))) & USER_PCM_MASK);
+        out[i * 2] = user_pcm_l[idx];
+        out[i * 2 + 1] = user_pcm_r[idx];
+    }
+    while (i < frames) : (i += 1) {
+        out[i * 2] = 0;
+        out[i * 2 + 1] = 0;
+    }
+    if (n > 0) {
+        rd +%= @intCast(n);
+        @atomicStore(u32, &user_pcm_rd, rd, .release);
+    }
 }
 
 pub fn tapAvailFrames() u32 {

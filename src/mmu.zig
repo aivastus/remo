@@ -21,13 +21,27 @@ const DESC_S: u32 = 1 << 16;
 
 pub const USER_SANDBOX_MB_START: u32 = 96; // 0x0600_0000 (8 x 1MB isolated user domains 1..8)
 pub const USER_SANDBOX_COUNT: u32 = 8;
+pub const SHM_MB_START: u32 = 104; // 0x0680_0000 (4 x 1MB isolated W^X SHM domains 9..12!)
+pub const SHM_COUNT: u32 = 4;
 pub const DACR_KERNEL: u32 = 0x5555_5555; // All 16 domains = Client (kernel honors AP bits)
 
 pub inline fn dacrForUserDomain(domain_id: u8) u32 {
+    return dacrForUserAndShm(domain_id, 0);
+}
+
+pub inline fn dacrForUserAndShm(domain_id: u8, shm_mask: u8) u32 {
     if (domain_id == 0 or domain_id > 15) return DACR_KERNEL;
     // Domain 0 = Client (AP=01 blocks USR access to kernel+MMIO!), ONLY domain_id = Client (AP=11),
-    // all other user app domains = 00 (No Access -> instant hardware Domain Fault!)
-    return (@as(u32, 1) << 0) | (@as(u32, 1) << (@as(u5, @truncate(domain_id)) * 2));
+    // plus any explicitly mmap()'d SHM domains (9..12, AP=11 + XN!).
+    var dacr: u32 = (@as(u32, 1) << 0) | (@as(u32, 1) << (@as(u5, @truncate(domain_id)) * 2));
+    var s: u3 = 0;
+    while (s < SHM_COUNT) : (s += 1) {
+        if ((shm_mask & (@as(u8, 1) << s)) != 0) {
+            const dom: u5 = @intCast(9 + @as(u32, s));
+            dacr |= (@as(u32, 1) << (dom * 2));
+        }
+    }
+    return dacr;
 }
 
 pub inline fn setDacr(val: u32) void {
@@ -196,6 +210,11 @@ pub fn enable(vc_mem_base: usize, vc_mem_size: usize) MmuReport {
             // Hardware-isolated 1 MB User App Sandbox (Domain 1..8, AP=11 User RW!)
             const dom: u32 = (mb - USER_SANDBOX_MB_START) + 1;
             attrs = ATTR_NORMAL_WBWA | share_bit;
+            ap_dom = DESC_AP_USER_RW | (dom << 5);
+        } else if (hw.IS_ARMV7 and mb >= SHM_MB_START and mb < SHM_MB_START + SHM_COUNT) {
+            // Hardware-isolated 1 MB W^X Shared Memory Arena (Domains 9..12, AP=11 User RW, strictly XN!)
+            const dom: u32 = (mb - SHM_MB_START) + 9;
+            attrs = ATTR_NORMAL_WBWA | share_bit | DESC_XN;
             ap_dom = DESC_AP_USER_RW | (dom << 5);
         } else if (mb < periph_mb) {
             // Kernel Normal RAM: Write-Back Write-Allocate Cacheable, Kernel-ONLY!
