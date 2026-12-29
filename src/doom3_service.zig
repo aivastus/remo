@@ -170,9 +170,21 @@ var g_rng: u32 = 0x1D4F_D003;
 var g_using_real_assets: bool = false;
 var g_has_proc_map: bool = false;
 var g_in_menu: bool = false;
-var g_menu_sel: u8 = 0; // 0=New Game (Mars City), 1=Select Level (01..28), 2=Mars City 2 Invasion
+var g_menu_tab: u8 = 0; // 0=Main, 1=NewGame, 2=LoadGame, 3=Multiplayer, 4=Options, 5=Mods, 6=Updates, 7=Credits
+var g_menu_sel: u8 = 0; // 0..7 on Main bar: NEW GAME, LOAD GAME, MULTIPLAYER, OPTIONS, MODS, UPDATES, CREDITS, EXIT
+var g_menu_sub_sel: u8 = 0;
+var g_menu_diff: u8 = 1; // 0=Recruit, 1=Marine, 2=Veteran, 3=Nightmare
 var g_menu_level: u8 = 0; // 0..27 across all 27 Doom 3 campaign levels + Tomiko Reactor
+var g_menu_page: u8 = 0; // 0..3 (7 levels per page in Load Game)
 var g_menu_cd: f32 = 0.0;
+var g_menu_cur_x: f32 = 640.0;
+var g_menu_cur_y: f32 = 420.0;
+var g_menu_prev_click: bool = false;
+var g_menu_exit_req: bool = false;
+var g_menu_intro_req: bool = false;
+var g_opt_sens: u8 = 1; // 0=LOW (0.7x), 1=NORMAL (1.0x), 2=HIGH (1.45x)
+var g_opt_crosshair: bool = true;
+var g_opt_start_light: bool = true;
 var g_active_level: u8 = 0;
 var g_intro_banner_t: f32 = 0.0;
 var g_cur_area: u32 = 0;
@@ -2633,13 +2645,114 @@ fn svcInit(callbacks: *const abi.Doom3Host, w: u32, h: u32, native_4k: u32, use_
     g_cam_locked = false;
     g_cam_nohud = false;
     g_in_menu = true;
+    g_menu_tab = 0;
     g_menu_sel = 0;
+    g_menu_sub_sel = 0;
     g_menu_level = 0;
+    g_menu_page = 0;
     g_menu_cd = 0.25;
+    g_menu_cur_x = @as(f32, @floatFromInt(g_w)) * 0.5;
+    g_menu_cur_y = @as(f32, @floatFromInt(g_h)) * 0.62;
+    g_menu_prev_click = false;
+    g_menu_exit_req = false;
+    g_menu_intro_req = false;
     g_active_level = 0;
     g_intro_banner_t = 0.0;
     resetGameplay();
     return @intCast(g_num_quads);
+}
+
+const MenuRect = struct { x: i32, y: i32, w: i32, h: i32 };
+inline fn hitMenuRect(mx: f32, my: f32, r: MenuRect) bool {
+    const ix: i32 = @intFromFloat(mx);
+    const iy: i32 = @intFromFloat(my);
+    return ix >= r.x and ix < r.x + r.w and iy >= r.y and iy < r.y + r.h;
+}
+
+fn menuBoxMetrics(w: u32, h: u32) struct { bx0: i32, bw: i32, bh: i32 } {
+    const bw: i32 = @intCast(@min(w, (h * 4) / 3));
+    const bx0: i32 = @intCast((w - @as(u32, @intCast(bw))) >> 1);
+    return .{ .bx0 = bx0, .bw = bw, .bh = @intCast(h) };
+}
+
+fn menuBottomBarRects(w: u32, h: u32) [8]MenuRect {
+    const m = menuBoxMetrics(w, h);
+    const top_y = @divTrunc(m.bh * 805, 1000);
+    const top_h = @divTrunc(m.bh * 58, 1000);
+    const bot_y = top_y + top_h + @divTrunc(m.bh * 14, 1000);
+    const bot_h = @divTrunc(m.bh * 46, 1000);
+    const btn_w = @divTrunc(m.bw * 292, 1000);
+    const gap = @divTrunc(m.bw * 16, 1000);
+    const row_x0 = m.bx0 + @divTrunc(m.bw * 44, 1000);
+    const sub_w = @divTrunc(m.bw * 142, 1000);
+    const sub_x0 = m.bx0 + m.bw - sub_w * 4 - @divTrunc(m.bw * 24, 1000);
+    return .{
+        .{ .x = row_x0 + 0 * (btn_w + gap), .y = top_y, .w = btn_w, .h = top_h }, // 0: NEW GAME
+        .{ .x = row_x0 + 1 * (btn_w + gap), .y = top_y, .w = btn_w, .h = top_h }, // 1: LOAD GAME
+        .{ .x = row_x0 + 2 * (btn_w + gap), .y = top_y, .w = btn_w, .h = top_h }, // 2: MULTIPLAYER
+        .{ .x = m.bx0 + @divTrunc(m.bw * 44, 1000), .y = bot_y, .w = @divTrunc(m.bw * 195, 1000), .h = bot_h }, // 3: OPTIONS
+        .{ .x = sub_x0 + 0 * sub_w, .y = bot_y, .w = sub_w, .h = bot_h }, // 4: MODS
+        .{ .x = sub_x0 + 1 * sub_w, .y = bot_y, .w = sub_w, .h = bot_h }, // 5: UPDATES
+        .{ .x = sub_x0 + 2 * sub_w, .y = bot_y, .w = sub_w, .h = bot_h }, // 6: CREDITS
+        .{ .x = sub_x0 + 3 * sub_w, .y = bot_y, .w = sub_w, .h = bot_h }, // 7: EXIT
+    };
+}
+
+fn menuModalRect(w: u32, h: u32) MenuRect {
+    const m = menuBoxMetrics(w, h);
+    const pw = @divTrunc(m.bw * 78, 100);
+    const ph = @divTrunc(m.bh * 56, 100);
+    return .{
+        .x = m.bx0 + @divTrunc(m.bw - pw, 2),
+        .y = @divTrunc(m.bh * 18, 100),
+        .w = pw,
+        .h = ph,
+    };
+}
+
+fn launchFromMenu(level_idx: u8) void {
+    g_menu_tab = 0;
+    startLevel(level_idx);
+    g_flashlight_on = g_opt_start_light;
+    // Apply selected Doom 3 difficulty (Recruit 0.7x, Marine 1.0x, Veteran 1.35x, Nightmare 1.8x HP)!
+    const hp_mul: f32 = switch (g_menu_diff) {
+        0 => 0.70,
+        1 => 1.00,
+        2 => 1.35,
+        else => 1.80,
+    };
+    for (&g_enemies) |*e| {
+        if (!e.alive) continue;
+        e.max_hp *= hp_mul;
+        e.hp = e.max_hp;
+    }
+}
+
+fn activateBottomBar(idx: u8) void {
+    g_sfx.trigger(11);
+    switch (idx) {
+        0 => {
+            g_menu_tab = 1; // NEW GAME
+            g_menu_sub_sel = 0;
+        },
+        1 => {
+            g_menu_tab = 2; // LOAD GAME (28 Levels)
+            g_menu_sub_sel = 0;
+        },
+        2 => {
+            g_menu_tab = 3; // MULTIPLAYER (Tomiko Reactor d3dm1!)
+            g_menu_sub_sel = 0;
+        },
+        3 => {
+            g_menu_tab = 4; // OPTIONS
+            g_menu_sub_sel = 0;
+        },
+        4 => g_menu_tab = 5, // MODS
+        5 => g_menu_tab = 6, // UPDATES
+        6 => g_menu_tab = 7, // CREDITS
+        7 => g_menu_exit_req = true, // EXIT -> 4K Desktop!
+        else => {},
+    }
 }
 
 fn svcStepAndSnap(
@@ -2669,38 +2782,241 @@ fn svcStepAndSnap(
     } else if (g_in_menu) {
         g_world_time += dt;
         if (g_menu_cd > 0.0) g_menu_cd = @max(0.0, g_menu_cd - dt);
-        if (g_menu_cd <= 0.0) {
-            if (move_f > 0.4) {
-                g_menu_sel = (g_menu_sel + 2) % 3;
-                g_menu_cd = 0.20;
-                g_sfx.trigger(11);
-            } else if (move_f < -0.4) {
-                g_menu_sel = (g_menu_sel + 1) % 3;
-                g_menu_cd = 0.20;
-                g_sfx.trigger(11);
-            } else if (g_menu_sel == 1 and (move_s > 0.4 or weapon_req == 10)) {
-                g_menu_level = (g_menu_level + 1) % 28;
-                g_menu_cd = 0.16;
-                g_sfx.trigger(11);
-            } else if (g_menu_sel == 1 and (move_s < -0.4 or weapon_req == 11)) {
-                g_menu_level = (g_menu_level + 27) % 28;
-                g_menu_cd = 0.16;
-                g_sfx.trigger(11);
-            } else if (weapon_req == 0) {
-                g_sfx.trigger(11);
-                startLevel(0); // Mars City Arrival
-            } else if (weapon_req == 1) {
-                g_sfx.trigger(11);
-                startLevel(g_menu_level);
-            } else if (weapon_req == 2) {
-                g_sfx.trigger(11);
-                startLevel(2); // Mars City 2 Invasion!
-            } else if (fire != 0 or (action_flags & 2) != 0 or (action_flags & 8) != 0) {
-                g_sfx.trigger(11);
-                const target_lvl: u8 = if (g_menu_sel == 0) 0 else if (g_menu_sel == 1) g_menu_level else 2;
-                startLevel(target_lvl);
+
+        // Live mouse cursor + DualSense right-stick cursor movement!
+        const mouse_moved = (@abs(dyaw) > 0.0005 or @abs(dpitch) > 0.0005);
+        if (mouse_moved) {
+            const fw = @as(f32, @floatFromInt(g_w));
+            const fh = @as(f32, @floatFromInt(g_h));
+            g_menu_cur_x = std.math.clamp(g_menu_cur_x + dyaw * 240.0, 4.0, fw - 4.0);
+            g_menu_cur_y = std.math.clamp(g_menu_cur_y - dpitch * 260.0, 4.0, fh - 4.0);
+        }
+
+        const bar_rects = menuBottomBarRects(g_w, g_h);
+        const modal = menuModalRect(g_w, g_h);
+        if (mouse_moved) {
+            for (bar_rects, 0..) |r, bi| {
+                if (hitMenuRect(g_menu_cur_x, g_menu_cur_y, r)) {
+                    if (g_menu_sel != @as(u8, @intCast(bi))) {
+                        g_menu_sel = @intCast(bi);
+                        g_sfx.trigger(11);
+                    }
+                    break;
+                }
             }
         }
+
+        const click_now = (fire != 0);
+        const click_edge = click_now and !g_menu_prev_click;
+        g_menu_prev_click = click_now;
+        const enter_edge = ((action_flags & 8) != 0) or ((action_flags & 2) != 0 and g_menu_cd <= 0.0);
+        const back_edge = ((action_flags & 32) != 0) or ((action_flags & 4) != 0);
+
+        if (back_edge and g_menu_tab != 0) {
+            g_menu_tab = 0;
+            g_menu_cd = 0.20;
+            g_sfx.trigger(11);
+        }
+
+        // Mouse click hit-testing (bottom bar always active + active sub-panel controls!)
+        var handled_click = false;
+        if (click_edge) {
+            for (bar_rects, 0..) |r, bi| {
+                if (hitMenuRect(g_menu_cur_x, g_menu_cur_y, r)) {
+                    g_menu_sel = @intCast(bi);
+                    activateBottomBar(@intCast(bi));
+                    handled_click = true;
+                    break;
+                }
+            }
+            if (!handled_click and g_menu_tab != 0 and hitMenuRect(g_menu_cur_x, g_menu_cur_y, modal)) {
+                const rel_y = @as(i32, @intFromFloat(g_menu_cur_y)) - modal.y;
+                const rel_x = @as(i32, @intFromFloat(g_menu_cur_x)) - modal.x;
+                if (g_menu_tab == 1) {
+                    // NEW GAME: Difficulty rows (y=70..235), Level row (y=245..295), Start/Back (y=310..380)
+                    if (rel_y >= 70 and rel_y < 230) {
+                        g_menu_diff = @intCast(std.math.clamp(@divTrunc(rel_y - 70, 40), 0, 3));
+                        g_sfx.trigger(11);
+                    } else if (rel_y >= 240 and rel_y < 295) {
+                        g_menu_level = if (rel_x < @divTrunc(modal.w, 2)) (g_menu_level + 27) % 28 else (g_menu_level + 1) % 28;
+                        g_sfx.trigger(11);
+                    } else if (rel_y >= 305) {
+                        if (rel_x < @divTrunc(modal.w * 65, 100)) {
+                            g_sfx.trigger(11);
+                            launchFromMenu(g_menu_level);
+                        } else {
+                            g_menu_tab = 0;
+                            g_sfx.trigger(11);
+                        }
+                    }
+                } else if (g_menu_tab == 2) {
+                    // LOAD GAME: 7 level rows (y=68..315) + PREV/NEXT/BACK bottom (y=325..390)
+                    if (rel_y >= 68 and rel_y < 320) {
+                        const row: u8 = @intCast(std.math.clamp(@divTrunc(rel_y - 68, 36), 0, 6));
+                        const lid: u8 = g_menu_page * 7 + row;
+                        if (lid < 28) {
+                            g_menu_level = lid;
+                            g_sfx.trigger(11);
+                            launchFromMenu(lid);
+                        }
+                    } else if (rel_y >= 320) {
+                        if (rel_x < @divTrunc(modal.w, 3)) {
+                            g_menu_page = (g_menu_page + 3) % 4;
+                        } else if (rel_x < @divTrunc(modal.w * 2, 3)) {
+                            g_menu_page = (g_menu_page + 1) % 4;
+                        } else {
+                            g_menu_tab = 0;
+                        }
+                        g_sfx.trigger(11);
+                    }
+                } else if (g_menu_tab == 3) {
+                    // MULTIPLAYER: 2 arena cards + BACK
+                    if (rel_y >= 80 and rel_y < 185) {
+                        g_sfx.trigger(11);
+                        launchFromMenu(27); // Tomiko Reactor d3dm1 Photoreal D3M5!
+                    } else if (rel_y >= 195 and rel_y < 300) {
+                        g_sfx.trigger(11);
+                        launchFromMenu(2); // Mars City 2 Arena D3M5!
+                    } else if (rel_y >= 310) {
+                        g_menu_tab = 0;
+                        g_sfx.trigger(11);
+                    }
+                } else if (g_menu_tab == 4) {
+                    // OPTIONS: 4 interactive rows + BACK
+                    if (rel_y >= 75 and rel_y < 125) {
+                        g_opt_start_light = !g_opt_start_light;
+                        g_sfx.trigger(11);
+                    } else if (rel_y >= 130 and rel_y < 180) {
+                        g_opt_sens = (g_opt_sens + 1) % 3;
+                        g_sfx.trigger(11);
+                    } else if (rel_y >= 185 and rel_y < 235) {
+                        g_opt_crosshair = !g_opt_crosshair;
+                        g_sfx.trigger(11);
+                    } else if (rel_y >= 240 and rel_y < 295) {
+                        g_menu_intro_req = true;
+                        g_sfx.trigger(11);
+                    } else if (rel_y >= 310) {
+                        g_menu_tab = 0;
+                        g_sfx.trigger(11);
+                    }
+                } else {
+                    // MODS / UPDATES / CREDITS -> click closes back to Main
+                    g_menu_tab = 0;
+                    g_sfx.trigger(11);
+                }
+                handled_click = true;
+            }
+        }
+
+        // Keyboard / DualSense navigation (works seamlessly alongside mouse!)
+        if (!handled_click and g_menu_cd <= 0.0) {
+            if (g_menu_tab == 0) {
+                if (move_s > 0.4 or weapon_req == 10) {
+                    g_menu_sel = (g_menu_sel + 1) % 8;
+                    g_menu_cd = 0.18;
+                    g_sfx.trigger(11);
+                } else if (move_s < -0.4 or weapon_req == 11) {
+                    g_menu_sel = (g_menu_sel + 7) % 8;
+                    g_menu_cd = 0.18;
+                    g_sfx.trigger(11);
+                } else if (move_f > 0.4) {
+                    g_menu_sel = if (g_menu_sel >= 3) 0 else g_menu_sel;
+                    g_menu_cd = 0.18;
+                    g_sfx.trigger(11);
+                } else if (move_f < -0.4) {
+                    g_menu_sel = if (g_menu_sel < 3) 3 else g_menu_sel;
+                    g_menu_cd = 0.18;
+                    g_sfx.trigger(11);
+                } else if (enter_edge or click_edge) {
+                    g_menu_cd = 0.22;
+                    activateBottomBar(g_menu_sel);
+                }
+            } else if (g_menu_tab == 1) {
+                if (move_f > 0.4) {
+                    g_menu_diff = (g_menu_diff + 3) % 4;
+                    g_menu_cd = 0.18;
+                    g_sfx.trigger(11);
+                } else if (move_f < -0.4) {
+                    g_menu_diff = (g_menu_diff + 1) % 4;
+                    g_menu_cd = 0.18;
+                    g_sfx.trigger(11);
+                } else if (move_s > 0.4 or weapon_req == 10) {
+                    g_menu_level = (g_menu_level + 1) % 28;
+                    g_menu_cd = 0.15;
+                    g_sfx.trigger(11);
+                } else if (move_s < -0.4 or weapon_req == 11) {
+                    g_menu_level = (g_menu_level + 27) % 28;
+                    g_menu_cd = 0.15;
+                    g_sfx.trigger(11);
+                } else if (enter_edge) {
+                    g_sfx.trigger(11);
+                    launchFromMenu(g_menu_level);
+                }
+            } else if (g_menu_tab == 2) {
+                if (move_f > 0.4) {
+                    g_menu_level = (g_menu_level + 27) % 28;
+                    g_menu_page = g_menu_level / 7;
+                    g_menu_cd = 0.15;
+                    g_sfx.trigger(11);
+                } else if (move_f < -0.4) {
+                    g_menu_level = (g_menu_level + 1) % 28;
+                    g_menu_page = g_menu_level / 7;
+                    g_menu_cd = 0.15;
+                    g_sfx.trigger(11);
+                } else if (move_s > 0.4 or weapon_req == 10) {
+                    g_menu_page = (g_menu_page + 1) % 4;
+                    g_menu_level = g_menu_page * 7;
+                    g_menu_cd = 0.18;
+                    g_sfx.trigger(11);
+                } else if (move_s < -0.4 or weapon_req == 11) {
+                    g_menu_page = (g_menu_page + 3) % 4;
+                    g_menu_level = g_menu_page * 7;
+                    g_menu_cd = 0.18;
+                    g_sfx.trigger(11);
+                } else if (enter_edge) {
+                    g_sfx.trigger(11);
+                    launchFromMenu(g_menu_level);
+                }
+            } else if (g_menu_tab == 3) {
+                if (move_f > 0.4 or move_f < -0.4) {
+                    g_menu_sub_sel ^= 1;
+                    g_menu_cd = 0.18;
+                    g_sfx.trigger(11);
+                } else if (enter_edge) {
+                    g_sfx.trigger(11);
+                    launchFromMenu(if (g_menu_sub_sel == 0) 27 else 2);
+                }
+            } else if (g_menu_tab == 4) {
+                if (move_f > 0.4) {
+                    g_menu_sub_sel = (g_menu_sub_sel + 3) % 4;
+                    g_menu_cd = 0.18;
+                    g_sfx.trigger(11);
+                } else if (move_f < -0.4) {
+                    g_menu_sub_sel = (g_menu_sub_sel + 1) % 4;
+                    g_menu_cd = 0.18;
+                    g_sfx.trigger(11);
+                } else if (enter_edge or move_s > 0.4 or move_s < -0.4) {
+                    g_menu_cd = 0.20;
+                    g_sfx.trigger(11);
+                    switch (g_menu_sub_sel) {
+                        0 => g_opt_start_light = !g_opt_start_light,
+                        1 => g_opt_sens = (g_opt_sens + 1) % 3,
+                        2 => g_opt_crosshair = !g_opt_crosshair,
+                        else => g_menu_intro_req = true,
+                    }
+                }
+            } else if (enter_edge) {
+                g_menu_tab = 0;
+                g_menu_cd = 0.20;
+                g_sfx.trigger(11);
+            }
+        }
+
+        const exit_bit: u32 = if (g_menu_exit_req) (1 << 14) else 0;
+        const intro_bit: u32 = if (g_menu_intro_req) (1 << 15) else 0;
+        g_menu_exit_req = false;
+        g_menu_intro_req = false;
+
         g_tl_snap.in_menu = g_in_menu;
         g_tl_snap.world_time = g_world_time;
         g_tl_snap.cam = .{
@@ -2718,7 +3034,7 @@ fn svcStepAndSnap(
             .min_y = if (g_native_4k) -1280.0 else -200.0,
             .max_y = if (g_native_4k) 1280.0 else @as(f32, @floatFromInt(g_h)) + 200.0,
         };
-        return 100 | (1 << 13);
+        return 100 | (1 << 13) | exit_bit | intro_bit;
     }
 
     if (g_intro_banner_t > 0.0) g_intro_banner_t = @max(0.0, g_intro_banner_t - dt);
@@ -2856,8 +3172,9 @@ fn svcStepAndSnap(
         } else if (weapon_req == 11) {
             g_weapon = (g_weapon + 2) % 3;
         }
-        g_yaw += dyaw;
-        g_pitch = std.math.clamp(g_pitch + dpitch, -0.75, 0.75);
+        const sens_mul: f32 = if (g_opt_sens == 0) 0.70 else if (g_opt_sens == 2) 1.45 else 1.0;
+        g_yaw += dyaw * sens_mul;
+        g_pitch = std.math.clamp(g_pitch + dpitch * sens_mul, -0.75, 0.75);
         const sprint_mul: f32 = if ((action_flags & 2) != 0) 1.52 else 1.0;
         const spd: f32 = 6.2 * sprint_mul * dt;
         const sy = @sin(g_yaw);
@@ -3197,6 +3514,290 @@ fn drawDoom3Text(fb: [*]u32, pitch: u32, w: u32, h: u32, x0: u32, y0: u32, text:
     }
 }
 
+fn drawAlphaRect(fb: [*]u32, pitch: u32, w: u32, h: u32, x0_i: i32, y0_i: i32, rw_i: i32, rh_i: i32, sr: u32, sg: u32, sb: u32, alpha: u32) void {
+    if (rw_i <= 0 or rh_i <= 0) return;
+    const x0: u32 = @intCast(@max(x0_i, 0));
+    const y0: u32 = @intCast(@max(y0_i, 0));
+    const x1: u32 = @min(w, @as(u32, @intCast(@max(x0_i + rw_i, 0))));
+    const y1: u32 = @min(h, @as(u32, @intCast(@max(y0_i + rh_i, 0))));
+    var y = y0;
+    while (y < y1) : (y += 1) {
+        const row = fb + y * pitch;
+        var x = x0;
+        while (x < x1) : (x += 1) {
+            row[x] = blendPixel(row[x], sr, sg, sb, alpha);
+        }
+    }
+}
+
+/// Slanted metallic-blue UAC trapezoidal button matching Classic Doom 3's exact `mainmenu.gui`!
+fn drawSlantedUacButton(fb: [*]u32, pitch: u32, w: u32, h: u32, r: MenuRect, selected: bool, slant: i32) void {
+    if (r.w <= 4 or r.h <= 4) return;
+    var dy: i32 = 0;
+    while (dy < r.h) : (dy += 1) {
+        const py_i = r.y + dy;
+        if (py_i < 0 or py_i >= @as(i32, @intCast(h))) continue;
+        const shift = @divTrunc(dy * slant, r.h);
+        const lx = @max(r.x + shift, 0);
+        const rx = @min(r.x + r.w + shift, @as(i32, @intCast(w)));
+        if (lx >= rx) continue;
+        const row = fb + @as(u32, @intCast(py_i)) * pitch;
+        // Metallic steel-blue vertical gradient (brighter & glowing cyan-white when hovered/selected!)
+        const grad: u32 = @intCast(@divTrunc(dy * 26, r.h));
+        const br: u32 = if (selected) 58 + grad else 28 + (grad >> 1);
+        const bg: u32 = if (selected) 88 + grad else 40 + (grad >> 1);
+        const bb: u32 = if (selected) 124 + grad else 56 + (grad >> 1);
+        const ba: u32 = if (selected) 232 else 204;
+        const is_edge_y = (dy < 2 or dy >= r.h - 2);
+        var x: u32 = @intCast(lx);
+        const x_end: u32 = @intCast(rx);
+        while (x < x_end) : (x += 1) {
+            const is_edge_x = (x < @as(u32, @intCast(lx)) + 2 or x + 2 >= x_end);
+            if (is_edge_y or is_edge_x) {
+                row[x] = if (selected) 0xFF98_D4FF else 0xFF4C_6278;
+            } else {
+                row[x] = blendPixel(row[x], br, bg, bb, ba);
+            }
+        }
+    }
+}
+
+fn drawMenuCursor(fb: [*]u32, pitch: u32, w: u32, h: u32, cx: i32, cy: i32) void {
+    // Classic crisp silver-white Doom 3 arrow pointer (16x22)
+    const rows = [18]u16{
+        0b1000000000000000,
+        0b1100000000000000,
+        0b1110000000000000,
+        0b1111000000000000,
+        0b1111100000000000,
+        0b1111110000000000,
+        0b1111111000000000,
+        0b1111111100000000,
+        0b1111111110000000,
+        0b1111111111000000,
+        0b1111111111100000,
+        0b1111111100000000,
+        0b1110111100000000,
+        0b1100011110000000,
+        0b1000011110000000,
+        0b0000001111000000,
+        0b0000001111000000,
+        0b0000000110000000,
+    };
+    for (rows, 0..) |bits, ry| {
+        const py_i = cy + @as(i32, @intCast(ry));
+        if (py_i < 0 or py_i >= @as(i32, @intCast(h))) continue;
+        const row = fb + @as(u32, @intCast(py_i)) * pitch;
+        for (0..12) |rx| {
+            if ((bits & (@as(u16, 0x8000) >> @intCast(rx))) == 0) continue;
+            const px_i = cx + @as(i32, @intCast(rx));
+            if (px_i < 0 or px_i >= @as(i32, @intCast(w))) continue;
+            const is_border = (rx == 0 or ry == 0 or (bits & (@as(u16, 0x8000) >> @intCast(rx + 1))) == 0);
+            row[@intCast(px_i)] = if (is_border) 0xFF10_1418 else 0xFFE8_F0F8;
+        }
+    }
+}
+
+fn drawAuthenticDoom3MainMenu(fb: [*]u32, w: u32, h: u32) void {
+    const m = menuBoxMetrics(w, h);
+    const f_sc: u32 = if (w >= 3000) 2 else 1;
+
+    // 1. Subtle technical UAC grid lines over the 4:3 rotating Mars frame (matching dhewm3 mainmenu.gui!)
+    const grid_step: i32 = @max(24, @divTrunc(m.bw, 22));
+    var gx = m.bx0 + grid_step;
+    while (gx < m.bx0 + m.bw) : (gx += grid_step) {
+        drawAlphaRect(fb, w, w, h, gx, 0, 1, m.bh, 68, 86, 104, 48);
+    }
+    var gy = grid_step;
+    while (gy < m.bh) : (gy += grid_step) {
+        drawAlphaRect(fb, w, w, h, m.bx0, gy, m.bw, 1, 68, 86, 104, 48);
+    }
+    // Top UAC dark bezel frame strip
+    drawAlphaRect(fb, w, w, h, m.bx0, 0, m.bw, @divTrunc(m.bh * 34, 1000), 16, 22, 28, 170);
+    drawAlphaRect(fb, w, w, h, m.bx0, @divTrunc(m.bh * 34, 1000), m.bw, 2, 74, 92, 110, 140);
+
+    // 2. Official Metallic DOOM 3 Centerpiece Logo centered right over rotating Mars!
+    if (g_menu_tab == 0) {
+        if (g_logo_bgra != null) {
+            const lsc: u32 = if (w >= 3000) 4 else 2;
+            const lw: u32 = g_logo_w * lsc;
+            const lh: u32 = g_logo_h * lsc;
+            const lx: u32 = @intCast(@max(m.bx0, m.bx0 + @divTrunc(m.bw - @as(i32, @intCast(lw)), 2)));
+            const ly: u32 = @intCast(@max(0, @divTrunc(m.bh * 45, 100) - @as(i32, @intCast(lh >> 1))));
+            drawDoom3Logo(fb, w, w, h, lx, ly, lsc);
+        } else {
+            const tw = measureDoom3Text("DOOM 3", true, f_sc * 2);
+            drawDoom3Text(fb, w, w, h, @intCast(m.bx0 + @divTrunc(m.bw - @as(i32, @intCast(tw)), 2)), @intCast(@divTrunc(m.bh * 40, 100)), "DOOM 3", 0xFFFF_8028, true, f_sc * 2);
+        }
+    }
+
+    // 3. Authentic Doom 3 Bottom Slanted Metallic-Blue UAC Control Deck!
+    const bar_rects = menuBottomBarRects(w, h);
+    const deck_y = bar_rects[0].y - @divTrunc(m.bh * 18, 1000);
+    drawAlphaRect(fb, w, w, h, m.bx0, deck_y, m.bw, m.bh - deck_y, 12, 17, 24, 210);
+    drawAlphaRect(fb, w, w, h, m.bx0, deck_y, m.bw, 2, 72, 92, 114, 180);
+
+    const top_labels = [3][]const u8{ "NEW GAME", "LOAD GAME", "MULTIPLAYER" };
+    for (0..3) |i| {
+        const r = bar_rects[i];
+        const sel = (g_menu_sel == i or g_menu_tab == i + 1);
+        drawSlantedUacButton(fb, w, w, h, r, sel, 14);
+        const tw = measureDoom3Text(top_labels[i], false, f_sc);
+        const tx: u32 = @intCast(@max(0, r.x + @divTrunc(r.w - @as(i32, @intCast(tw)), 2) + 6));
+        const ty: u32 = @intCast(@max(0, r.y + @divTrunc(r.h - @as(i32, @intCast(18 * f_sc)), 2)));
+        drawDoom3Text(fb, w, w, h, tx, ty, top_labels[i], if (sel) 0xFFFF_FFFF else 0xFFD4_E2EE, false, f_sc);
+    }
+
+    // Bottom sub-bar: OPTIONS (left) + MODS | UPDATES | CREDITS | EXIT (right)
+    const bot_labels = [5][]const u8{ "OPTIONS", "MODS", "UPDATES", "CREDITS", "EXIT" };
+    for (0..5) |i| {
+        const bi = i + 3;
+        const r = bar_rects[bi];
+        const sel = (g_menu_sel == bi or (bi < 7 and g_menu_tab == bi + 1));
+        if (i == 0) {
+            drawSlantedUacButton(fb, w, w, h, r, sel, 10);
+        } else if (sel) {
+            drawAlphaRect(fb, w, w, h, r.x + 2, r.y + 4, r.w - 4, r.h - 8, 46, 76, 108, 210);
+        }
+        const tw = measureDoom3Text(bot_labels[i], false, f_sc);
+        const tx: u32 = @intCast(@max(0, r.x + @divTrunc(r.w - @as(i32, @intCast(tw)), 2)));
+        const ty: u32 = @intCast(@max(0, r.y + @divTrunc(r.h - @as(i32, @intCast(16 * f_sc)), 2)));
+        drawDoom3Text(fb, w, w, h, tx, ty, bot_labels[i], if (sel) 0xFFFF_FFFF else 0xFF88_98A8, false, f_sc);
+    }
+
+    // 4. Interactive Sub-Panels (NEW GAME, LOAD GAME, MULTIPLAYER, OPTIONS, MODS, UPDATES, CREDITS)
+    if (g_menu_tab != 0) {
+        const p = menuModalRect(w, h);
+        drawAlphaRect(fb, w, w, h, p.x, p.y, p.w, p.h, 10, 16, 24, 232);
+        drawAlphaRect(fb, w, w, h, p.x, p.y, p.w, 2, 110, 165, 215, 220);
+        drawAlphaRect(fb, w, w, h, p.x, p.y + p.h - 2, p.w, 2, 110, 165, 215, 220);
+        drawAlphaRect(fb, w, w, h, p.x, p.y, 2, p.h, 110, 165, 215, 220);
+        drawAlphaRect(fb, w, w, h, p.x + p.w - 2, p.y, 2, p.h, 110, 165, 215, 220);
+        drawAlphaRect(fb, w, w, h, p.x + 2, p.y + 2, p.w - 4, 44, 24, 38, 56, 235);
+
+        const titles = [7][]const u8{
+            "NEW GAME - SELECT DIFFICULTY & MISSION",
+            "LOAD GAME - 28 CAMPAIGN & ARENA LEVELS",
+            "MULTIPLAYER - PHOTOREAL D3M5 ARENA",
+            "SYSTEM OPTIONS",
+            "INSTALLED REMOX PACKAGES (MODS)",
+            "REMOX MATRIX LIVE UPDATES",
+            "CREDITS",
+        };
+        drawDoom3Text(fb, w, w, h, @intCast(p.x + 20), @intCast(p.y + 13), titles[g_menu_tab - 1], 0xFFE8_F4FF, false, f_sc);
+
+        if (g_menu_tab == 1) {
+            const diffs = [4][]const u8{
+                "RECRUIT   -  70% Monster Health  (Story)",
+                "MARINE    -  100% Standard Doom 3",
+                "VETERAN   -  135% Heavy Combat",
+                "NIGHTMARE -  180% Hell on Mars",
+            };
+            for (diffs, 0..) |dtxt, di| {
+                const ry = p.y + 72 + @as(i32, @intCast(di)) * 40;
+                const sel = (g_menu_diff == di);
+                if (sel) drawAlphaRect(fb, w, w, h, p.x + 20, ry - 4, p.w - 40, 32, 48, 86, 128, 220);
+                drawDoom3Text(fb, w, w, h, @intCast(p.x + 32), @intCast(ry + 3), dtxt, if (sel) 0xFFFF_FFFF else 0xFFA0_B2C4, false, f_sc);
+            }
+            var lbuf: [64]u8 = undefined;
+            const lstr = std.fmt.bufPrint(&lbuf, "MISSION:  < {s} >", .{LEVEL_NAMES[g_menu_level]}) catch "";
+            drawAlphaRect(fb, w, w, h, p.x + 20, p.y + 244, p.w - 40, 42, 24, 34, 48, 220);
+            drawDoom3Text(fb, w, w, h, @intCast(p.x + 32), @intCast(p.y + 256), lstr, 0xFFFF_B868, false, f_sc);
+            drawSlantedUacButton(fb, w, w, h, .{ .x = p.x + 28, .y = p.y + 312, .w = @divTrunc(p.w * 56, 100), .h = 46 }, true, 10);
+            drawDoom3Text(fb, w, w, h, @intCast(p.x + 90), @intCast(p.y + 326), "START NEW GAME", 0xFFFF_FFFF, false, f_sc);
+            drawSlantedUacButton(fb, w, w, h, .{ .x = p.x + @divTrunc(p.w * 66, 100), .y = p.y + 312, .w = @divTrunc(p.w * 28, 100), .h = 46 }, false, 10);
+            drawDoom3Text(fb, w, w, h, @intCast(p.x + @divTrunc(p.w * 74, 100)), @intCast(p.y + 326), "BACK", 0xFFD0_DCE8, false, f_sc);
+        } else if (g_menu_tab == 2) {
+            for (0..7) |row| {
+                const lid: u8 = g_menu_page * 7 + @as(u8, @intCast(row));
+                if (lid >= 28) break;
+                const ry = p.y + 70 + @as(i32, @intCast(row)) * 36;
+                const sel = (g_menu_level == lid);
+                if (sel) drawAlphaRect(fb, w, w, h, p.x + 20, ry - 3, p.w - 40, 30, 48, 86, 128, 220);
+                drawDoom3Text(fb, w, w, h, @intCast(p.x + 32), @intCast(ry + 3), LEVEL_NAMES[lid], if (sel) 0xFFFF_FFFF else 0xFFA8_B8C8, false, f_sc);
+            }
+            var pg_buf: [48]u8 = undefined;
+            const pg_str = std.fmt.bufPrint(&pg_buf, "PAGE {d}/4", .{g_menu_page + 1}) catch "";
+            drawSlantedUacButton(fb, w, w, h, .{ .x = p.x + 24, .y = p.y + 334, .w = 180, .h = 40 }, false, 8);
+            drawDoom3Text(fb, w, w, h, @intCast(p.x + 56), @intCast(p.y + 345), "< PREV PAGE", 0xFFD0_E0EE, false, f_sc);
+            drawSlantedUacButton(fb, w, w, h, .{ .x = p.x + 230, .y = p.y + 334, .w = 210, .h = 40 }, false, 8);
+            drawDoom3Text(fb, w, w, h, @intCast(p.x + 260), @intCast(p.y + 345), "NEXT PAGE >", 0xFFD0_E0EE, false, f_sc);
+            drawDoom3Text(fb, w, w, h, @intCast(p.x + p.w - 230), @intCast(p.y + 345), pg_str, 0xFF88_B8E0, false, f_sc);
+            drawSlantedUacButton(fb, w, w, h, .{ .x = p.x + p.w - 130, .y = p.y + 334, .w = 104, .h = 40 }, false, 8);
+            drawDoom3Text(fb, w, w, h, @intCast(p.x + p.w - 104), @intCast(p.y + 345), "BACK", 0xFFD0_E0EE, false, f_sc);
+        } else if (g_menu_tab == 3) {
+            drawSlantedUacButton(fb, w, w, h, .{ .x = p.x + 32, .y = p.y + 88, .w = p.w - 64, .h = 84 }, g_menu_sub_sel == 0, 12);
+            drawDoom3Text(fb, w, w, h, @intCast(p.x + 56), @intCast(p.y + 106), "TOMIKO REACTOR  (d3dm1  -  PHOTOREAL D3M5)", 0xFFFF_FFFF, false, f_sc);
+            drawDoom3Text(fb, w, w, h, @intCast(p.x + 56), @intCast(p.y + 136), "251 GL_REPEAT textures + Ray-Traced Shadows + LWO2 Props", 0xFF98_D4FF, false, f_sc);
+            drawSlantedUacButton(fb, w, w, h, .{ .x = p.x + 32, .y = p.y + 196, .w = p.w - 64, .h = 84 }, g_menu_sub_sel == 1, 12);
+            drawDoom3Text(fb, w, w, h, @intCast(p.x + 56), @intCast(p.y + 214), "MARS CITY 2 ARENA  (mars_city2  -  PHOTOREAL D3M5)", 0xFFFF_FFFF, false, f_sc);
+            drawDoom3Text(fb, w, w, h, @intCast(p.x + 56), @intCast(p.y + 244), "104 Areas + 254 GL_REPEAT textures + 44K LWO2 Props (81 FPS)", 0xFF98_D4FF, false, f_sc);
+            drawSlantedUacButton(fb, w, w, h, .{ .x = p.x + p.w - 150, .y = p.y + 322, .w = 120, .h = 42 }, false, 8);
+            drawDoom3Text(fb, w, w, h, @intCast(p.x + p.w - 114), @intCast(p.y + 334), "BACK", 0xFFD0_E0EE, false, f_sc);
+        } else if (g_menu_tab == 4) {
+            const sens_names = [3][]const u8{ "LOW (0.7x)", "NORMAL (1.0x)", "HIGH (1.45x)" };
+            var o0: [64]u8 = undefined;
+            var o1: [64]u8 = undefined;
+            var o2: [64]u8 = undefined;
+            const rows = [4][]const u8{
+                std.fmt.bufPrint(&o0, "FLASHLIGHT ON SPAWN  :  {s}", .{if (g_opt_start_light) "ON" else "OFF"}) catch "",
+                std.fmt.bufPrint(&o1, "LOOK SENSITIVITY     :  {s}", .{sens_names[g_opt_sens]}) catch "",
+                std.fmt.bufPrint(&o2, "TARGET CROSSHAIR     :  {s}", .{if (g_opt_crosshair) "ON" else "OFF"}) catch "",
+                "REPLAY INTRO MOVIE   :  [ PLAY idlogo.roq + introid.RoQ ]",
+            };
+            for (rows, 0..) |rtxt, ri| {
+                const ry = p.y + 78 + @as(i32, @intCast(ri)) * 54;
+                const sel = (g_menu_sub_sel == ri);
+                if (sel) drawAlphaRect(fb, w, w, h, p.x + 20, ry - 6, p.w - 40, 42, 48, 86, 128, 220);
+                drawDoom3Text(fb, w, w, h, @intCast(p.x + 34), @intCast(ry + 6), rtxt, if (sel) 0xFFFF_FFFF else 0xFFB0_C4D8, false, f_sc);
+            }
+            drawDoom3Text(fb, w, w, h, @intCast(p.x + 34), @intCast(p.y + 306), "HW: Pi 2B 4x A7 @ 1 GHz | 12-QPU VideoCore IV | 4K30 HVS", 0xFF70_8C9E, false, f_sc);
+            drawSlantedUacButton(fb, w, w, h, .{ .x = p.x + p.w - 150, .y = p.y + 332, .w = 120, .h = 40 }, false, 8);
+            drawDoom3Text(fb, w, w, h, @intCast(p.x + p.w - 114), @intCast(p.y + 343), "BACK", 0xFFD0_E0EE, false, f_sc);
+        } else if (g_menu_tab == 5) {
+            const lines = [_][]const u8{
+                "usr/share/doom3-data.rpg      -  18 Core Tex, 13 SFX, 7 .md5mesh, Bank Gothic",
+                "usr/share/doom3-campaign.rpg  -  All 27 SP Maps + d3dm1 (128-Area PVS)",
+                "usr/share/doom3-hq.rpg        -  Photoreal D3M5 (255 GL_REPEAT + RT Shadows)",
+                "usr/share/doom3-idlogo.roq    -  id Software Mechanical Intro (30Hz + Stereo)",
+                "usr/share/doom3-introid.roq   -  Mars Orbit Approach Cinematic (30Hz)",
+                "usr/share/doom3-introloop.roq -  Main Menu Rotating Mars Background",
+            };
+            for (lines, 0..) |ln, li| {
+                drawDoom3Text(fb, w, w, h, @intCast(p.x + 28), @intCast(p.y + 78 + @as(i32, @intCast(li)) * 38), ln, 0xFFC0_D8EC, false, f_sc);
+            }
+            drawDoom3Text(fb, w, w, h, @intCast(p.x + 28), @intCast(p.y + 336), "CLICK OR PRESS ENTER / ESC TO RETURN", 0xFF78_98B4, false, f_sc);
+        } else if (g_menu_tab == 6) {
+            const lines = [_][]const u8{
+                "SERVICE  :  sys/services/doom3.rms  (Ed25519 Signed, Stage-2 W^X Sealed)",
+                "KERNEL   :  REMOX v3.1 Multikernel  (PL2 Foundation 9.9 KB <= 16 KB)",
+                "GPU      :  VideoCore IV 12-QPU (192 SIMD lanes) + Zero-Copy HVS 4K30",
+                "FIDELITY :  0.0672 Mean NVIDIA LDR-FLIP vs Native OpenGL dhewm3 1.5.5",
+                "HOT-SWAP :  Live 0.2s Ethernet Service Update - Zero Reboot Required",
+            };
+            for (lines, 0..) |ln, li| {
+                drawDoom3Text(fb, w, w, h, @intCast(p.x + 28), @intCast(p.y + 84 + @as(i32, @intCast(li)) * 42), ln, 0xFFC0_D8EC, false, f_sc);
+            }
+            drawDoom3Text(fb, w, w, h, @intCast(p.x + 28), @intCast(p.y + 336), "CLICK OR PRESS ENTER / ESC TO RETURN", 0xFF78_98B4, false, f_sc);
+        } else {
+            const lines = [_][]const u8{
+                "CLASSIC DOOM 3 (id Tech 4)  -  id Software (2004)",
+                "REMOX BARE-METAL DEMOSCENE RTOS  -  Freestanding Zig 0.17",
+                "4-Core Cortex-A7 Multikernel  |  12-QPU Hand-Assembled Shaders",
+                "Zero-Copy RoQ Cinematic Engine  |  44.1 kHz Real-Time HDMI Audio",
+                "Playable with Keyboard/Mouse & Sony PS5 DualSense Controller",
+            };
+            for (lines, 0..) |ln, li| {
+                drawDoom3Text(fb, w, w, h, @intCast(p.x + 28), @intCast(p.y + 84 + @as(i32, @intCast(li)) * 42), ln, 0xFFC8_D8E8, false, f_sc);
+            }
+            drawDoom3Text(fb, w, w, h, @intCast(p.x + 28), @intCast(p.y + 336), "CLICK OR PRESS ENTER / ESC TO RETURN", 0xFF78_98B4, false, f_sc);
+        }
+    }
+
+    // 5. Crisp Doom 3 Mouse Pointer on top of everything!
+    drawMenuCursor(fb, w, w, h, @intFromFloat(g_menu_cur_x), @intFromFloat(g_menu_cur_y));
+}
+
 fn svcDrawHud(fb: [*]u32, w: u32, h: u32, fps_x10: u32, cpu_us: u32, gpu_us: u32, tris: u32) callconv(.c) void {
     const cx = w >> 1;
     const cy = h >> 1;
@@ -3205,56 +3806,7 @@ fn svcDrawHud(fb: [*]u32, w: u32, h: u32, fps_x10: u32, cpu_us: u32, gpu_us: u32
     const top_h: u32 = 13 * sc;
 
     if (g_in_menu) {
-        // Authentic Doom 3 Main Menu with REAL id Software Metallic DOOM 3 Logo + Bank Gothic Fonts!
-        drawRect(fb, w, w, h, 0, 0, w, top_h, 0xFF0A_0505);
-        var hdr_buf: [128]u8 = undefined;
-        const hdr_str = std.fmt.bufPrint(&hdr_buf, "UNION AEROSPACE CORPORATION // MARS CITY  |  {d}x{d}->4K  |  {d}.{d} FPS  |  12-QPU", .{
-            w, h, fps_x10 / 10, fps_x10 % 10,
-        }) catch "";
-        drawDoom3Text(fb, w, w, h, 24, 3 * f_sc, hdr_str, 0xFFFF_583C, false, f_sc);
-
-        const lx: u32 = w / 18;
-        const ty: u32 = h / 11;
-        if (g_logo_bgra != null) {
-            drawDoom3Logo(fb, w, w, h, lx, ty, if (w >= 3000) 4 else 2);
-        } else {
-            drawDoom3Text(fb, w, w, h, lx, ty + 30, "DOOM 3", 0xFFFF_3018, true, f_sc * 2);
-        }
-        const sub_y: u32 = ty + (if (w >= 3000) @as(u32, 520) else @as(u32, 266));
-        drawDoom3Text(fb, w, w, h, lx + 4, sub_y, "REMOX BARE-METAL A7/12-QPU ENGINE  [doom3-data.rpg]", 0xFFB0_C8D8, false, f_sc);
-        drawRect(fb, w, w, h, lx, sub_y + 24 * f_sc, w / 2 - lx, 3, 0xFFFF_3818);
-
-        var lvl_buf: [64]u8 = undefined;
-        const lvl_item = std.fmt.bufPrint(&lvl_buf, "LEVEL  < {s} >", .{LEVEL_NAMES[g_menu_level]}) catch "SELECT LEVEL";
-        const items = [3][]const u8{
-            "NEW GAME  -  MARS CITY (CAMPAIGN)",
-            lvl_item,
-            "INVASION  -  MARS CITY 2 (COMBAT)",
-        };
-        const subs = [3][]const u8{
-            "Start at Level 01/27: Mars City Hangar Arrival  |  All 27 Maps",
-            "Use A/D or L-Stick Left/Right or L1/R1 to browse ALL 28 Doom 3 Levels",
-            "Level 03/27: 104 areas, 58 real .map Imps & Z-Sec + Real .md5mesh",
-        };
-        const my0: u32 = sub_y + 44 * f_sc;
-        const step_y: u32 = 88 * f_sc;
-        for (items, 0..) |label, idx| {
-            const y = my0 + @as(u32, @intCast(idx)) * step_y;
-            const sel = (g_menu_sel == idx);
-            if (sel) {
-                const bw = @min(w - lx, @max(w * 7 / 10, measureDoom3Text(label, true, f_sc) + 44));
-                drawRect(fb, w, w, h, lx - 14, y - 6, bw, 68 * f_sc, 0xFF28_0B08);
-                drawRect(fb, w, w, h, lx - 14, y - 6, 6, 68 * f_sc, 0xFFFF_3818);
-            }
-            const col: u32 = if (sel) 0xFFFF_F4E8 else 0xFF8C_96A2;
-            drawDoom3Text(fb, w, w, h, lx + 6, y, label, col, true, f_sc);
-            drawDoom3Text(fb, w, w, h, lx + 10, y + 38 * f_sc, subs[idx], if (sel) 0xFFFF_8C64 else 0xFF5A_6674, false, f_sc);
-        }
-
-        const bot_y: u32 = h - 32 * f_sc;
-        drawRect(fb, w, w, h, 0, bot_y - 6, w, 32 * f_sc + 6, 0xFF0A_0505);
-        const hint = "W/S: MENU  |  A/D OR L1/R1: BROWSE 28 LEVELS  |  ENTER/SPACE/CROSS/R2: LAUNCH  |  N IN-GAME: NEXT LEVEL";
-        drawDoom3Text(fb, w, w, h, 24, bot_y + 2 * f_sc, hint, 0xFFD0_DCE8, false, f_sc);
+        drawAuthenticDoom3MainMenu(fb, w, h);
         return;
     }
 
@@ -3271,12 +3823,14 @@ fn svcDrawHud(fb: [*]u32, w: u32, h: u32, fps_x10: u32, cpu_us: u32, gpu_us: u32
     drawDoom3Text(fb, w, w, h, 16, 3 * f_sc, top_str, top_col, false, f_sc);
     _ = cpu_us;
 
-    // Dynamic Crosshair (crimson on hit, amber when locked onto a demon, cyan with flashlight!)
-    const ch_col: u32 = if (g_hit_marker_t > 0.0) 0xFFFF_2020 else if (g_target_locked) 0xFFFF_B020 else if (g_flashlight_on) 0xFF40_F0FF else 0xFFD0_D8E0;
-    drawRect(fb, w, w, h, cx - 11, cy - 1, 7, 2, ch_col);
-    drawRect(fb, w, w, h, cx + 5, cy - 1, 7, 2, ch_col);
-    drawRect(fb, w, w, h, cx - 1, cy - 11, 2, 7, ch_col);
-    drawRect(fb, w, w, h, cx - 1, cy + 5, 2, 7, ch_col);
+    // Dynamic Crosshair (toggled live via System Options!)
+    if (g_opt_crosshair) {
+        const ch_col: u32 = if (g_hit_marker_t > 0.0) 0xFFFF_2020 else if (g_target_locked) 0xFFFF_B020 else if (g_flashlight_on) 0xFF40_F0FF else 0xFFD0_D8E0;
+        drawRect(fb, w, w, h, cx - 11, cy - 1, 7, 2, ch_col);
+        drawRect(fb, w, w, h, cx + 5, cy - 1, 7, 2, ch_col);
+        drawRect(fb, w, w, h, cx - 1, cy - 11, 2, 7, ch_col);
+        drawRect(fb, w, w, h, cx - 1, cy + 5, 2, 7, ch_col);
+    }
 
     // Bottom-left UAC Health Bar + Objective / Kills Progress (Real Doom 3 Bank Gothic font!)
     const bar_w: u32 = w / 6;

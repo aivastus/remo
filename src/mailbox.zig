@@ -765,6 +765,26 @@ pub fn setUhdPlaneScaled(addr: usize, src_w: u32, src_h: u32, src_pitch: u32) bo
     return callProp(21) and mbox_buf[4] & 0x80000000 != 0;
 }
 
+/// Tear-free VSync-latched scaled HVS plane flip: queues the new page and waits for the HVS
+/// frame counter to advance so the previous page is 100% off-screen before CPU/GPU overwrites it!
+pub fn flipUhdScaled(addr: usize, src_w: u32, src_h: u32, src_pitch: u32) bool {
+    const start_frame = currentHvsFrame();
+    if (!setUhdPlaneScaled(addr, src_w, src_h, src_pitch)) return false;
+    if (start_frame) |sf| {
+        const t0 = hw.nowUs();
+        while ((hw.nowUs() -% t0) < 55_000) {
+            if (currentHvsFrame()) |now| {
+                if (now != sf) {
+                    vsync_hw_count +%= 1;
+                    return true;
+                }
+            }
+            asm volatile ("nop");
+        }
+    }
+    return true;
+}
+
 fn setUhdPlane(visible: bool, addr: usize, pitch: u32) bool {
     lockMbox();
     defer unlockMbox();

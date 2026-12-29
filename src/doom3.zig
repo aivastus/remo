@@ -19,6 +19,7 @@ const log_mod = @import("log.zig");
 const console = @import("console.zig");
 const sched = @import("sched.zig");
 const smp = @import("smp.zig");
+const roq = @import("roq.zig");
 
 pub const LaunchMode = enum(u8) {
     play = 0,
@@ -26,9 +27,12 @@ pub const LaunchMode = enum(u8) {
     playbench = 2,
     playbench_vsync = 3,
     cam = 4,
+    intro = 5,
+    intro_bench = 6,
 };
 
 pub var req_mode: LaunchMode = .play;
+pub var req_skip_intro: bool = false;
 pub var req_width: u32 = 1280;
 pub var req_height: u32 = 720;
 pub var req_mt_qpu: bool = true;
@@ -87,11 +91,47 @@ const D3L_RAM_ADDR: usize = 0x2360_0000; // 566 MiB mark (28 MiB on-demand campa
 const D3L_MAX_BYTES: usize = 28 * 1024 * 1024;
 const D3P_SCRATCH_ADDR: usize = 0x2520_0000; // 594 MiB mark (4 MiB XZ decompress scratch)
 const D3P_SCRATCH_BYTES: usize = 4 * 1024 * 1024;
+const ROQ_WORK_ADDR: usize = 0x2560_0000; // 598 MiB mark (3 MiB WBWA zero-copy 2x 688x512 HVS RoQ pages!)
+const ROQ_IDLOGO_ADDR: usize = 0x2590_0000; // 601 MiB mark (14 MiB in-RAM cache for usr/share/doom3-idlogo.roq)
+const ROQ_IDLOGO_MAX: usize = 14 * 1024 * 1024;
+const ROQ_INTROID_ADDR: usize = 0x2670_0000; // 615 MiB mark (10 MiB in-RAM cache for usr/share/doom3-introid.roq)
+const ROQ_INTROID_MAX: usize = 10 * 1024 * 1024;
+const ROQ_LOOP_ADDR: usize = 0x2710_0000; // 625 MiB mark (10 MiB in-RAM cache for usr/share/doom3-introloop.roq)
+const ROQ_LOOP_MAX: usize = 10 * 1024 * 1024;
 var d3p_loaded_len: u32 = 0;
 var d3p_loaded_pkg_sz: u32 = 0;
 var d3l_loaded_idx: u32 = 0xFFFF_FFFF;
 var d3l_loaded_len: u32 = 0;
 var d3l_loaded_pkg_sz: u32 = 0;
+var roq_idlogo_len: u32 = 0;
+var roq_introid_len: u32 = 0;
+var roq_loop_len: u32 = 0;
+
+fn playIntroCinematics(stats: *net_mod.LiveStats, net_stack: *net_mod.NetStack, bench_uncapped: bool) void {
+    // 1. Authentic mechanical id Software logo intro (`video/idlogo.roq`, 12.5s @ 30Hz + synced 44.1 kHz stereo audio!)
+    const cont = roq.loadAndPlay(
+        "usr/share/doom3-idlogo.roq",
+        ROQ_IDLOGO_ADDR,
+        ROQ_IDLOGO_MAX,
+        &roq_idlogo_len,
+        ROQ_WORK_ADDR,
+        stats,
+        net_stack,
+        bench_uncapped,
+    );
+    if (!cont or bench_uncapped) return;
+    // 2. Mars orbital approach intro (`video/intro/introid.RoQ`, 10.0s @ 30Hz)
+    _ = roq.loadAndPlay(
+        "usr/share/doom3-introid.roq",
+        ROQ_INTROID_ADDR,
+        ROQ_INTROID_MAX,
+        &roq_introid_len,
+        ROQ_WORK_ADDR,
+        stats,
+        net_stack,
+        false,
+    );
+}
 
 const CAMPAIGN_LEVELS = [_][]const u8{
     "maps/00.d3m", // Mars City (Arrival)
@@ -347,6 +387,15 @@ inline fn invCacheRange(start: usize, byte_len: usize) void {
 
 pub fn run(stats: *net_mod.LiveStats, net_stack: *net_mod.NetStack) u8 {
     if (!hw.IS_ARMV7) return 0;
+    if (req_mode == .intro or req_mode == .intro_bench) {
+        net_stack.eth.desktop_pad_mouse = false;
+        defer {
+            net_stack.eth.desktop_pad_mouse = true;
+            _ = mailbox.uhdPlane(true);
+        }
+        playIntroCinematics(stats, net_stack, req_mode == .intro_bench);
+        return 0;
+    }
     if (!services.acquire(.doom3)) {
         log_mod.logFmt("[DOOM3] sys/services/doom3.rms not installed on REMOXFS v3! Run: remo.py fs-put zig-out/bin/doom3.rms sys/services/doom3.rms", .{});
         return 0;
@@ -354,6 +403,9 @@ pub fn run(stats: *net_mod.LiveStats, net_stack: *net_mod.NetStack) u8 {
     if (!v3d.info.available and !v3d.init()) {
         log_mod.logFmt("[DOOM3] VideoCore IV 12-QPU GPU unavailable!", .{});
         return 0;
+    }
+    if (req_mode == .play and !req_skip_intro) {
+        playIntroCinematics(stats, net_stack, false);
     }
 
     const w = req_width;
@@ -373,6 +425,12 @@ pub fn run(stats: *net_mod.LiveStats, net_stack: *net_mod.NetStack) u8 {
 
     const svc = api();
     ensureAssetPackLoaded();
+    var menu_roq: roq.LoopStepper = .{};
+    if (req_mode == .play and !native_4k) {
+        if (roq.loadToCache("usr/share/doom3-introloop.roq", ROQ_LOOP_ADDR, ROQ_LOOP_MAX, &roq_loop_len)) |loop_bytes| {
+            menu_roq = roq.LoopStepper.init(loop_bytes, ROQ_WORK_ADDR);
+        }
+    }
     const quads = svc.init(&host_table, w, h, @intFromBool(native_4k), @intFromBool(v3d.info.tex_mode == 1));
     if (cam_mode) {
         svc.set_cam_pose(req_level, req_cam_x, req_cam_y, req_cam_z, req_cam_yaw, req_cam_pitch, @intFromBool(req_cam_nohud));
@@ -474,6 +532,7 @@ pub fn run(stats: *net_mod.LiveStats, net_stack: *net_mod.NetStack) u8 {
                 if (!hid.has_event) break;
                 const k = hid.key_pressed;
                 if (k == 0x29 and !hid.key_repeat) {
+                    action_flags |= 32; // Single ESC = Menu Back
                     if ((now -% last_esc_us) < 600_000) {
                         esc_count += 1;
                         if (esc_count >= 2) return 0;
@@ -618,6 +677,18 @@ pub fn run(stats: *net_mod.LiveStats, net_stack: *net_mod.NetStack) u8 {
             if (hw.IS_ARMV7) asm volatile ("sev" ::: .{ .memory = true });
         }
 
+        // Handle clean EXIT (bit 14) or REPLAY INTRO (bit 15) triggered from Doom 3 Main Menu!
+        if ((feedback_bits & (1 << 14)) != 0) return 0;
+        if ((feedback_bits & (1 << 15)) != 0) {
+            playIntroCinematics(stats, net_stack, false);
+            if (roq.loadToCache("usr/share/doom3-introloop.roq", ROQ_LOOP_ADDR, ROQ_LOOP_MAX, &roq_loop_len)) |loop_bytes| {
+                menu_roq = roq.LoopStepper.init(loop_bytes, ROQ_WORK_ADDR);
+            }
+            if (!native_4k) _ = mailbox.setUhdPlaneScaled(uhd.base, w, h, w * 4);
+            continue;
+        }
+        const in_menu_now = (feedback_bits & (1 << 13)) != 0;
+
         if (!bench_mode and net_stack.eth.gamepad.present and (now -% last_fb_us) >= 45_000) {
             const in_menu_fb = (feedback_bits & (1 << 13)) != 0;
             const hp_i = feedback_bits & 0xFF;
@@ -654,18 +725,23 @@ pub fn run(stats: *net_mod.LiveStats, net_stack: *net_mod.NetStack) u8 {
             }
         }
 
-        // 2. Submit directly to all 12 VideoCore IV QPUs + Hardware Bilinear TMU0 + 24-bit Z-Buffer + Early-Z!
+        // 2. Render frame: Real looping `introloop.RoQ` Mars video in Main Menu, or 12-QPU VideoCore IV 3D in-game!
         const draw_second = if (bench_mode) uhd_second else !uhd_second;
         const page_arm: usize = if (draw_second) uhd.back else uhd.base;
         const page_bus: u32 = hw.toBusUncached(page_arm);
         var batch_cnt: u32 = 0;
-        const batch_ptr = svc.get_batches(&batch_cnt);
-        const ok = if (native_4k)
+        const used_roq_bg = in_menu_now and menu_roq.active and !native_4k and menu_roq.stepAndBlit(@ptrFromInt(page_arm), w, h);
+        const ok = if (used_roq_bg)
+            true
+        else if (native_4k)
             v3d.renderDirectUhd4K(page_bus, render_buf, render_tris, true, mt_qpu, true)
-        else if (batch_ptr != null and batch_cnt > 0)
-            v3d.renderDirectTexturedBatched(page_bus, w, h, render_buf, batch_ptr.?[0..batch_cnt], mt_qpu)
-        else
-            v3d.renderDirectTextured(page_bus, w, h, render_buf, render_tris, mt_qpu);
+        else blk: {
+            const batch_ptr = svc.get_batches(&batch_cnt);
+            if (batch_ptr != null and batch_cnt > 0)
+                break :blk v3d.renderDirectTexturedBatched(page_bus, w, h, render_buf, batch_ptr.?[0..batch_cnt], mt_qpu)
+            else
+                break :blk v3d.renderDirectTextured(page_bus, w, h, render_buf, render_tris, mt_qpu);
+        };
         if (!ok) {
             v3d_err_streak += 1;
             log_mod.logFmt("[DOOM3] V3D timeout/error #{d} ct0=0x{X} ct1=0x{X} off={d}/{d} bin={d}us pcs=0x{X} dbge=0x{X} err=0x{X} tris={d} batches={d}", .{
@@ -698,7 +774,7 @@ pub fn run(stats: *net_mod.LiveStats, net_stack: *net_mod.NetStack) u8 {
             if (cam_mode and req_cam_nohud) {
                 // Pixel-pure 3D render with zero HUD overlay for exact NVIDIA FLIP evaluation!
             } else if (in_menu) {
-                invCacheRange(page_arm, @as(usize, h) * row_bytes);
+                if (!used_roq_bg) invCacheRange(page_arm, @as(usize, h) * row_bytes);
                 svc.draw_hud(@ptrFromInt(page_arm), w, h, live_fps_x10, cpu_us, v3d.info.last_bin_us + v3d.info.last_ren_us, render_tris);
                 cleanInvCacheRange(page_arm, @as(usize, h) * row_bytes);
             } else {

@@ -296,9 +296,16 @@ pub fn execute(cmdline: []const u8, ctx: *const ShellCtx, out: []u8) ShellResult
     if (std.mem.eql(u8, cmd, "doom3") or std.mem.eql(u8, cmd, "marshell")) {
         const d3 = @import("doom3.zig");
         d3.req_mode = .play;
+        d3.req_skip_intro = (std.mem.indexOf(u8, rest, "nointro") != null);
         d3.req_width = 1280;
         d3.req_height = 720;
         d3.req_mt_qpu = (std.mem.indexOf(u8, rest, "st") == null);
+        if (std.mem.indexOf(u8, rest, "intro") != null and !d3.req_skip_intro) {
+            const is_b = (std.mem.indexOf(u8, rest, "bench") != null);
+            d3.req_mode = if (is_b) .intro_bench else .intro;
+            const s = std.fmt.bufPrint(out, "Launching DOOM 3 CINEMATIC INTRO (.RoQ 512x512 -> 4K HVS, bench={d})!\n", .{@intFromBool(is_b)}) catch out[0..0];
+            return .{ .text = s, .effect = .{ .set_app = 13 } };
+        }
         if (std.mem.indexOf(u8, rest, "4k") != null or std.mem.indexOf(u8, rest, "3840") != null) {
             d3.req_width = 3840;
             d3.req_height = 2160;
