@@ -7,7 +7,7 @@ on:
     branches: [ main ]
 
 jobs:
-  build-and-verify:
+  linux-build-and-audit:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout SHA-256 repository
@@ -19,10 +19,45 @@ jobs:
           git fetch --depth=1 origin "${GITHUB_SHA}" || git fetch --depth=1 origin "${GITHUB_REF}"
           git checkout --detach FETCH_HEAD
 
-      - name: Install QEMU ARM, ARM binutils, and OpenSSL
+      - name: Install ARM binutils and OpenSSL
         run: |
           sudo apt-get update
-          sudo apt-get install -y qemu-system-arm binutils-arm-none-eabi openssl
+          sudo apt-get install -y --no-install-recommends binutils-arm-none-eabi openssl
+
+      - name: Setup Zig 0.17.1
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+
+      - name: Run unified Zig unit tests + Python RPG tests
+        run: zig build test
+
+      - name: Build Pi 2 kernel, signed Matrix services, and .rapp apps
+        run: zig build -Dpi2-only -Dnexus7=false
+
+      - name: Audit PL2 Foundation (<= 16 KiB, 0 VFP/NEON, 0 indirect calls)
+        run: python3 tools/check_hyp.py zig-out/bin/kernel7.elf
+
+  qemu-hyp-verify:
+    # QEMU >= 11.2 is required for BCM2835 PM_WDOG countdown emulation
+    # (older QEMU resets immediately when PM_RSTC_WRCFG_FULL_RESET is armed).
+    runs-on: macos-latest
+    steps:
+      - name: Checkout SHA-256 repository
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          git init --object-format=sha256 .
+          git remote add origin "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          git fetch --depth=1 origin "${GITHUB_SHA}" || git fetch --depth=1 origin "${GITHUB_REF}"
+          git checkout --detach FETCH_HEAD
+
+      - name: Install QEMU (>= 11.2) and ARM binutils
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+        run: |
+          brew install qemu arm-none-eabi-binutils
+          qemu-system-arm --version
 
       - name: Setup Zig 0.17.1
         uses: mlugg/setup-zig@v2

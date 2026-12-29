@@ -86,8 +86,11 @@ with tempfile.TemporaryDirectory() as tmp:
                 if serial.exists() and any(s in serial.read_bytes() for s in (b"Entered REMO Desktop", b"Matrix recovery / install sys/services/desktop.rms")):
                     break
                 time.sleep(0.25)
-            time.sleep(2)
-            result = proc.communicate((query+"quit\n").encode(), timeout=4)[0].decode()
+            if proc.poll() is None:
+                time.sleep(2)
+            early_exit = proc.poll() is not None
+            result = proc.communicate((query+"quit\n").encode(), timeout=4)[0].decode(errors="replace")
+            rc = proc.returncode
         finally:
             if proc.poll() is None:
                 proc.kill()
@@ -97,6 +100,10 @@ with tempfile.TemporaryDirectory() as tmp:
     print(dict(zip(names, values)))
     if not all(token in log for token in ("mask=0x0F", "4/4 cores ONLINE", "fib(20)=6765")) or not any(
             s in log for s in ("Entered REMO Desktop", "Matrix recovery / install sys/services/desktop.rms")):
+        if early_exit:
+            print(f"QEMU exited early (rc={rc}); note: QEMU >= 11.2 is required for BCM2835 PM_WDOG timer emulation.")
+        if result.strip():
+            print(result[-800:])
         raise SystemExit("Hyp boot failed")
     expected_len = len(names) + len(manifest_fields) + len(checks)
     if len(values) != expected_len or values[0] != 0x1a or values[1] < 2 or values[2:4] != [4, 0] or values[4] < 2:
