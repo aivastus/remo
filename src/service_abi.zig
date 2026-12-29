@@ -161,6 +161,13 @@ pub const Quake = extern struct {
     stats: *const fn ([*]u8, u32, *u32) callconv(.c) u32,
 };
 
+pub const TexBatch = extern struct {
+    mat_id: u16,
+    _pad: u16 = 0,
+    first_tri: u32,
+    tri_cnt: u32,
+};
+
 pub const Doom3Host = extern struct {
     now: *const fn () callconv(.c) u64,
     log: *const fn ([*]const u8, u32) callconv(.c) void,
@@ -172,6 +179,7 @@ pub const Doom3Host = extern struct {
     audio_push: *const fn ([*]const i16, u32) callconv(.c) u32,
     asset_pack: *const fn (*u32) callconv(.c) ?[*]const u8,
     load_level: *const fn (u32, *u32) callconv(.c) ?[*]const u8,
+    bind_tex_pool: *const fn (usize, u32, u32) callconv(.c) void,
 };
 
 pub const Doom3 = extern struct {
@@ -180,6 +188,8 @@ pub const Doom3 = extern struct {
     build_frame: *const fn () callconv(.c) u32,
     build_frame_c2: *const fn () callconv(.c) u32,
     merge_c2: *const fn (u32) callconv(.c) u32,
+    get_batches: *const fn (*u32) callconv(.c) ?[*]const TexBatch,
+    set_cam_pose: *const fn (u32, f32, f32, f32, f32, f32, u32) callconv(.c) void,
     draw_hud: *const fn ([*]u32, u32, u32, u32, u32, u32, u32) callconv(.c) void,
     pump_audio: *const fn () callconv(.c) void,
 };

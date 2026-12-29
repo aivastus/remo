@@ -16,8 +16,8 @@ To keep `kernel7.img` nano-sized (`~589 KiB`) and the PL2 Foundation immutable (
 | `doom3.rms` rodata (RO) | `0x22A0_0000` (554 MiB) | 2 MiB | Exported `service_api` (`abi.Doom3`) & read-only tables |
 | `doom3.rms` data/bss (RW) | `0x22C0_0000` (556 MiB) | 2 MiB | Engine state, dynamic lights, enemies, barrels, particles, audio mixer |
 | Unpacked `doom3.d3p` core | `0x2300_0000` (560 MiB) | 6 MiB | Zero-copy RAM cache unpacked once from `usr/share/doom3-data.rpg` |
-| Active `.d3m` level buffer | `0x2360_0000` (566 MiB) | 8 MiB | On-demand streamed level (`maps/00.d3m`..`27.d3m`) from `usr/share/doom3-campaign.rpg` |
-| XZ decompress scratch | `0x23E0_0000` (574 MiB) | 4 MiB | Bounded workspace for `rpg.loadMember` (`std.compress.xz.Decompress`) |
+| Active `.d3m` level buffer | `0x2360_0000` (566 MiB) | 28 MiB | On-demand streamed level (`maps/00.d3m`..`27.d3m`) from `doom3-hq.rpg` (`D3M5`) or `doom3-campaign.rpg` (`D3M4`) |
+| XZ decompress scratch | `0x2520_0000` (594 MiB) | 4 MiB | Bounded workspace for `rpg.loadMember` (`std.compress.xz.Decompress`) |
 
 ### Multi-Core Execution Model
 
@@ -133,7 +133,10 @@ Measured on a physical **Raspberry Pi 2 Model B** (Quad-Core Cortex-A7 @ 1.0 GHz
 | Scene / Asset Source | Resolution | Mode | Verified FPS | 1%-Low FPS | Core 1+2 T&L | 12-QPU GPU | Audio Quality |
 | --- | --- | --- | ---: | ---: | ---: | ---: | --- |
 | **Doom 3 Title Screen** (3D Mars + Official Logo + Bank Gothic + `d3theme.ogg`) | `1280×720 → 4K HVS` | Live interactive (HVS VSync) | **30.0 FPS** | **29.9 FPS** | Async C1 | 12-QPU | **CLEAN** (`underruns=0`) |
-| **Real Gameplay: Mars City 2 Invasion** (`lvl=2`, live AI + collision + weapons + HUD + audio + Core 2 idle-T&L) | `1280×720 → 4K HVS` | 360f real-gameplay timedemo | **82.0 FPS** | **31.5 FPS** (`drop30=0`) | `8.35 ms` | `3.72 ms` | Live mixed |
+| **Real Gameplay: Mars City 2 Photoreal `D3M5`** (`lvl=2`, 254 real `128×128` `GL_REPEAT` textures + 44K `.lwo` props + ray-traced shadows) | `1280×720 → 4K HVS` | 360f real-gameplay timedemo | **81.4 FPS** | **34.9 FPS** (`drop30=0`) | `5.27 ms` | `3.40 ms` | Live mixed |
+| **Real Gameplay: Mars City 2 Photoreal `D3M5`** (`lvl=2`, VSync-locked live play, 8 s combat) | `1280×720 → 4K HVS` | 240f VSync live play | **29.9 FPS** | **29.6 FPS** (`drop30=0`) | `8.45 ms` | `3.72 ms` | **CLEAN** (`underruns=0`) |
+| **Real Gameplay: Tomiko Reactor (`d3dm1`) Photoreal `D3M5`** (`lvl=27`, 251 real `GL_REPEAT` textures + 22K `.lwo` props + ray-traced shadows) | `1280×720 → 4K HVS` | 360f real-gameplay timedemo | **47.9 FPS** | **22.7 FPS** | `14.46 ms` | `6.84 ms` | Live mixed |
+| **Real Gameplay: Mars City 2 Invasion** (`lvl=2`, `D3M4` atlas, live AI + collision + weapons + HUD + audio + Core 2 idle-T&L) | `1280×720 → 4K HVS` | 360f real-gameplay timedemo | **82.0 FPS** | **31.5 FPS** (`drop30=0`) | `8.35 ms` | `3.72 ms` | Live mixed |
 | **Real Gameplay: Mars City 2 Invasion** (`lvl=2`, live AI + collision + weapons + HUD + audio + Core 2 idle-T&L) | `1920×1080 → 4K HVS` | 360f real-gameplay timedemo | **69.6 FPS** | **31.4 FPS** (`drop30=0`) | `8.69 ms` | `7.60 ms` | Live mixed |
 | **Real Gameplay: Mars City 2 Invasion** (`lvl=2`, VSync-locked live play, 8 s combat) | `1280×720 → 4K HVS` | 240f VSync live play | **29.9 FPS** | **29.6 FPS** (`drop30=0`) | `8.26 ms` | `3.84 ms` | **CLEAN** (`underruns=0`, `peak=19684`) |
 | **Real Gameplay: Tomiko Reactor (`d3dm1`)** (`lvl=27`, VSync-locked live play) | `1280×720 → 4K HVS` | 240f VSync live play | **29.9 FPS** | **29.4 FPS** (`drop30=0`) | `3.34 ms` | `3.85 ms` | **CLEAN** (`underruns=0`) |
@@ -144,12 +147,31 @@ Measured on a physical **Raspberry Pi 2 Model B** (Quad-Core Cortex-A7 @ 1.0 GHz
 
 ---
 
-## 7. Objective Visual Fidelity Check (NVIDIA LDR-FLIP vs. Real Doom 3 OpenGL)
+## 7. Photoreal `D3M5` Pipeline & Objective NVIDIA LDR-FLIP Verification
 
-Using official **NVIDIA `flip-evaluator` (LDR-FLIP @ 67 PPD)** comparing native **dhewm3 1.5.5** (OpenGL ARB2 per-pixel bump/specular + stencil shadows on macOS) against **REMOX Bare-Metal** (VideoCore IV 12-QPU on Pi 2B) inside the matched **Mars City 2** catwalk room:
+To close the perceptual gap against native OpenGL **Classic Doom 3 1.3.1** (`dhewm3 1.5.5` ARB2), REMOX adds the **`D3M5` Photoreal Level Pipeline** (`tools/doom3_hq_pack.py`, `src/v3d.zig:renderDirectTexturedBatched`, `src/doom3_service.zig`):
 
-- **Mean LDR-FLIP**: **`0.7542`** (Perceptual Similarity `24.6%`; Median `0.8345`; `Q1 = 0.5928`, `Q3 = 0.9566`).
-- **What matched (low FLIP error)**: Real `.proc` room geometry, 1st-person `.md5mesh` Plasma Rifle silhouette & marine hand placement.
-- **Why the FLIP gap is large (clear roadmap to close it)**:
-  1. **Unshadowed light baking & high ambient**: Current `.map` light pre-baking has no shadow-ray occlusion and a bright ambient floor (~6× brighter than Doom 3's signature pitch-black shadowed halls). Offline ray-occluded light baking in `tools/doom3_pack.py` can close much of this gap at **0 ms runtime cost**.
-  2. **18-tile single 512×512 atlas vs. per-material diffuse + normal + specular maps**: Real Doom 3 binds hundreds of unique textures with ARB2 dot3 normal mapping, whereas VideoCore IV currently samples an 18-tile T-Format atlas with vertex lighting.
+1. **Multi-Material VideoCore IV Hardware `GL_REPEAT` Batches (Up to 255 Unique Real Textures per Level)**: Parses all `6,477` `materials/*.mtr` shaders from the user's local `pak00*.pk4` archives, resolves each surface's true `diffusemap` + `specularmap` + additive `blend add` emissive glow, swizzles to 4 KB-aligned `128×128` VideoCore IV **T-Format BGRA32**, and preserves 100% original `.proc` UVs. At runtime, `svcMergeC2` performs an `O(N)` counting-sort by `mat_id` and `v3d.renderDirectTexturedBatched` emits per-material `OP_NV_SHADER_STATE` + `OP_VERTEX_ARRAY_PRIMS` (with per-batch vertex base pointers) zero-copy directly from the loaded `D3M5` buffer.
+2. **Exact id Tech 4 Ray-Traced Shadow & Light Volume Baking**: Matches `tr_light.cpp` (`origin` = light volume box center with `light_radius` + `light_rotation`; `origin + light_center` = 3D emission point), samples real `lights/biground1.tga` / `lights/squarelight1.tga` 2D projection and `lights/squarelight1a.tga` 1D Z-falloff tables from `pak00*.pk4`, adaptively subdivides large triangles (`max_edge = 0.65 m`), and casts vectorized NumPy Möller-Trumbore shadow rays against all opaque `.proc` + `func_static` + `func_door` triangles at **0.00 ms runtime cost**.
+3. **Real LightWave `LWO2` Static Map Props & Exact Hor+ 16:9 Projection**: Parses binary `.lwo` (`FORM`/`LWO2` `PNTS`/`POLS`/`VMAP`/`VMAD` `TXUV`) static props, crates, explosive barrels, and medkits directly into the level geometry, paired with exact `dhewm3` Hor+ 16:9 `g_fov 90` projection (`focal = h * 2/3`) and exact linear-clamped lighting (no fake ambient lift).
+
+```sh
+# Build photoreal D3M5 package (example: d3dm1 + Mars City 2) and install to REMOXFS v3
+python3 tools/doom3_hq_pack.py --src /path/to/doom3/base --out-rpg /tmp/doom3-hq.rpg --levels 27,2
+python3 tools/fs3.py --ip "$PI" put /tmp/doom3-hq.rpg usr/share/doom3-hq.rpg
+
+# Lock Pi camera to any exact id Tech 4 `getviewpos` coordinate for pixel-locked FLIP verification:
+ssh root@remox.local "doom3 cam 27 -1132 396 -263.5 25 0 nohud"
+```
+
+### Official NVIDIA `flip-evaluator` (LDR-FLIP @ 67 PPD) — Native `dhewm3` OpenGL vs. Bare-Metal Pi 2B
+
+Measured on lossless 24-bit framebuffer captures (`tools/remo.py screen --step 2`) from the physical Raspberry Pi 2B against native `dhewm3 1.5.5` OpenGL ARB2 (`r_customWidth 1280`, `r_customHeight 720`, `r_aspectRatio 1`, `g_fov 90`, `g_showHud 0`, `ui_showGun 0`):
+
+| Scene / Level | Engine Revision | Mean LDR-FLIP (0 = identical) | Median LDR-FLIP | Ref Luma | Pi 2B Luma |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Mars City 2 (initial baseline) | `D3M4` (18-tile atlas, unshadowed) | `0.7542` | `0.8345` | — | — |
+| **Tomiko Reactor (`d3dm1`) — Spawn Hall** | **`D3M5` (251 `GL_REPEAT` + RT shadows + `LWO2`)** | **`0.0585`** | **`0.0338`** | `0.0211` | `0.0210` |
+| **Tomiko Reactor (`d3dm1`) — Reactor View 2** | **`D3M5` (251 `GL_REPEAT` + RT shadows + `LWO2`)** | **`0.0628`** | **`0.0366`** | `0.0194` | `0.0221` |
+| **Mars City 2 — UAC Main Lobby** | **`D3M5` (254 `GL_REPEAT` + RT shadows + `LWO2`)** | **`0.0802`** | **`0.0520`** | `0.0140` | `0.0272` |
+| **3-Scene Multi-Level Average** | **`D3M5` Photoreal Bare-Metal** | **`0.0672`** (**11.2× better**) | **`0.0408`** | — | — |

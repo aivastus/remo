@@ -407,6 +407,30 @@ const abi = @import("service_abi.zig");
 const NvVertex = abi.Vertex;
 // Textured NV Shaded Vertex format (exact 32 bytes per vertex, stride = 32, 5 varyings: B, G, R, U, V!)
 pub const NvVertexTex = abi.NvVertexTex;
+pub const TexBatch = abi.TexBatch;
+var level_tex_count: u32 = 0;
+
+/// Register a per-level pool of `count` (1..255) real Doom 3 T-Format RGBA32 textures (`tex_dim x tex_dim`)
+/// with hardware GL_REPEAT wrapping into slots 1..count of OFF_UNIFORMS (slot 0 = core 512x512 atlas)!
+pub fn setMultiTexPool(pool_arm: usize, count: u32, tex_dim: u32) void {
+    if (!info.available) return;
+    writeTexUniforms(); // Always keep slot 0 pointing to core 512x512 atlas!
+    const n = @min(count, 255);
+    level_tex_count = n;
+    const unif: [*]volatile u32 = @ptrFromInt(info.arena_arm + OFF_UNIFORMS);
+    const tex_bytes: usize = @as(usize, tex_dim) * @as(usize, tex_dim) * 4;
+    const type4: u32 = if (info.tex_mode == 1) 0 else (@as(u32, 1) << 31);
+    const p1: u32 = type4 | ((tex_dim & 0x7FF) << 20) | ((tex_dim & 0x7FF) << 8) | (@as(u32, 1) << 4);
+    const bus_hi: u32 = info.arena_bus & 0xC000_0000;
+    for (0..n) |i| {
+        const slot = i + 1;
+        const bus = (@as(u32, @truncate(pool_arm + i * tex_bytes)) & 0x3FFF_FFFF) | bus_hi;
+        const p0: u32 = bus & 0xFFFF_F000;
+        unif[slot * 2 + 0] = p0;
+        unif[slot * 2 + 1] = p1;
+    }
+    hw.dsb();
+}
 comptime {
     if (@sizeOf(NvVertex) != 24 or @sizeOf(NvVertexTex) != 32 or OFF_TEX_ATLAS + 512 * 512 * 4 > ARENA_SIZE) @compileError("bad VC4 arena layout");
 }
@@ -870,6 +894,171 @@ pub fn renderDirectVertices(
     info.shader_mode = if (multi_thread_qpu) 1 else 0;
     defer info.shader_mode = saved_mode;
     return submitTrianglesEx(fb_bus_addr, width, height, width, buf_idx & 1, tri_cnt, 0, .{ 0, 0 }, enable_z, false);
+}
+
+/// Hardware TMU0 Multi-Material Batched Render: binds up to 256 real GL_REPEAT Doom 3 textures in a single frame!
+pub fn renderDirectTexturedBatched(
+    fb_bus_addr: u32,
+    width: u32,
+    height: u32,
+    buf_idx: u32,
+    batches: []const TexBatch,
+    multi_thread_qpu: bool,
+) bool {
+    if (!info.available or fb_bus_addr == 0 or batches.len == 0) return false;
+    const saved_mode = info.shader_mode;
+    info.shader_mode = if (multi_thread_qpu) 1 else 0;
+    defer info.shader_mode = saved_mode;
+    return submitTrianglesBatched(fb_bus_addr, width, height, width, buf_idx & 1, batches);
+}
+
+fn submitTrianglesBatched(fb_bus_addr: u32, width: u32, height: u32, stride_px: u32, render_buf_idx: u32, batches: []const TexBatch) bool {
+    if (width > uhd.half_w or height > uhd.half_h) return false;
+    const vtx_off: u32 = if ((render_buf_idx & 1) == 0) OFF_VERTICES_0 else OFF_VERTICES_1;
+    const use_mt = (info.shader_mode == 1 and info.tex_mode != 3);
+    const sh_off: u32 = if (info.tex_mode == 3) OFF_SHADER_UV_Z else if (use_mt) OFF_SHADER_TEX_MT else OFF_SHADER_TEX_Z;
+
+    // Per-batch NV_SHADER_STATE slots (up to 256 x 16 B inside 4 KB OFF_NV_STATE):
+    // Point each batch's vertex base directly to `vtx_off + first_tri * 3 * 32` so `first_vertex = 0`!
+    const max_slot = @min(level_tex_count, 255);
+    const max_t = maxTexTriangles();
+
+    const tiles_w: u8 = @intCast((width + 63) / 64);
+    const tiles_h: u8 = @intCast((height + 63) / 64);
+
+    var bcl: ClWriter = .{ .base = @ptrFromInt(info.arena_arm + OFF_BIN_CL) };
+    bcl.u8v(OP_TILE_BINNING_CFG);
+    bcl.u32v(info.arena_bus + OFF_TILE_ALLOC);
+    bcl.u32v(TILE_ALLOC_SIZE);
+    bcl.u32v(info.arena_bus + OFF_TILE_STATE);
+    bcl.u8v(tiles_w);
+    bcl.u8v(tiles_h);
+    bcl.u8v(0x04);
+    bcl.u8v(OP_START_TILE_BINNING);
+    bcl.u8v(OP_CLIP_WINDOW);
+    bcl.u16v(0);
+    bcl.u16v(0);
+    bcl.u16v(@truncate(width));
+    bcl.u16v(@truncate(height));
+    bcl.u8v(OP_CONFIG_BITS);
+    bcl.u8v(0x03);
+    bcl.u8v(0xB0); // Z updates ON + ZFUNC_LE
+    bcl.u8v(0x03); // Early-Z ON
+    bcl.u8v(OP_VIEWPORT_OFFSET);
+    bcl.i16v(0);
+    bcl.i16v(0);
+
+    var total_tris: u32 = 0;
+    var nv_idx: usize = 0;
+    for (batches) |b| {
+        if (b.tri_cnt == 0 or b.first_tri + b.tri_cnt > max_t or nv_idx >= 256) continue;
+        const slot: u32 = if (b.mat_id <= max_slot) b.mat_id else 0;
+        const nv: [*]volatile u8 = @ptrFromInt(info.arena_arm + OFF_NV_STATE + nv_idx * 16);
+        nv[0] = if (use_mt) 0x00 else 0x01;
+        nv[1] = @sizeOf(NvVertexTex);
+        nv[2] = if (info.tex_mode == 3) 0 else 2;
+        nv[3] = 5;
+        writeU32LE(nv + 4, info.arena_bus + sh_off);
+        writeU32LE(nv + 8, if (info.tex_mode == 3) 0 else info.arena_bus + OFF_UNIFORMS + slot * 8);
+        writeU32LE(nv + 12, info.arena_bus + vtx_off + b.first_tri * 3 * @sizeOf(NvVertexTex));
+        bcl.u8v(OP_NV_SHADER_STATE);
+        bcl.u32v(info.arena_bus + OFF_NV_STATE + @as(u32, @intCast(nv_idx * 16)));
+        bcl.u8v(OP_VERTEX_ARRAY_PRIMS);
+        bcl.u8v(4); // GL_TRIANGLES
+        bcl.u32v(b.tri_cnt * 3);
+        bcl.u32v(0);
+        nv_idx += 1;
+        total_tris += b.tri_cnt;
+    }
+    hw.dsb();
+    if (total_tris == 0) return true;
+    info.last_tris = total_tris;
+
+    bcl.u8v(OP_FLUSH_ALL_STATE);
+    bcl.u8v(OP_NOP);
+    bcl.u8v(OP_HALT);
+
+    const t0 = hw.nowUs();
+    hw.write32(V3D_L2CACTL, (1 << 2) | (1 << 0));
+    hw.write32(V3D_SLCACTL, 0x0F0F_0F0F);
+    hw.write32(V3D_CT0CS, 1 << 15);
+    hw.write32(V3D_BFC, 1);
+    hw.dsb();
+    hw.write32(V3D_CT0CA, info.arena_bus + OFF_BIN_CL);
+    hw.write32(V3D_CT0EA, info.arena_bus + OFF_BIN_CL + @as(u32, @intCast(bcl.pos)));
+    hw.dsb();
+    while (hw.read32(V3D_BFC) == 0) {
+        if ((hw.read32(V3D_CT0CS) & (1 << 3)) != 0 or (hw.nowUs() -% t0) > 30_000) {
+            info.timeouts +%= 1;
+            info.last_ct0cs = hw.read32(V3D_CT0CS);
+            info.last_errstat = hw.read32(V3D_ERRSTAT);
+            return false;
+        }
+    }
+    info.last_bin_us = @intCast(hw.nowUs() -% t0);
+
+    var rcl: ClWriter = .{ .base = @ptrFromInt(info.arena_arm + OFF_REN_CL) };
+    rcl.u8v(OP_CLEAR_COLORS);
+    rcl.u32v(0xFF00_0000);
+    rcl.u32v(0xFF00_0000);
+    rcl.u32v(0x00FF_FFFF);
+    rcl.u8v(0x00);
+    rcl.u8v(OP_TILE_RENDERING_CFG);
+    rcl.u32v(fb_bus_addr);
+    rcl.u16v(@truncate(stride_px));
+    rcl.u16v(@truncate(height));
+    rcl.u8v(0x04);
+    rcl.u8v(0x00);
+    rcl.u8v(OP_TILE_COORDS);
+    rcl.u8v(0);
+    rcl.u8v(0);
+    rcl.u8v(OP_STORE_TILE_GEN);
+    rcl.u16v(0);
+    rcl.u32v(0);
+    var ty: u8 = 0;
+    while (ty < tiles_h) : (ty += 1) {
+        var tx: u8 = 0;
+        while (tx < tiles_w) : (tx += 1) {
+            rcl.u8v(OP_TILE_COORDS);
+            rcl.u8v(tx);
+            rcl.u8v(ty);
+            rcl.u8v(OP_BRANCH_SUB_LIST);
+            const tile_idx: u32 = @as(u32, ty) * @as(u32, tiles_w) + @as(u32, tx);
+            rcl.u32v(info.arena_bus + OFF_TILE_ALLOC + tile_idx * 32);
+            rcl.u8v(if (tx + 1 == tiles_w and ty + 1 == tiles_h) OP_STORE_MS_TILE_EOF else OP_STORE_MS_TILE);
+        }
+    }
+    rcl.u8v(OP_NOP);
+
+    const t1 = hw.nowUs();
+    hw.write32(V3D_L2CACTL, (1 << 2) | (1 << 0));
+    hw.write32(V3D_SLCACTL, 0x0F0F_0F0F);
+    hw.write32(V3D_CT1CS, 1 << 15);
+    hw.write32(V3D_RFC, 1);
+    hw.dsb();
+    const rcl_start = info.arena_bus + OFF_REN_CL;
+    const rcl_len: u32 = @intCast(rcl.pos);
+    info.last_ct1_len = rcl_len;
+    hw.write32(V3D_CT1CA, rcl_start);
+    hw.write32(V3D_CT1EA, rcl_start + rcl_len);
+    hw.dsb();
+    while (hw.read32(V3D_RFC) == 0) {
+        if ((hw.read32(V3D_CT1CS) & (1 << 3)) != 0 or (hw.nowUs() -% t1) > 80_000) {
+            info.timeouts +%= 1;
+            info.last_ct0cs = hw.read32(V3D_CT0CS);
+            info.last_ct1cs = hw.read32(V3D_CT1CS);
+            const ct1ca = hw.read32(V3D_CT1CA);
+            info.last_ct1_off = ct1ca -% rcl_start;
+            info.last_pcs = hw.read32(V3D_PCS);
+            info.last_dbge = hw.read32(V3D_DBGE);
+            info.last_fdbgs = hw.read32(V3D_FDBGS);
+            info.last_errstat = hw.read32(V3D_ERRSTAT);
+            return false;
+        }
+    }
+    info.last_ren_us = @intCast(hw.nowUs() -% t1);
+    info.frames_rendered +%= 1;
+    return true;
 }
 
 /// Hardware TMU0 Bilinear Textured + Perspective-Correct + Hardware 24-bit Z-Buffer 12-QPU Render!

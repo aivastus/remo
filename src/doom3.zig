@@ -25,6 +25,7 @@ pub const LaunchMode = enum(u8) {
     bench = 1,
     playbench = 2,
     playbench_vsync = 3,
+    cam = 4,
 };
 
 pub var req_mode: LaunchMode = .play;
@@ -32,6 +33,12 @@ pub var req_width: u32 = 1280;
 pub var req_height: u32 = 720;
 pub var req_mt_qpu: bool = true;
 pub var req_level: u8 = 2; // Default Mars City 2 Invasion (104 areas, 58 real .map monsters!)
+pub var req_cam_x: f32 = 0.0;
+pub var req_cam_y: f32 = 0.0;
+pub var req_cam_z: f32 = 0.0;
+pub var req_cam_yaw: f32 = 0.0;
+pub var req_cam_pitch: f32 = 0.0;
+pub var req_cam_nohud: bool = true;
 pub var pending_hotload_sz: usize = 0;
 
 fn api() *const abi.Doom3 {
@@ -76,9 +83,9 @@ fn hostAudioPush(stereo_44k: [*]const i16, frames: u32) callconv(.c) u32 {
 
 const D3P_RAM_ADDR: usize = 0x2300_0000; // 560 MiB mark (6 MiB unpacked core doom3-data.rpg cache)
 const D3P_MAX_BYTES: usize = 6 * 1024 * 1024;
-const D3L_RAM_ADDR: usize = 0x2360_0000; // 566 MiB mark (8 MiB on-demand campaign level buffer from doom3-campaign.rpg)
-const D3L_MAX_BYTES: usize = 8 * 1024 * 1024;
-const D3P_SCRATCH_ADDR: usize = 0x23E0_0000; // 574 MiB mark (4 MiB XZ decompress scratch)
+const D3L_RAM_ADDR: usize = 0x2360_0000; // 566 MiB mark (28 MiB on-demand campaign / photoreal HQ level buffer)
+const D3L_MAX_BYTES: usize = 28 * 1024 * 1024;
+const D3P_SCRATCH_ADDR: usize = 0x2520_0000; // 594 MiB mark (4 MiB XZ decompress scratch)
 const D3P_SCRATCH_BYTES: usize = 4 * 1024 * 1024;
 var d3p_loaded_len: u32 = 0;
 var d3p_loaded_pkg_sz: u32 = 0;
@@ -178,17 +185,40 @@ fn hostLoadLevel(level_idx: u32, out_len: *u32) callconv(.c) ?[*]const u8 {
         out_len.* = 0;
         return null;
     }
+    const dst_ptr: [*]u8 = @ptrFromInt(D3L_RAM_ADDR);
+    const scratch_ptr: [*]u8 = @ptrFromInt(D3P_SCRATCH_ADDR);
+    // 1. Prefer High-Fidelity Photoreal D3M5 package (`usr/share/doom3-hq.rpg`) when present for this level!
+    if (remoxfs.statFileSize("usr/share/doom3-hq.rpg")) |hq_sz| {
+        const hq_key = level_idx | 0x8000_0000;
+        if (d3l_loaded_idx == hq_key and d3l_loaded_len > 0 and d3l_loaded_pkg_sz == hq_sz) {
+            out_len.* = d3l_loaded_len;
+            return dst_ptr;
+        }
+        const t0 = hw.nowUs();
+        multikernel.beat(0);
+        const member = CAMPAIGN_LEVELS[level_idx];
+        if (rpg.loadMember("usr/share/doom3-hq.rpg", member, scratch_ptr[0..D3P_SCRATCH_BYTES], dst_ptr[0..D3L_MAX_BYTES])) |unpacked| {
+            d3l_loaded_idx = hq_key;
+            d3l_loaded_len = @intCast(unpacked.len);
+            d3l_loaded_pkg_sz = hq_sz;
+            const ms = (hw.nowUs() -% t0) / 1000;
+            log_mod.logFmt("[DOOM3] Streamed PHOTOREAL HQ level #{d} ({s}: {d} B, CRC32 OK) in {d} ms", .{
+                level_idx, member, unpacked.len, ms,
+            });
+            out_len.* = d3l_loaded_len;
+            return dst_ptr;
+        } else |_| {}
+    }
+    // 2. Standard 28-level campaign package (`usr/share/doom3-campaign.rpg`)
     const pkg_sz = remoxfs.statFileSize("usr/share/doom3-campaign.rpg") orelse {
         out_len.* = 0;
         return null;
     };
     if (d3l_loaded_idx == level_idx and d3l_loaded_len > 0 and d3l_loaded_pkg_sz == pkg_sz) {
         out_len.* = d3l_loaded_len;
-        return @ptrFromInt(D3L_RAM_ADDR);
+        return dst_ptr;
     }
     const t0 = hw.nowUs();
-    const dst_ptr: [*]u8 = @ptrFromInt(D3L_RAM_ADDR);
-    const scratch_ptr: [*]u8 = @ptrFromInt(D3P_SCRATCH_ADDR);
     multikernel.beat(0);
     const member = CAMPAIGN_LEVELS[level_idx];
     if (rpg.loadMember("usr/share/doom3-campaign.rpg", member, scratch_ptr[0..D3P_SCRATCH_BYTES], dst_ptr[0..D3L_MAX_BYTES])) |unpacked| {
@@ -208,6 +238,16 @@ fn hostLoadLevel(level_idx: u32, out_len: *u32) callconv(.c) ?[*]const u8 {
     }
 }
 
+fn hostBindTexPool(pool_addr: usize, count: u32, tex_dim: u32) callconv(.c) void {
+    if (pool_addr == 0 or count == 0 or tex_dim == 0) {
+        v3d.setMultiTexPool(0, 0, 128);
+        return;
+    }
+    const byte_len: usize = @as(usize, count) * @as(usize, tex_dim) * @as(usize, tex_dim) * 4;
+    cleanInvCacheRange(pool_addr, byte_len);
+    v3d.setMultiTexPool(pool_addr, count, tex_dim);
+}
+
 const host_table: abi.Doom3Host = .{
     .now = hostNow,
     .log = hostLog,
@@ -219,6 +259,7 @@ const host_table: abi.Doom3Host = .{
     .audio_push = hostAudioPush,
     .asset_pack = hostAssetPack,
     .load_level = hostLoadLevel,
+    .bind_tex_pool = hostBindTexPool,
 };
 
 // Lock-free Core 1 + Core 2 (Idle-Harvesting) Async T&L Workers:
@@ -321,9 +362,10 @@ pub fn run(stats: *net_mod.LiveStats, net_stack: *net_mod.NetStack) u8 {
     const bench_mode = (req_mode == .bench);
     const playbench_mode = (req_mode == .playbench or req_mode == .playbench_vsync);
     const playbench_vsync = (req_mode == .playbench_vsync);
+    const cam_mode = (req_mode == .cam);
     const step_mode_u: u32 = if (bench_mode)
         1
-    else if (playbench_mode)
+    else if (playbench_mode or cam_mode)
         (@as(u32, @intFromEnum(req_mode)) | (@as(u32, req_level) << 8))
     else
         0;
@@ -332,6 +374,9 @@ pub fn run(stats: *net_mod.LiveStats, net_stack: *net_mod.NetStack) u8 {
     const svc = api();
     ensureAssetPackLoaded();
     const quads = svc.init(&host_table, w, h, @intFromBool(native_4k), @intFromBool(v3d.info.tex_mode == 1));
+    if (cam_mode) {
+        svc.set_cam_pose(req_level, req_cam_x, req_cam_y, req_cam_z, req_cam_yaw, req_cam_pitch, @intFromBool(req_cam_nohud));
+    }
     hw.dsb();
 
     var uhd_second = false;
@@ -613,14 +658,18 @@ pub fn run(stats: *net_mod.LiveStats, net_stack: *net_mod.NetStack) u8 {
         const draw_second = if (bench_mode) uhd_second else !uhd_second;
         const page_arm: usize = if (draw_second) uhd.back else uhd.base;
         const page_bus: u32 = hw.toBusUncached(page_arm);
+        var batch_cnt: u32 = 0;
+        const batch_ptr = svc.get_batches(&batch_cnt);
         const ok = if (native_4k)
             v3d.renderDirectUhd4K(page_bus, render_buf, render_tris, true, mt_qpu, true)
+        else if (batch_ptr != null and batch_cnt > 0)
+            v3d.renderDirectTexturedBatched(page_bus, w, h, render_buf, batch_ptr.?[0..batch_cnt], mt_qpu)
         else
             v3d.renderDirectTextured(page_bus, w, h, render_buf, render_tris, mt_qpu);
         if (!ok) {
             v3d_err_streak += 1;
-            log_mod.logFmt("[DOOM3] V3D timeout/error #{d} ct0=0x{X} ct1=0x{X} pcs=0x{X} dbge=0x{X} fdbgs=0x{X} err=0x{X} tris={d}", .{
-                v3d_err_streak, v3d.info.last_ct0cs, v3d.info.last_ct1cs, v3d.info.last_pcs, v3d.info.last_dbge, v3d.info.last_fdbgs, v3d.info.last_errstat, render_tris,
+            log_mod.logFmt("[DOOM3] V3D timeout/error #{d} ct0=0x{X} ct1=0x{X} off={d}/{d} bin={d}us pcs=0x{X} dbge=0x{X} err=0x{X} tris={d} batches={d}", .{
+                v3d_err_streak, v3d.info.last_ct0cs, v3d.info.last_ct1cs, v3d.info.last_ct1_off, v3d.info.last_ct1_len, v3d.info.last_bin_us, v3d.info.last_pcs, v3d.info.last_dbge, v3d.info.last_errstat, render_tris, batch_cnt,
             });
             _ = v3d.hardReset();
             if (v3d_err_streak >= 2) return 0;
@@ -646,7 +695,9 @@ pub fn run(stats: *net_mod.LiveStats, net_stack: *net_mod.NetStack) u8 {
             const cy = h >> 1;
             const in_menu = (feedback_bits & (1 << 13)) != 0;
             const hud_t0 = hw.nowUs();
-            if (in_menu) {
+            if (cam_mode and req_cam_nohud) {
+                // Pixel-pure 3D render with zero HUD overlay for exact NVIDIA FLIP evaluation!
+            } else if (in_menu) {
                 invCacheRange(page_arm, @as(usize, h) * row_bytes);
                 svc.draw_hud(@ptrFromInt(page_arm), w, h, live_fps_x10, cpu_us, v3d.info.last_bin_us + v3d.info.last_ren_us, render_tris);
                 cleanInvCacheRange(page_arm, @as(usize, h) * row_bytes);

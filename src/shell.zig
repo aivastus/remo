@@ -321,6 +321,29 @@ pub fn execute(cmdline: []const u8, ctx: *const ShellCtx, out: []u8) ShellResult
             }
             if (idx <= 27) d3.req_level = @intCast(idx);
         }
+        if (std.mem.indexOf(u8, rest, "cam ") != null) {
+            // Exact id Tech 4 camera pose for NVIDIA FLIP validation: `doom3 cam <lvl> <x> <y> <z> <yaw_deg> <pitch_deg> [nohud]`
+            const pos = std.mem.indexOf(u8, rest, "cam ").? + 4;
+            var it = std.mem.tokenizeScalar(u8, rest[pos..], ' ');
+            const lvl_s = it.next() orelse "27";
+            const x_s = it.next() orelse "-1132";
+            const y_s = it.next() orelse "396";
+            const z_s = it.next() orelse "-264";
+            const yaw_s = it.next() orelse "25";
+            const pit_s = it.next() orelse "0";
+            d3.req_level = @intCast(@min(std.fmt.parseInt(u32, lvl_s, 10) catch 27, 27));
+            d3.req_cam_x = std.fmt.parseFloat(f32, x_s) catch 0.0;
+            d3.req_cam_y = std.fmt.parseFloat(f32, y_s) catch 0.0;
+            d3.req_cam_z = std.fmt.parseFloat(f32, z_s) catch 0.0;
+            d3.req_cam_yaw = std.fmt.parseFloat(f32, yaw_s) catch 0.0;
+            d3.req_cam_pitch = std.fmt.parseFloat(f32, pit_s) catch 0.0;
+            d3.req_cam_nohud = (std.mem.indexOf(u8, rest, "nohud") != null);
+            d3.req_mode = .cam;
+            const s = std.fmt.bufPrint(out, "Launching DOOM 3 EXACT-POSE CAMERA (lvl={d} pos={s},{s},{s} yaw={s} pit={s} nohud={d})!\n", .{
+                d3.req_level, x_s, y_s, z_s, yaw_s, pit_s, @intFromBool(d3.req_cam_nohud),
+            }) catch out[0..0];
+            return .{ .text = s, .effect = .{ .set_app = 13 } };
+        }
         if (std.mem.indexOf(u8, rest, "playbench") != null) {
             const is_vsync = (std.mem.indexOf(u8, rest, "vsync") != null);
             d3.req_mode = if (is_vsync) .playbench_vsync else .playbench;

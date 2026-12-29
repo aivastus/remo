@@ -112,6 +112,11 @@ pub fn loadMember(package_path: []const u8, member_name: []const u8, workspace: 
     const wire = workspace[index.len..][0..chunk_limit];
     const arena = workspace[index.len + wire.len ..];
     for (0..m.table.len / chunk_len) |i| {
+        const mk = @import("multikernel.zig");
+        const net_mod = @import("net.zig");
+        const hw_mod = @import("hw.zig");
+        mk.beat(0);
+        @atomicStore(u32, &net_mod.last_net_poll_ms, @truncate(hw_mod.nowUs() / 1000), .release);
         const c = try m.chunk(i);
         try v.readAt(&file, c.offset, wire[0..c.stored]);
         try c.unpack(wire[0..c.stored], dst[i * chunk_limit ..][0..c.raw], arena);
@@ -139,6 +144,11 @@ pub fn loadProgram(path: []const u8, workspace: []u8, dst: []u8) ![]const u8 {
     const wire = workspace[index.len..][0..chunk_limit];
     const arena = workspace[index.len + wire.len ..];
     for (0..m.table.len / chunk_len) |i| {
+        const mk = @import("multikernel.zig");
+        const net_mod = @import("net.zig");
+        const hw_mod = @import("hw.zig");
+        mk.beat(0);
+        @atomicStore(u32, &net_mod.last_net_poll_ms, @truncate(hw_mod.nowUs() / 1000), .release);
         const c = try m.chunk(i);
         try v.readAt(&file, c.offset, wire[0..c.stored]);
         try c.unpack(wire[0..c.stored], dst[i * chunk_limit ..][0..c.raw], arena);

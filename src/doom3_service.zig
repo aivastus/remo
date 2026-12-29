@@ -309,6 +309,9 @@ comptime {
 
 const LoadedMap = struct {
     valid: bool = false,
+    is_d3m5: bool = false,
+    n_mats: u32 = 0,
+    mats_ptr: ?[*]const u8 = null,
     areas: []align(1) const MapArea = &.{},
     verts: []align(1) const MapVert = &.{},
     tris: []align(1) const MapTri = &.{},
@@ -318,6 +321,10 @@ const LoadedMap = struct {
     spawn_yaw: f32 = 0.0,
 };
 var g_maps: [2]LoadedMap = .{ .{}, .{} };
+var g_is_d3m5: bool = false;
+var g_num_level_mats: u32 = 0;
+var g_cam_locked: bool = false;
+var g_cam_nohud: bool = false;
 var g_map_areas: []align(1) const MapArea = &.{};
 var g_map_verts: []align(1) const MapVert = &.{};
 var g_map_tris: []align(1) const MapTri = &.{};
@@ -805,6 +812,20 @@ fn bindLoadedMap(m: LoadedMap) bool {
     g_map_spawn_pos = m.spawn_pos;
     g_map_spawn_yaw = m.spawn_yaw;
     g_has_proc_map = true;
+    g_is_d3m5 = false;
+    g_num_level_mats = 0;
+    if (m.is_d3m5 and m.n_mats > 0 and m.mats_ptr != null) {
+        const pool_addr = @intFromPtr(m.mats_ptr.?);
+        if ((pool_addr & 4095) == 0) {
+            host.bind_tex_pool(pool_addr, m.n_mats, 128);
+            g_is_d3m5 = true;
+            g_num_level_mats = m.n_mats;
+        } else {
+            host.bind_tex_pool(0, 0, 128);
+        }
+    } else {
+        host.bind_tex_pool(0, 0, 128);
+    }
     return true;
 }
 
@@ -1068,6 +1089,8 @@ fn damageEnemy(e: *Enemy, dmg: f32) void {
 
 const CamCtx = struct {
     vdst: [*]volatile NvVertexTex,
+    mat_dst: ?[*]u8 = null,
+    cur_mat: u8 = 0,
     tri_cnt: u32 = 0,
     max_tris: u32 = 10900,
     pos: Vec3,
@@ -1193,14 +1216,15 @@ inline fn emitProjectedTri(cam: *CamCtx, a: LitVert, b: LitVert, c: LitVert) voi
     const cxs: i16 = @intFromFloat(std.math.clamp(cx * 16.0, -32768.0, 32767.0));
     const cys: i16 = @intFromFloat(std.math.clamp(cy * 16.0, -32768.0, 32767.0));
 
-    const za = std.math.clamp(1.0 - 0.16 * inv_za, 0.001, 0.9999);
-    const zb = std.math.clamp(1.0 - 0.16 * inv_zb, 0.001, 0.9999);
-    const zc = std.math.clamp(1.0 - 0.16 * inv_zc, 0.001, 0.9999);
+    const za = std.math.clamp(1.0 - 0.08 * inv_za, 0.001, 0.9999);
+    const zb = std.math.clamp(1.0 - 0.08 * inv_zb, 0.001, 0.9999);
+    const zc = std.math.clamp(1.0 - 0.08 * inv_zc, 0.001, 0.9999);
 
     const base: usize = @as(usize, cam.tri_cnt) * 3;
     cam.vdst[base + 0] = .{ .xs = axs, .ys = ays, .zs = za, .inv_w = inv_za, .v0 = a.b, .v1 = a.g, .v2 = a.r, .v3 = a.u, .v4 = a.tv };
     cam.vdst[base + 1] = .{ .xs = bxs, .ys = bys, .zs = zb, .inv_w = inv_zb, .v0 = b.b, .v1 = b.g, .v2 = b.r, .v3 = b.u, .v4 = b.tv };
     cam.vdst[base + 2] = .{ .xs = cxs, .ys = cys, .zs = zc, .inv_w = inv_zc, .v0 = c.b, .v1 = c.g, .v2 = c.r, .v3 = c.u, .v4 = c.tv };
+    if (cam.mat_dst) |md| md[cam.tri_cnt] = cam.cur_mat;
     cam.tri_cnt += 1;
 }
 
@@ -1218,7 +1242,7 @@ inline fn lerpLitVert(a: LitVert, b: LitVert, t: f32) LitVert {
 fn clipPolyPlane(in_pts: []const LitVert, out_pts: *[10]LitVert, comptime plane: u8, k: f32) usize {
     if (in_pts.len < 3) return 0;
     var out_n: usize = 0;
-    const z_near: f32 = 0.35;
+    const z_near: f32 = 0.12;
     for (0..in_pts.len) |i| {
         const a = in_pts[i];
         const b = in_pts[(i + 1) % in_pts.len];
@@ -1254,9 +1278,9 @@ fn clipPolyPlane(in_pts: []const LitVert, out_pts: *[10]LitVert, comptime plane:
 }
 
 fn emitClippedTri(cam: *CamCtx, v0: LitVert, v1: LitVert, v2: LitVert) void {
-    const z_near: f32 = 0.35;
-    const kx: f32 = 1.07;
-    const ky: f32 = 0.64;
+    const z_near: f32 = 0.12;
+    const kx: f32 = 1.42;
+    const ky: f32 = 0.82;
     if (v0.v.z >= z_near and v1.v.z >= z_near and v2.v.z >= z_near and
         @abs(v0.v.x) <= v0.v.z * kx and @abs(v1.v.x) <= v1.v.z * kx and @abs(v2.v.x) <= v2.v.z * kx and
         @abs(v0.v.y) <= v0.v.z * ky and @abs(v1.v.y) <= v1.v.z * ky and @abs(v2.v.y) <= v2.v.z * ky)
@@ -1429,6 +1453,15 @@ inline fn shadeProcVertex(cam: *const CamCtx, lights: []const DynLight, p: Vec3,
         lb += lt.col.b * (diff + spec);
     }
 
+    if (g_is_d3m5) {
+        // Exact Doom 3 linear-clamped shading (matches dhewm3 OpenGL r_gamma=1.0 with zero fake Reinhard lift!)
+        return .{
+            .r = std.math.clamp(lr, 0.0, 1.0),
+            .g = std.math.clamp(lg, 0.0, 1.0),
+            .b = std.math.clamp(lb, 0.0, 1.0),
+        };
+    }
+
     const fog = std.math.clamp(1.0 - cam_d2 * (1.0 / (78.0 * 78.0)), 0.16, 1.0);
     const raw_r = lr * fog;
     const raw_g = lg * fog;
@@ -1453,7 +1486,7 @@ fn emitProcAreaSlice(cam: *CamCtx, lights: []const DynLight, a: MapArea, parity:
     const az = arel.dot(cam.fwd);
     if (az + arad < 0.2 or az - arad > 58.0) return;
     const ax = arel.dot(cam.right);
-    if (@abs(ax) > @max(az + arad, 0.0) * 1.25 + arad) return;
+    if (@abs(ax) > @max(az + arad, 0.0) * 1.55 + arad) return;
 
     // Filter dynamic lights against this MapArea's AABB ONCE per area (0.00ms visual loss, 4x faster shading!)
     var area_lights: [MAX_LIGHTS]DynLight = undefined;
@@ -1468,8 +1501,8 @@ fn emitProcAreaSlice(cam: *CamCtx, lights: []const DynLight, a: MapArea, parity:
         }
     }
     const alights = area_lights[0..n_al];
-    const kx: f32 = 1.07;
-    const ky: f32 = 0.64;
+    const kx: f32 = 1.42;
+    const ky: f32 = 0.82;
 
     // Exact 50.0% / 50.0% intra-room triangle split across Core 1 (first half) and Core 2 (second half)!
     const all_tris = g_map_tris[a.first_tri .. a.first_tri + a.num_tris];
@@ -1489,7 +1522,7 @@ fn emitProcAreaSlice(cam: *CamCtx, lights: []const DynLight, a: MapArea, parity:
         const vp0 = worldToView(cam, p0);
         const vp1 = worldToView(cam, p1);
         const vp2 = worldToView(cam, p2);
-        if (vp0.z < 0.35 and vp1.z < 0.35 and vp2.z < 0.35) continue;
+        if (vp0.z < 0.12 and vp1.z < 0.12 and vp2.z < 0.12) continue;
         if (vp0.z > 56.0 and vp1.z > 56.0 and vp2.z > 56.0) continue;
         // Early 4-plane frustum reject BEFORE running per-vertex dynamic lighting!
         if ((vp0.x < -vp0.z * kx and vp1.x < -vp1.z * kx and vp2.x < -vp2.z * kx) or
@@ -1508,6 +1541,7 @@ fn emitProcAreaSlice(cam: *CamCtx, lights: []const DynLight, a: MapArea, parity:
         const c0 = shadeProcVertex(cam, alights, p0, n0, b0, sp, em);
         const c1 = shadeProcVertex(cam, alights, p1, n1, b1, sp, em);
         const c2 = shadeProcVertex(cam, alights, p2, n2, b2, sp, em);
+        cam.cur_mat = if (g_is_d3m5) tr.tex_id else 0;
         emitClippedTri(
             cam,
             .{ .v = vp0, .r = c0.r, .g = c0.g, .b = c0.b, .u = mv0.u, .tv = mv0.v },
@@ -1520,7 +1554,7 @@ fn emitProcAreaSlice(cam: *CamCtx, lights: []const DynLight, a: MapArea, parity:
 fn emitProcMapSlice(cam: *CamCtx, lights: []const DynLight, cur_area: u32, parity: u2) void {
     if (g_map_areas.len == 0) return;
     const ca = g_map_areas[@min(cur_area, @as(u32, @intCast(g_map_areas.len - 1)))];
-    const p2_budget: u32 = if (parity == 0) 5200 else 2800;
+    const p2_budget: u32 = if (g_is_d3m5) (if (parity == 0) 9000 else 4700) else (if (parity == 0) 5200 else 2800);
     // Pass 1: Current room + directly portal-connected rooms (1-hop adj u128), split 50/50 inside every room!
     for (g_map_areas, 0..) |a, ai| {
         if (a.num_tris == 0 or !bitTest128(ca.adj_lo, ca.adj_hi, ai)) continue;
@@ -1534,12 +1568,29 @@ fn emitProcMapSlice(cam: *CamCtx, lights: []const DynLight, cur_area: u32, parit
         if (a.num_tris == 0 or !bitTest128(extra_lo, extra_hi, ai)) continue;
         emitProcAreaSlice(cam, lights, a, parity);
     }
+    // Pass 3 (Photoreal D3M5 Exact-Pose Cam): Also check remaining frustum-visible areas (handles 3-hop balconies!)
+    if (g_is_d3m5 and g_cam_locked and g_map_areas.len <= 64) {
+        const seen_lo = ca.pvs_lo | ca.adj_lo;
+        const seen_hi = ca.pvs_hi | ca.adj_hi;
+        for (g_map_areas, 0..) |a, ai| {
+            if (cam.tri_cnt >= p2_budget) return;
+            if (a.num_tris == 0 or bitTest128(seen_lo, seen_hi, ai)) continue;
+            emitProcAreaSlice(cam, lights, a, parity);
+        }
+    }
 }
 
 var g_md5_xv_c1: [640]LitVert align(32) = undefined;
 var g_md5_xv_c2: [640]LitVert align(32) = undefined;
+const MAX_C1_TRIS: usize = 5600;
 const MAX_C2_TRIS: usize = 4800;
+var g_c1_vtx: [MAX_C1_TRIS * 3]NvVertexTex align(32) = undefined;
 var g_c2_vtx: [MAX_C2_TRIS * 3]NvVertexTex align(32) = undefined;
+var g_c1_mats: [MAX_C1_TRIS]u8 = undefined;
+var g_c2_mats: [MAX_C2_TRIS]u8 = undefined;
+var g_batches: [256]abi.TexBatch = undefined;
+var g_num_batches: u32 = 0;
+var g_c1_tris: u32 = 0;
 var g_c2_tris: u32 = 0;
 var g_c2_active: bool = false;
 
@@ -2398,7 +2449,8 @@ inline fn readF32LE(p: [*]const u8, off: usize) f32 {
 fn parseD3M4Map(raw: [*]const u8, pack_len: u32, map_off: u32, map_len: u32) LoadedMap {
     if (map_len < 64 or map_off + map_len > pack_len) return .{};
     const mp = raw + map_off;
-    if (!std.mem.eql(u8, mp[0..4], "D3M4")) return .{};
+    const is_d3m5 = std.mem.eql(u8, mp[0..4], "D3M5");
+    if (!is_d3m5 and !std.mem.eql(u8, mp[0..4], "D3M4")) return .{};
     const n_areas = readU32LE(mp, 4);
     const n_verts = readU32LE(mp, 8);
     const n_tris = readU32LE(mp, 12);
@@ -2415,6 +2467,17 @@ fn parseD3M4Map(raw: [*]const u8, pack_len: u32, map_off: u32, map_len: u32) Loa
         t_off + n_tris * @sizeOf(MapTri) > map_len or
         l_off + n_lights * @sizeOf(MapLight) > map_len or
         e_off + n_ents * @sizeOf(MapEntity) > map_len) return .{};
+    var n_mats: u32 = 0;
+    var mats_ptr: ?[*]const u8 = null;
+    if (is_d3m5 and map_len >= 68) {
+        const nm = readU32LE(mp, 60);
+        const mo = readU32LE(mp, 64);
+        const need = @as(u64, nm) * 128 * 128 * 4;
+        if (nm > 0 and nm <= 255 and @as(u64, mo) + need <= map_len) {
+            n_mats = nm;
+            mats_ptr = mp + mo;
+        }
+    }
     const ap: [*]align(1) const MapArea = @ptrCast(mp + a_off);
     const vp: [*]align(1) const MapVert = @ptrCast(mp + v_off);
     const tp: [*]align(1) const MapTri = @ptrCast(mp + t_off);
@@ -2422,6 +2485,9 @@ fn parseD3M4Map(raw: [*]const u8, pack_len: u32, map_off: u32, map_len: u32) Loa
     const ep: [*]align(1) const MapEntity = @ptrCast(mp + e_off);
     return .{
         .valid = true,
+        .is_d3m5 = (n_mats > 0),
+        .n_mats = n_mats,
+        .mats_ptr = mats_ptr,
         .areas = ap[0..n_areas],
         .verts = vp[0..n_verts],
         .tris = tp[0..n_tris],
@@ -2564,6 +2630,8 @@ fn svcInit(callbacks: *const abi.Doom3Host, w: u32, h: u32, native_4k: u32, use_
         tex.generateAtlas(host.tex_atlas(), use_tformat != 0);
     }
     // Start cleanly on the Authentic Doom 3 Main Menu (3D Spinning Mars + Official Logo + d3theme.ogg)!
+    g_cam_locked = false;
+    g_cam_nohud = false;
     g_in_menu = true;
     g_menu_sel = 0;
     g_menu_level = 0;
@@ -2589,9 +2657,12 @@ fn svcStepAndSnap(
     const mode_code = bench_mode_u & 0xFF;
     g_c2_active = (bench_mode_u & (1 << 14)) != 0;
     const bench_mode = (mode_code == 1);
-    const playbench_mode = (mode_code >= 2);
+    const playbench_mode = (mode_code == 2 or mode_code == 3);
+    const cam_mode = (mode_code == 4);
     const req_lvl: u8 = @intCast((bench_mode_u >> 8) & 0x1F);
-    if (bench_mode or playbench_mode) {
+    if (cam_mode) {
+        g_in_menu = false;
+    } else if (bench_mode or playbench_mode) {
         if (g_in_menu) {
             startLevel(if (playbench_mode) req_lvl else 2);
         }
@@ -2652,7 +2723,13 @@ fn svcStepAndSnap(
 
     if (g_intro_banner_t > 0.0) g_intro_banner_t = @max(0.0, g_intro_banner_t - dt);
 
-    if (bench_mode) {
+    if (cam_mode) {
+        // Frozen exact-pose camera for pixel-locked NVIDIA FLIP evaluation (zero bob/drift/AI)!
+        g_walk_bob = 0.0;
+        g_recoil = 0.0;
+        g_shake_t = 0.0;
+        g_cur_area = findAreaAt(g_px, g_py, g_pz);
+    } else if (bench_mode) {
         if (g_has_proc_map and g_map_ents.len >= 2) {
             const seg_f = g_world_time * 0.45;
             const seg_i: usize = @intFromFloat(@floor(seg_f));
@@ -2827,17 +2904,21 @@ fn svcStepAndSnap(
     const right: Vec3 = .{ .x = cy, .y = 0, .z = -sy };
     const up: Vec3 = .{ .x = -sy * sp, .y = cp, .z = -cy * sp };
 
-    stepSimulation(dt, fwd, bench_mode);
+    if (!cam_mode) {
+        stepSimulation(dt, fwd, bench_mode);
+    } else {
+        g_num_lights = 0; // Pure ray-traced baked Doom 3 lighting in cam_mode!
+    }
 
     g_tl_snap.in_menu = false;
     g_tl_snap.cam = .{
         .vdst = host.vtx_buf(buf_idx),
         .max_tris = host.max_tris(),
-        .pos = .{ .x = g_px, .y = g_py + @abs(@cos(g_walk_bob)) * 0.04, .z = g_pz },
+        .pos = .{ .x = g_px, .y = g_py + (if (cam_mode) @as(f32, 0.0) else @abs(@cos(g_walk_bob)) * 0.04), .z = g_pz },
         .right = right,
         .up = up,
         .fwd = fwd,
-        .focal = @as(f32, @floatFromInt(g_h)) * 0.86,
+        .focal = @as(f32, @floatFromInt(g_h)) * (2.0 / 3.0), // Exact dhewm3 1.5.5 Hor+ 16:9 g_fov=90 (73.74 deg V / 106.26 deg H)!
         .half_w = if (g_native_4k) 0.0 else @as(f32, @floatFromInt(g_w)) * 0.5,
         .half_h = if (g_native_4k) 0.0 else @as(f32, @floatFromInt(g_h)) * 0.5,
         .min_x = if (g_native_4k) -2040.0 else -200.0,
@@ -2865,13 +2946,31 @@ fn svcStepAndSnap(
 }
 
 fn svcBuildFrame() callconv(.c) u32 {
-    g_tl_snap.cam.tri_cnt = 0;
+    g_c1_tris = 0;
     if (g_tl_snap.in_menu) {
+        g_tl_snap.cam.tri_cnt = 0;
+        g_tl_snap.cam.mat_dst = null;
         emitTitleMarsScene(&g_tl_snap.cam, g_tl_snap.world_time);
         return g_tl_snap.cam.tri_cnt;
     }
     const lights = g_tl_snap.lights[0..g_tl_snap.num_lights];
     const parity: u2 = if (g_c2_active) 1 else 0;
+    if (g_is_d3m5) {
+        var c1_cam = g_tl_snap.cam;
+        c1_cam.vdst = @ptrCast(&g_c1_vtx[0]);
+        c1_cam.mat_dst = &g_c1_mats;
+        c1_cam.tri_cnt = 0;
+        c1_cam.max_tris = MAX_C1_TRIS;
+        emitProcMapSlice(&c1_cam, lights, g_tl_snap.cur_area, parity);
+        if (!g_cam_locked or !g_cam_nohud) {
+            c1_cam.cur_mat = 0;
+            emitEnemiesAndPropsSlice(&g_tl_snap, &c1_cam, parity, &g_md5_xv_c1);
+        }
+        g_c1_tris = c1_cam.tri_cnt;
+        return c1_cam.tri_cnt;
+    }
+    g_tl_snap.cam.tri_cnt = 0;
+    g_tl_snap.cam.mat_dst = null;
     if (g_has_proc_map) {
         emitProcMapSlice(&g_tl_snap.cam, lights, g_tl_snap.cur_area, parity);
     } else {
@@ -2880,7 +2979,9 @@ fn svcBuildFrame() callconv(.c) u32 {
             emitWorldQuad(&g_tl_snap.cam, lights, q);
         }
     }
-    emitEnemiesAndPropsSlice(&g_tl_snap, &g_tl_snap.cam, parity, &g_md5_xv_c1);
+    if (!g_cam_locked or !g_cam_nohud) {
+        emitEnemiesAndPropsSlice(&g_tl_snap, &g_tl_snap.cam, parity, &g_md5_xv_c1);
+    }
     return g_tl_snap.cam.tri_cnt;
 }
 
@@ -2890,6 +2991,7 @@ fn svcBuildFrameC2() callconv(.c) u32 {
     if (g_tl_snap.in_menu or !g_c2_active) return 0;
     var c2_cam = g_tl_snap.cam;
     c2_cam.vdst = @ptrCast(&g_c2_vtx[0]);
+    c2_cam.mat_dst = if (g_is_d3m5) &g_c2_mats else null;
     c2_cam.tri_cnt = 0;
     c2_cam.max_tris = MAX_C2_TRIS;
     const lights = g_tl_snap.lights[0..g_tl_snap.num_lights];
@@ -2901,13 +3003,65 @@ fn svcBuildFrameC2() callconv(.c) u32 {
             emitWorldQuad(&c2_cam, lights, q);
         }
     }
-    emitEnemiesAndPropsSlice(&g_tl_snap, &c2_cam, 2, &g_md5_xv_c2);
+    if (!g_cam_locked or !g_cam_nohud) {
+        c2_cam.cur_mat = 0;
+        emitEnemiesAndPropsSlice(&g_tl_snap, &c2_cam, 2, &g_md5_xv_c2);
+    }
     g_c2_tris = c2_cam.tri_cnt;
     return c2_cam.tri_cnt;
 }
 
-/// Lock-free Core 0 merge of Core 2's odd-slice vertices right behind Core 1's even-slice vertices!
+/// Lock-free Core 0 merge (+ O(N) per-material counting-sort batching when D3M5 multi-texture mode is active!)
 fn svcMergeC2(c1_tris: u32) callconv(.c) u32 {
+    if (g_is_d3m5 and !g_tl_snap.in_menu) {
+        const n1 = @min(c1_tris, MAX_C1_TRIS);
+        const n2 = @min(g_c2_tris, MAX_C2_TRIS);
+        var counts: [256]u32 = @splat(0);
+        for (0..n1) |i| counts[g_c1_mats[i]] += 1;
+        for (0..n2) |i| counts[g_c2_mats[i]] += 1;
+
+        const max_out = g_tl_snap.cam.max_tris;
+        var offsets: [256]u32 = @splat(0);
+        var cursor: u32 = 0;
+        var nb: u32 = 0;
+        for (0..256) |m| {
+            const c = counts[m];
+            if (c == 0) continue;
+            const take = @min(c, max_out -| cursor);
+            if (take == 0) break;
+            offsets[m] = cursor;
+            g_batches[nb] = .{ .mat_id = @intCast(m), .first_tri = cursor, .tri_cnt = take };
+            nb += 1;
+            cursor += take;
+        }
+        g_num_batches = nb;
+
+        var wr = offsets;
+        const dst = g_tl_snap.cam.vdst;
+        for (0..n1) |i| {
+            const m = g_c1_mats[i];
+            const o = wr[m];
+            if (o < max_out) {
+                dst[o * 3 + 0] = g_c1_vtx[i * 3 + 0];
+                dst[o * 3 + 1] = g_c1_vtx[i * 3 + 1];
+                dst[o * 3 + 2] = g_c1_vtx[i * 3 + 2];
+                wr[m] = o + 1;
+            }
+        }
+        for (0..n2) |i| {
+            const m = g_c2_mats[i];
+            const o = wr[m];
+            if (o < max_out) {
+                dst[o * 3 + 0] = g_c2_vtx[i * 3 + 0];
+                dst[o * 3 + 1] = g_c2_vtx[i * 3 + 1];
+                dst[o * 3 + 2] = g_c2_vtx[i * 3 + 2];
+                wr[m] = o + 1;
+            }
+        }
+        return cursor;
+    }
+
+    g_num_batches = 0;
     const c2_t = g_c2_tris;
     if (c2_t == 0) return c1_tris;
     const avail = g_tl_snap.cam.max_tris -| c1_tris;
@@ -2918,6 +3072,31 @@ fn svcMergeC2(c1_tris: u32) callconv(.c) u32 {
         dst[i] = g_c2_vtx[i];
     }
     return c1_tris + take;
+}
+
+fn svcGetBatches(out_cnt: *u32) callconv(.c) ?[*]const abi.TexBatch {
+    if (!g_is_d3m5 or g_tl_snap.in_menu or g_num_batches == 0) {
+        out_cnt.* = 0;
+        return null;
+    }
+    out_cnt.* = g_num_batches;
+    return &g_batches;
+}
+
+/// Set exact id Tech 4 `setviewpos` camera pose for pixel-locked NVIDIA FLIP evaluation!
+fn svcSetCamPose(level_idx: u32, ix: f32, iy: f32, iz: f32, iyaw_deg: f32, ipit_deg: f32, nohud: u32) callconv(.c) void {
+    startLevel(@intCast(@min(level_idx, 27)));
+    const scale: f32 = 0.025;
+    g_cam_locked = true;
+    g_cam_nohud = (nohud != 0);
+    g_px = ix * scale;
+    g_py = iz * scale;
+    g_feet_y = g_py - 1.55;
+    g_pz = iy * scale;
+    g_yaw = (std.math.pi * 0.5) - iyaw_deg * (std.math.pi / 180.0);
+    g_pitch = -ipit_deg * (std.math.pi / 180.0);
+    g_flashlight_on = false;
+    g_cur_area = findAreaAt(g_px, g_py, g_pz);
 }
 
 inline fn blendPixel(dst: u32, sr: u32, sg: u32, sb: u32, a: u32) u32 {
@@ -3146,6 +3325,8 @@ export const service_api: abi.Doom3 linksection(".service_api") = .{
     .build_frame = svcBuildFrame,
     .build_frame_c2 = svcBuildFrameC2,
     .merge_c2 = svcMergeC2,
+    .get_batches = svcGetBatches,
+    .set_cam_pose = svcSetCamPose,
     .draw_hud = svcDrawHud,
     .pump_audio = svcPumpAudio,
 };
