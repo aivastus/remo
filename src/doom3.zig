@@ -404,6 +404,9 @@ pub fn run(stats: *net_mod.LiveStats, net_stack: *net_mod.NetStack) u8 {
         log_mod.logFmt("[DOOM3] VideoCore IV 12-QPU GPU unavailable!", .{});
         return 0;
     }
+    if (!net_stack.eth.gamepad.present) {
+        _ = net_stack.eth.rescanHidPorts();
+    }
     if (req_mode == .play and !req_skip_intro) {
         playIntroCinematics(stats, net_stack, false);
     }
@@ -489,6 +492,12 @@ pub fn run(stats: *net_mod.LiveStats, net_stack: *net_mod.NetStack) u8 {
     var ps_count: u8 = 0;
     var last_ps_us: u64 = 0;
     var prev_pad_btns: u32 = 0;
+    var prev_r2_down: bool = false;
+    var prev_space_down: bool = false;
+    var prev_mouse_l: bool = false;
+    var prev_touch_active: bool = false;
+    var prev_touch_x: u16 = 0;
+    var prev_touch_y: u16 = 0;
     var last_fb_us: u64 = 0;
     var mouse_l = false;
 
@@ -526,7 +535,8 @@ pub fn run(stats: *net_mod.LiveStats, net_stack: *net_mod.NetStack) u8 {
         var weapon_req: i32 = -1; // -1=keep, 0..2=set, 10=next, 11=prev
 
         if (!bench_mode and !playbench_mode) {
-            // Drain all queued HID events this frame so 500 Hz mouse deltas never lag!
+            // Drain all queued HID events this frame so 500 Hz mouse deltas & fast clicks never drop!
+            var mouse_click_edge = false;
             for (0..12) |_| {
                 const hid = net_stack.eth.pollHid();
                 if (!hid.has_event) break;
@@ -539,43 +549,51 @@ pub fn run(stats: *net_mod.LiveStats, net_stack: *net_mod.NetStack) u8 {
                     } else esc_count = 1;
                     last_esc_us = now;
                 }
+                if (k == 0x2A and !hid.key_repeat) action_flags |= 32; // Backspace = Menu Back
                 if (k == 0x09 and !hid.key_repeat) action_flags |= 1; // F = Flashlight
                 if (k == 0x15 and !hid.key_repeat) action_flags |= 4; // R = Menu / Restart
-                if (k == 0x28 and !hid.key_repeat) action_flags |= 8; // ENTER = Confirm Menu!
+                if ((k == 0x28 or k == 0x58) and !hid.key_repeat) action_flags |= 8; // ENTER / Numpad Enter = Confirm!
+                if (k == 0x2B and !hid.key_repeat) weapon_req = 10; // Tab = Next menu item / weapon
                 if (k == 0x11 and !hid.key_repeat) action_flags |= 16; // N = Next Campaign Level!
                 if (k == 0x1E) weapon_req = 0; // 1 = Shotgun
                 if (k == 0x1F) weapon_req = 1; // 2 = Plasma Rifle
                 if (k == 0x20) weapon_req = 2; // 3 = BFG-9000
                 if (k == 0x14 and !hid.key_repeat) weapon_req = 10; // Q = Cycle Weapon
+                if (k == 0x08 and !hid.key_repeat) weapon_req = 11; // E = Prev page/item
                 mouse_l = (hid.mouse_buttons & 1) != 0;
-                if (hid.mouse_click_right) action_flags |= 1;
+                if (hid.mouse_click_left) mouse_click_edge = true;
+                if (hid.mouse_click_right) action_flags |= 1 | 32; // Right click = Flashlight in-game / Back in menu!
                 if (hid.mouse_click_mid) weapon_req = 10;
                 dyaw += @as(f32, @floatFromInt(hid.mouse_dx)) * 0.0042;
                 dpitch -= @as(f32, @floatFromInt(hid.mouse_dy)) * 0.0036;
             }
+            if (mouse_click_edge or (mouse_l and !prev_mouse_l)) action_flags |= 64; // bit6 = Mouse Left Click edge!
+            prev_mouse_l = mouse_l;
 
-            // Read live 6-key simultaneous HID keyboard state (`prev_keys`) for butter-smooth diagonal WASD + Shift sprint!
+            // Read live 6-key simultaneous HID keyboard state (`prev_keys`) for butter-smooth diagonal WASD + Arrows!
             var kw = false;
             var ks = false;
             var ka = false;
             var kd = false;
             var kspace = false;
             for (net_stack.eth.prev_keys) |pk| {
-                if (pk == 0x1A or pk == 0x52) kw = true; // W / Up
-                if (pk == 0x16 or pk == 0x51) ks = true; // S / Down
-                if (pk == 0x04 or pk == 0x50) ka = true; // A / Left
-                if (pk == 0x07 or pk == 0x4F) kd = true; // D / Right
-                if (pk == 0x2C) kspace = true; // Space = Fire
+                if (pk == 0x1A or pk == 0x52) kw = true; // W / Up Arrow
+                if (pk == 0x16 or pk == 0x51) ks = true; // S / Down Arrow
+                if (pk == 0x04 or pk == 0x50) ka = true; // A / Left Arrow
+                if (pk == 0x07 or pk == 0x4F) kd = true; // D / Right Arrow
+                if (pk == 0x2C) kspace = true; // Space = Fire / Menu Confirm
             }
+            if (kspace and !prev_space_down) action_flags |= 8; // Space rising edge = Menu Confirm!
+            prev_space_down = kspace;
             if ((net_stack.eth.prev_modifiers & 0x22) != 0) action_flags |= 2; // Left/Right Shift = Sprint!
             move_f = (if (kw) @as(f32, 1.0) else 0.0) - (if (ks) @as(f32, 1.0) else 0.0);
             move_s = (if (kd) @as(f32, 1.0) else 0.0) - (if (ka) @as(f32, 1.0) else 0.0);
             if (mouse_l or kspace) want_fire = 1;
 
-            // Full Sony PS5 DualSense Controls:
-            //   L-Stick = Move/Strafe | R-Stick = Look | L2 = 6-Axis Gyro Fine Aim | R2 = Adaptive Trigger Fire
-            //   R1/L1 = Next/Prev Weapon (Shotgun -> Plasma -> BFG-9000) | TRIANGLE = Flashlight
-            //   CROSS/L3 = Sprint | OPTIONS = Quick Restart | Double-PS = Exit to 4K Desktop
+            // Full Sony PS5 DualSense Controls (Gameplay + Complete Main Menu Navigation!):
+            //   Menu: D-Pad / L-Stick = Navigate | R-Stick = Pointer Cursor | CROSS / R2 / TouchClick = Confirm
+            //         CIRCLE = Back | L1/R1 = Prev/Next Tab or Level Page | Double-PS = Exit to 4K Desktop
+            //   Game: L-Stick = Move | R-Stick = Look | L2 = Gyro Fine Aim | R2 = Fire | R1/L1 = Weapons | OPTIONS = Menu
             if (net_stack.eth.gamepad.present) {
                 const pad = net_stack.eth.getGamepadState();
                 const ps_down = (pad.buttons & usb_eth.PadBtn.PS) != 0;
@@ -592,27 +610,73 @@ pub fn run(stats: *net_mod.LiveStats, net_stack: *net_mod.NetStack) u8 {
                 prev_pad_btns = pad.buttons;
                 if ((rising & usb_eth.PadBtn.TRIANGLE) != 0) action_flags |= 1;
                 if ((rising & usb_eth.PadBtn.OPTIONS) != 0) action_flags |= 4;
+                if ((rising & usb_eth.PadBtn.CROSS) != 0) action_flags |= 8; // CROSS rising = Menu Confirm!
+                if ((rising & usb_eth.PadBtn.TOUCH_CLICK) != 0) action_flags |= 64; // Touchpad click = Cursor Click!
+                if ((rising & usb_eth.PadBtn.CIRCLE) != 0) {
+                    action_flags |= 32; // CIRCLE rising = Menu Back!
+                    weapon_req = 2; // In-game = BFG-9000
+                }
                 if ((rising & usb_eth.PadBtn.R1) != 0) weapon_req = 10;
                 if ((rising & usb_eth.PadBtn.L1) != 0) weapon_req = 11;
                 if ((rising & usb_eth.PadBtn.SQUARE) != 0) weapon_req = 0;
-                if ((rising & usb_eth.PadBtn.CIRCLE) != 0) weapon_req = 2;
                 if ((pad.buttons & (usb_eth.PadBtn.CROSS | usb_eth.PadBtn.L3)) != 0) action_flags |= 2;
 
-                if (@abs(pad.ly) > 14) move_f -= @as(f32, @floatFromInt(pad.ly)) / 127.0;
-                if (@abs(pad.lx) > 14) move_s += @as(f32, @floatFromInt(pad.lx)) / 127.0;
-                if (@abs(pad.rx) > 14) {
-                    const nx = @as(f32, @floatFromInt(pad.rx)) / 127.0;
-                    dyaw += (nx * @abs(nx) * 2.1 + nx * 1.1) * dt; // Smooth non-linear FPS response curve!
+                // PS5 D-Pad (0=N,1=NE,2=E,3=SE,4=S,5=SW,6=W,7=NW,8=Neutral) -> full menu & movement control!
+                switch (pad.dpad) {
+                    0 => move_f += 1.0,
+                    1 => {
+                        move_f += 1.0;
+                        move_s += 1.0;
+                    },
+                    2 => move_s += 1.0,
+                    3 => {
+                        move_f -= 1.0;
+                        move_s += 1.0;
+                    },
+                    4 => move_f -= 1.0,
+                    5 => {
+                        move_f -= 1.0;
+                        move_s -= 1.0;
+                    },
+                    6 => move_s -= 1.0,
+                    7 => {
+                        move_f += 1.0;
+                        move_s -= 1.0;
+                    },
+                    else => {},
                 }
-                if (@abs(pad.ry) > 14) {
+
+                if (@abs(pad.ly) > 18) move_f -= @as(f32, @floatFromInt(pad.ly)) / 127.0;
+                if (@abs(pad.lx) > 18) move_s += @as(f32, @floatFromInt(pad.lx)) / 127.0;
+                if (@abs(pad.rx) > 16) {
+                    const nx = @as(f32, @floatFromInt(pad.rx)) / 127.0;
+                    dyaw += (nx * @abs(nx) * 2.1 + nx * 1.1) * dt;
+                }
+                if (@abs(pad.ry) > 16) {
                     const ny = @as(f32, @floatFromInt(pad.ry)) / 127.0;
                     dpitch -= (ny * @abs(ny) * 1.5 + ny * 0.8) * dt;
                 }
+                if (pad.touch_active) {
+                    if (prev_touch_active) {
+                        const tdx: i32 = @as(i32, pad.touch_x) - @as(i32, prev_touch_x);
+                        const tdy: i32 = @as(i32, pad.touch_y) - @as(i32, prev_touch_y);
+                        if (@abs(tdx) < 220 and @abs(tdy) < 220) {
+                            dyaw += @as(f32, @floatFromInt(tdx)) * 0.0038;
+                            dpitch -= @as(f32, @floatFromInt(tdy)) * 0.0038;
+                        }
+                    }
+                    prev_touch_x = pad.touch_x;
+                    prev_touch_y = pad.touch_y;
+                }
+                prev_touch_active = pad.touch_active;
                 if (pad.l2 > 40) {
                     dyaw -= @as(f32, @floatFromInt(pad.gyro_yaw)) * 0.000045;
                     dpitch += @as(f32, @floatFromInt(pad.gyro_pitch)) * 0.000040;
                 }
-                if (pad.r2 > 55 or (pad.buttons & usb_eth.PadBtn.R2_DIG) != 0) want_fire = 1;
+                const r2_down = (pad.r2 > 55 or (pad.buttons & usb_eth.PadBtn.R2_DIG) != 0);
+                if (r2_down) want_fire = 1;
+                if (r2_down and !prev_r2_down) action_flags |= 8; // R2 rising = Menu Confirm!
+                prev_r2_down = r2_down;
             }
         }
 

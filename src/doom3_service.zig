@@ -2804,13 +2804,46 @@ fn svcStepAndSnap(
                     break;
                 }
             }
+            // Live hover highlight inside open modal panels!
+            if (g_menu_tab != 0 and hitMenuRect(g_menu_cur_x, g_menu_cur_y, modal)) {
+                const rel_y = @as(i32, @intFromFloat(g_menu_cur_y)) - modal.y;
+                if (g_menu_tab == 1 and rel_y >= 70 and rel_y < 230) {
+                    const nd: u8 = @intCast(std.math.clamp(@divTrunc(rel_y - 70, 40), 0, 3));
+                    if (nd != g_menu_diff) {
+                        g_menu_diff = nd;
+                        g_sfx.trigger(11);
+                    }
+                } else if (g_menu_tab == 2 and rel_y >= 68 and rel_y < 320) {
+                    const row: u8 = @intCast(std.math.clamp(@divTrunc(rel_y - 68, 36), 0, 6));
+                    const lid: u8 = g_menu_page * 7 + row;
+                    if (lid < 28 and lid != g_menu_level) {
+                        g_menu_level = lid;
+                        g_sfx.trigger(11);
+                    }
+                } else if (g_menu_tab == 3 and rel_y >= 80 and rel_y < 300) {
+                    const ns: u8 = if (rel_y < 190) 0 else 1;
+                    if (ns != g_menu_sub_sel) {
+                        g_menu_sub_sel = ns;
+                        g_sfx.trigger(11);
+                    }
+                } else if (g_menu_tab == 4 and rel_y >= 75 and rel_y < 295) {
+                    const ns: u8 = @intCast(std.math.clamp(@divTrunc(rel_y - 75, 55), 0, 3));
+                    if (ns != g_menu_sub_sel) {
+                        g_menu_sub_sel = ns;
+                        g_sfx.trigger(11);
+                    }
+                }
+            }
         }
 
-        const click_now = (fire != 0);
-        const click_edge = click_now and !g_menu_prev_click;
-        g_menu_prev_click = click_now;
-        const enter_edge = ((action_flags & 8) != 0) or ((action_flags & 2) != 0 and g_menu_cd <= 0.0);
+        // Clean separation:
+        //   click_edge = Mouse Left-Click or PS5 Touchpad Click (bit 6) -> hit-tests pointer cursor!
+        //   enter_edge = Keyboard Enter/Space or PS5 CROSS/R2 rising (bit 3) -> confirms selected item!
+        //   back_edge  = Keyboard ESC/Backspace, Mouse Right-Click, or PS5 CIRCLE/OPTIONS (bit 5 / bit 2) -> back!
+        const click_edge = (action_flags & 64) != 0;
+        const enter_edge = (action_flags & 8) != 0;
         const back_edge = ((action_flags & 32) != 0) or ((action_flags & 4) != 0);
+        g_menu_prev_click = (fire != 0);
 
         if (back_edge and g_menu_tab != 0) {
             g_menu_tab = 0;
@@ -2818,7 +2851,7 @@ fn svcStepAndSnap(
             g_sfx.trigger(11);
         }
 
-        // Mouse click hit-testing (bottom bar always active + active sub-panel controls!)
+        // Mouse / Touchpad pointer click hit-testing (bottom bar always active + active sub-panel controls!)
         var handled_click = false;
         if (click_edge) {
             for (bar_rects, 0..) |r, bi| {
@@ -2833,7 +2866,6 @@ fn svcStepAndSnap(
                 const rel_y = @as(i32, @intFromFloat(g_menu_cur_y)) - modal.y;
                 const rel_x = @as(i32, @intFromFloat(g_menu_cur_x)) - modal.x;
                 if (g_menu_tab == 1) {
-                    // NEW GAME: Difficulty rows (y=70..235), Level row (y=245..295), Start/Back (y=310..380)
                     if (rel_y >= 70 and rel_y < 230) {
                         g_menu_diff = @intCast(std.math.clamp(@divTrunc(rel_y - 70, 40), 0, 3));
                         g_sfx.trigger(11);
@@ -2850,7 +2882,6 @@ fn svcStepAndSnap(
                         }
                     }
                 } else if (g_menu_tab == 2) {
-                    // LOAD GAME: 7 level rows (y=68..315) + PREV/NEXT/BACK bottom (y=325..390)
                     if (rel_y >= 68 and rel_y < 320) {
                         const row: u8 = @intCast(std.math.clamp(@divTrunc(rel_y - 68, 36), 0, 6));
                         const lid: u8 = g_menu_page * 7 + row;
@@ -2870,19 +2901,17 @@ fn svcStepAndSnap(
                         g_sfx.trigger(11);
                     }
                 } else if (g_menu_tab == 3) {
-                    // MULTIPLAYER: 2 arena cards + BACK
                     if (rel_y >= 80 and rel_y < 185) {
                         g_sfx.trigger(11);
-                        launchFromMenu(27); // Tomiko Reactor d3dm1 Photoreal D3M5!
+                        launchFromMenu(27);
                     } else if (rel_y >= 195 and rel_y < 300) {
                         g_sfx.trigger(11);
-                        launchFromMenu(2); // Mars City 2 Arena D3M5!
+                        launchFromMenu(2);
                     } else if (rel_y >= 310) {
                         g_menu_tab = 0;
                         g_sfx.trigger(11);
                     }
                 } else if (g_menu_tab == 4) {
-                    // OPTIONS: 4 interactive rows + BACK
                     if (rel_y >= 75 and rel_y < 125) {
                         g_opt_start_light = !g_opt_start_light;
                         g_sfx.trigger(11);
@@ -2900,7 +2929,6 @@ fn svcStepAndSnap(
                         g_sfx.trigger(11);
                     }
                 } else {
-                    // MODS / UPDATES / CREDITS -> click closes back to Main
                     g_menu_tab = 0;
                     g_sfx.trigger(11);
                 }
@@ -2908,95 +2936,103 @@ fn svcStepAndSnap(
             }
         }
 
-        // Keyboard / DualSense navigation (works seamlessly alongside mouse!)
-        if (!handled_click and g_menu_cd <= 0.0) {
+        // Keyboard (WASD/Arrows/Tab/Enter/Space) & PS5 DualSense (D-Pad/L-Stick/L1/R1/CROSS/CIRCLE) navigation!
+        if (!handled_click and !back_edge) {
             if (g_menu_tab == 0) {
-                if (move_s > 0.4 or weapon_req == 10) {
-                    g_menu_sel = (g_menu_sel + 1) % 8;
-                    g_menu_cd = 0.18;
-                    g_sfx.trigger(11);
-                } else if (move_s < -0.4 or weapon_req == 11) {
-                    g_menu_sel = (g_menu_sel + 7) % 8;
-                    g_menu_cd = 0.18;
-                    g_sfx.trigger(11);
-                } else if (move_f > 0.4) {
-                    g_menu_sel = if (g_menu_sel >= 3) 0 else g_menu_sel;
-                    g_menu_cd = 0.18;
-                    g_sfx.trigger(11);
-                } else if (move_f < -0.4) {
-                    g_menu_sel = if (g_menu_sel < 3) 3 else g_menu_sel;
-                    g_menu_cd = 0.18;
-                    g_sfx.trigger(11);
-                } else if (enter_edge or click_edge) {
-                    g_menu_cd = 0.22;
+                if (enter_edge) {
+                    g_menu_cd = 0.20;
                     activateBottomBar(g_menu_sel);
+                } else if (g_menu_cd <= 0.0) {
+                    if (move_s > 0.4 or weapon_req == 10) {
+                        g_menu_sel = (g_menu_sel + 1) % 8;
+                        g_menu_cd = 0.17;
+                        g_sfx.trigger(11);
+                    } else if (move_s < -0.4 or weapon_req == 11) {
+                        g_menu_sel = (g_menu_sel + 7) % 8;
+                        g_menu_cd = 0.17;
+                        g_sfx.trigger(11);
+                    } else if (move_f > 0.4) {
+                        g_menu_sel = switch (g_menu_sel) {
+                            3 => 0,
+                            4, 5 => 1,
+                            6, 7 => 2,
+                            else => g_menu_sel,
+                        };
+                        g_menu_cd = 0.17;
+                        g_sfx.trigger(11);
+                    } else if (move_f < -0.4) {
+                        g_menu_sel = switch (g_menu_sel) {
+                            0 => 3,
+                            1 => 4,
+                            2 => 6,
+                            else => g_menu_sel,
+                        };
+                        g_menu_cd = 0.17;
+                        g_sfx.trigger(11);
+                    }
                 }
             } else if (g_menu_tab == 1) {
-                if (move_f > 0.4) {
-                    g_menu_diff = (g_menu_diff + 3) % 4;
-                    g_menu_cd = 0.18;
-                    g_sfx.trigger(11);
-                } else if (move_f < -0.4) {
-                    g_menu_diff = (g_menu_diff + 1) % 4;
-                    g_menu_cd = 0.18;
-                    g_sfx.trigger(11);
-                } else if (move_s > 0.4 or weapon_req == 10) {
-                    g_menu_level = (g_menu_level + 1) % 28;
-                    g_menu_cd = 0.15;
-                    g_sfx.trigger(11);
-                } else if (move_s < -0.4 or weapon_req == 11) {
-                    g_menu_level = (g_menu_level + 27) % 28;
-                    g_menu_cd = 0.15;
-                    g_sfx.trigger(11);
-                } else if (enter_edge) {
+                if (enter_edge) {
                     g_sfx.trigger(11);
                     launchFromMenu(g_menu_level);
+                } else if (g_menu_cd <= 0.0) {
+                    if (move_f > 0.4) {
+                        g_menu_diff = (g_menu_diff + 3) % 4;
+                        g_menu_cd = 0.17;
+                        g_sfx.trigger(11);
+                    } else if (move_f < -0.4) {
+                        g_menu_diff = (g_menu_diff + 1) % 4;
+                        g_menu_cd = 0.17;
+                        g_sfx.trigger(11);
+                    } else if (move_s > 0.4 or weapon_req == 10) {
+                        g_menu_level = (g_menu_level + 1) % 28;
+                        g_menu_cd = 0.14;
+                        g_sfx.trigger(11);
+                    } else if (move_s < -0.4 or weapon_req == 11) {
+                        g_menu_level = (g_menu_level + 27) % 28;
+                        g_menu_cd = 0.14;
+                        g_sfx.trigger(11);
+                    }
                 }
             } else if (g_menu_tab == 2) {
-                if (move_f > 0.4) {
-                    g_menu_level = (g_menu_level + 27) % 28;
-                    g_menu_page = g_menu_level / 7;
-                    g_menu_cd = 0.15;
-                    g_sfx.trigger(11);
-                } else if (move_f < -0.4) {
-                    g_menu_level = (g_menu_level + 1) % 28;
-                    g_menu_page = g_menu_level / 7;
-                    g_menu_cd = 0.15;
-                    g_sfx.trigger(11);
-                } else if (move_s > 0.4 or weapon_req == 10) {
-                    g_menu_page = (g_menu_page + 1) % 4;
-                    g_menu_level = g_menu_page * 7;
-                    g_menu_cd = 0.18;
-                    g_sfx.trigger(11);
-                } else if (move_s < -0.4 or weapon_req == 11) {
-                    g_menu_page = (g_menu_page + 3) % 4;
-                    g_menu_level = g_menu_page * 7;
-                    g_menu_cd = 0.18;
-                    g_sfx.trigger(11);
-                } else if (enter_edge) {
+                if (enter_edge) {
                     g_sfx.trigger(11);
                     launchFromMenu(g_menu_level);
+                } else if (g_menu_cd <= 0.0) {
+                    if (move_f > 0.4) {
+                        g_menu_level = (g_menu_level + 27) % 28;
+                        g_menu_page = g_menu_level / 7;
+                        g_menu_cd = 0.14;
+                        g_sfx.trigger(11);
+                    } else if (move_f < -0.4) {
+                        g_menu_level = (g_menu_level + 1) % 28;
+                        g_menu_page = g_menu_level / 7;
+                        g_menu_cd = 0.14;
+                        g_sfx.trigger(11);
+                    } else if (move_s > 0.4 or weapon_req == 10) {
+                        g_menu_page = (g_menu_page + 1) % 4;
+                        g_menu_level = g_menu_page * 7;
+                        g_menu_cd = 0.17;
+                        g_sfx.trigger(11);
+                    } else if (move_s < -0.4 or weapon_req == 11) {
+                        g_menu_page = (g_menu_page + 3) % 4;
+                        g_menu_level = g_menu_page * 7;
+                        g_menu_cd = 0.17;
+                        g_sfx.trigger(11);
+                    }
                 }
             } else if (g_menu_tab == 3) {
-                if (move_f > 0.4 or move_f < -0.4) {
-                    g_menu_sub_sel ^= 1;
-                    g_menu_cd = 0.18;
-                    g_sfx.trigger(11);
-                } else if (enter_edge) {
+                if (enter_edge) {
                     g_sfx.trigger(11);
                     launchFromMenu(if (g_menu_sub_sel == 0) 27 else 2);
+                } else if (g_menu_cd <= 0.0 and (move_f > 0.4 or move_f < -0.4)) {
+                    g_menu_sub_sel ^= 1;
+                    g_menu_cd = 0.17;
+                    g_sfx.trigger(11);
                 }
             } else if (g_menu_tab == 4) {
-                if (move_f > 0.4) {
-                    g_menu_sub_sel = (g_menu_sub_sel + 3) % 4;
+                if (enter_edge) {
                     g_menu_cd = 0.18;
-                    g_sfx.trigger(11);
-                } else if (move_f < -0.4) {
-                    g_menu_sub_sel = (g_menu_sub_sel + 1) % 4;
-                    g_menu_cd = 0.18;
-                    g_sfx.trigger(11);
-                } else if (enter_edge or move_s > 0.4 or move_s < -0.4) {
-                    g_menu_cd = 0.20;
                     g_sfx.trigger(11);
                     switch (g_menu_sub_sel) {
                         0 => g_opt_start_light = !g_opt_start_light,
@@ -3004,10 +3040,29 @@ fn svcStepAndSnap(
                         2 => g_opt_crosshair = !g_opt_crosshair,
                         else => g_menu_intro_req = true,
                     }
+                } else if (g_menu_cd <= 0.0) {
+                    if (move_f > 0.4) {
+                        g_menu_sub_sel = (g_menu_sub_sel + 3) % 4;
+                        g_menu_cd = 0.17;
+                        g_sfx.trigger(11);
+                    } else if (move_f < -0.4) {
+                        g_menu_sub_sel = (g_menu_sub_sel + 1) % 4;
+                        g_menu_cd = 0.17;
+                        g_sfx.trigger(11);
+                    } else if (move_s > 0.4 or move_s < -0.4) {
+                        g_menu_cd = 0.18;
+                        g_sfx.trigger(11);
+                        switch (g_menu_sub_sel) {
+                            0 => g_opt_start_light = !g_opt_start_light,
+                            1 => g_opt_sens = (g_opt_sens + 1) % 3,
+                            2 => g_opt_crosshair = !g_opt_crosshair,
+                            else => {},
+                        }
+                    }
                 }
             } else if (enter_edge) {
                 g_menu_tab = 0;
-                g_menu_cd = 0.20;
+                g_menu_cd = 0.18;
                 g_sfx.trigger(11);
             }
         }
