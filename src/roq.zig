@@ -651,40 +651,24 @@ pub fn loadAndPlay(
     path: []const u8,
     cache_arm: usize,
     cache_cap: usize,
-    cached_len: *u32,
+    cached: *remoxfs.FileMeta,
     work_buf_arm: usize,
     stats: *net_mod.LiveStats,
     net_stack: *net_mod.NetStack,
     bench_uncapped: bool,
 ) bool {
-    const file_sz = remoxfs.statFileSize(path) orelse return true;
-    if (file_sz < 16 or file_sz > cache_cap) return true;
-    const dst_ptr: [*]u8 = @ptrFromInt(cache_arm);
-    if (cached_len.* != file_sz) {
-        const t0 = hw.nowUs();
-        var off: usize = 0;
-        const chunk: usize = 256 * 1024;
-        while (off < file_sz) {
-            multikernel.beat(0);
-            @atomicStore(u32, &net_mod.last_net_poll_ms, @truncate(hw.nowUs() / 1000), .release);
-            const want = @min(chunk, @as(usize, file_sz) - off);
-            const got = remoxfs.readRange(path, off, dst_ptr[off .. off + want]) orelse return true;
-            if (got == 0) return true;
-            off += got;
-        }
-        cached_len.* = file_sz;
-        const ms = (hw.nowUs() -% t0) / 1000;
-        log_mod.logFmt("[ROQ] Cached {s} ({d} B) @ 0x{X} in {d} ms", .{ path, file_sz, cache_arm, ms });
-    }
-    return play(dst_ptr[0..cached_len.*], work_buf_arm, stats, net_stack, bench_uncapped);
+    const bytes = loadToCache(path, cache_arm, cache_cap, cached) orelse return true;
+    return play(bytes, work_buf_arm, stats, net_stack, bench_uncapped);
 }
 
 /// Load a `.RoQ` file into WBWA RAM cache (without playing it yet) for live looping menu backgrounds!
-pub fn loadToCache(path: []const u8, cache_arm: usize, cache_cap: usize, cached_len: *u32) ?[]const u8 {
-    const file_sz = remoxfs.statFileSize(path) orelse return null;
+pub fn loadToCache(path: []const u8, cache_arm: usize, cache_cap: usize, cached: *remoxfs.FileMeta) ?[]const u8 {
+    const meta = remoxfs.statFileMeta(path) orelse return null;
+    const file_sz = meta.size;
     if (file_sz < 16 or file_sz > cache_cap) return null;
     const dst_ptr: [*]u8 = @ptrFromInt(cache_arm);
-    if (cached_len.* != file_sz) {
+    if (!cached.eql(meta)) {
+        cached.* = .{};
         const t0 = hw.nowUs();
         var off: usize = 0;
         const chunk: usize = 256 * 1024;
@@ -696,11 +680,11 @@ pub fn loadToCache(path: []const u8, cache_arm: usize, cache_cap: usize, cached_
             if (got == 0) return null;
             off += got;
         }
-        cached_len.* = file_sz;
+        cached.* = meta;
         const ms = (hw.nowUs() -% t0) / 1000;
         log_mod.logFmt("[ROQ] Cached {s} ({d} B) @ 0x{X} in {d} ms", .{ path, file_sz, cache_arm, ms });
     }
-    return dst_ptr[0..cached_len.*];
+    return dst_ptr[0..file_sz];
 }
 
 /// Single-frame looping `.RoQ` stepper for live Main Menu Mars background (`video/intro/introloop.RoQ`)!

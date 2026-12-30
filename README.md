@@ -15,7 +15,7 @@ REMOX is a freestanding **Zig 0.17** experimental real-time operating system (~4
 * [Bare-Metal Doom 3 on Raspberry Pi 2 (`doom3.rms`)](docs/doom3.md) — Photoreal `D3M5` multi-material 12-QPU engine (**0.0672** mean NVIDIA LDR-FLIP vs. native OpenGL `dhewm3 1.5.5`), zero-tear `.RoQ` cinematics, `1080p60` live switching, PS5 DualSense controls, and full real-silicon benchmarks.
 * [4K Desktop and display calibration](docs/torus4k.md) — 3840×2160 @ 30 Hz vector desktop, live HDMI timing control, and per-resolution TV overscan profiles.
 
-> **Security & Network Note**: REMOX is an experimental bare-metal OS intended for an **isolated development LAN**. The bare-metal SSH-2 server enforces **RFC 4252 `ssh-ed25519` client public-key authentication** once `/etc/authorized_keys` is installed on REMOXFS v3 (falling back to explicitly logged dev-LAN auth when absent). The REMO-NET UDP control protocol trusts the local LAN.
+> **Before booting a new kernel**, [provision the board control key](#remote-access-setup). Default images require authenticated UDP commands and SSH public keys. Keep REMOX on an isolated development LAN. UDP payloads, discovery beacons and the HTTP stream remain visible to the LAN.
 
 ---
 
@@ -90,7 +90,7 @@ Measured on a physical **Raspberry Pi 2 Model B** (Quad-Core Cortex-A7 @ 1.0 GHz
 Requires **Zig 0.17.1**, **Python 3** (`cryptography` / OpenSSL Ed25519), and **QEMU (`qemu-system-arm`)** for hypervisor verification. The first Pi 2 build creates a local private service signing key under `.remox/` (keep it private and backed up).
 
 ```bash
-# 1. Run unified unit tests (all 29 Zig test modules + Python RPG package tests)
+# 1. Run the Zig and Python suites, including transport, timing and storage checks
 zig build test
 
 # 2. Build Pi 2 kernel (kernel7.img), all 7 signed Matrix .rms services, and .rapp apps
@@ -103,7 +103,38 @@ python3 tools/check_hyp.py zig-out/bin/kernel7.elf
 python3 tools/test-hyp.py
 ```
 
-Copy onto a FAT32 SD boot partition: Raspberry Pi firmware (`bootcode.bin`, `start.elf`, `fixup.dat`), `firmware/config.txt`, `zig-out/bin/kernel7.img` (also as `rmx4k.img`), and optionally `zig-out/bin/kernel.img` (Pi 1/Zero). Install signed services onto REMOXFS v3 via `python3 tools/services.py install --ip <PI_IP>`.
+Copy onto a FAT32 SD boot partition: Raspberry Pi firmware (`bootcode.bin`, `start.elf`, `fixup.dat`), `firmware/config.txt`, `zig-out/bin/kernel7.img` (also as `rmx4k.img`), and optionally `zig-out/bin/kernel.img` (Pi 1/Zero). Follow the setup below before copying the kernel or switching a running board to this version.
+
+### Remote access setup
+
+The default firmware reads **32 random binary bytes** from `REMONET.KEY` on the FAT32 boot volume. Missing, invalid or unreadable keys and hardware RNG failures leave REMO-NET control disabled. This also applies after a RAM kernel replacement. Keep physical access to the boot card during upgrades.
+
+For a new board, set `BOOT` to the mounted FAT32 volume and `PI` to the board address. In the repository root, create a dedicated key once. Reuse the existing key when updating a board.
+
+```sh
+mkdir -p .remox
+(umask 077; set -C; openssl rand 32 > .remox/remonet.key)
+cp -i .remox/remonet.key "$BOOT/REMONET.KEY"
+```
+
+Safely eject the card and boot the Pi. Keep the host copy private. For multiple boards, set `REMONET_KEY_FILE` to the corresponding local key path. The Python tools use that file or the default `.remox/remonet.key`. A configured key requires an authenticated handshake. With neither file nor override, the tools retain legacy plaintext operation for old boards. Never use the service signing key or an SSH private key here.
+
+On a board with REMOXFS v3, verify the control channel, install the signed services and provision SSH. The final upload replaces the entire authorized keys file. For multiple users prepare one file containing all intended public keys.
+
+```sh
+python3 tools/remo.py --ip "$PI" status
+python3 tools/services.py install --ip "$PI"
+python3 tools/remo.py --ip "$PI" fs-put "$HOME/.ssh/id_ed25519.pub" etc/authorized_keys
+ssh remox@"$PI"
+```
+
+Check the SSH host fingerprint against the board serial log on first connection. The shell accepts the `remox` account with a matching Ed25519 signature. Use plain OpenSSH `ssh-ed25519` lines, at most 2048 bytes total. An absent, empty, unreadable or unusable key list blocks SSH login on default builds. Recovery via authenticated UDP is independent of SSH. The RTOS scripts require an already verified SSH host key and batch login.
+
+For legacy testing on an isolated bench, `zig build -Dpi2-only -Ddev-lan=true` explicitly enables unauthenticated UDP and allows SSH without keys when the volume or file is absent. This build ignores the FAT control key. Keep it off shared networks. See [the protection boundary](docs/foundation-audit.md#protection-boundary).
+
+### Timing checks
+
+After provisioning, run `python3 tools/rtos-gauntlet.py --ip "$PI"` on the physical test board. Repeat under graphics load with `--load v3d`. The 500 Hz test requires 1000 valid samples and a maximum delay below the 2000 µs period. Set a tighter budget with `--max-wakeup-us`. The report checks both IRQ sample sets, measured frame deadlines and worker activity. These are observed maxima for a particular workload. They cannot establish a formal worst-case guarantee.
 
 ### Remote CLI & Live SSH
 

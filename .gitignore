@@ -16,3 +16,6 @@ firmware/*.dat
 __pycache__/
 .remox/
 *.rms
+
+# Offline board control credential
+[Rr][Ee][Mm][Oo][Nn][Ee][Tt].[Kk][Ee][Yy]

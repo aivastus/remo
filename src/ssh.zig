@@ -3,7 +3,7 @@
 //!   - Key Exchange : curve25519-sha256 (X25519 + SHA-256)
 //!   - Host Key     : ssh-ed25519 (hardware entropy, retained on a v3 volume)
 //!   - Transport    : chacha20-poly1305@openssh.com (OpenSSH's #1 preferred AEAD cipher!)
-//!   - Auth & Shell : seamless LAN login -> interactive ANSI `remox> ` shell & `exec` one-liners!
+//!   - Auth & Shell : Ed25519 public key login -> interactive ANSI `remox> ` shell & `exec` one-liners!
 
 const builtin = @import("builtin");
 const std = @import("std");
@@ -134,7 +134,7 @@ const BufReader = struct {
 
     fn readStr(self: *BufReader) ?[]const u8 {
         const len = self.readU32() orelse return null;
-        if (self.pos + len > self.buf.len) return null;
+        if (len > self.buf.len - self.pos) return null;
         const s = self.buf[self.pos .. self.pos + len];
         self.pos += len;
         return s;
@@ -271,11 +271,28 @@ pub fn verifyPublicKeyProof(
     return true;
 }
 
-fn loadAuthorizedKeysFile(out: []u8) ?[]const u8 {
+const dev_lan = if (builtin.is_test) false else @import("build_config").dev_lan;
+
+fn loadAuthorizedKeysFile(out: []u8) !?[]const u8 {
     if (builtin.is_test) return null;
     const storage = @import("remoxfs.zig");
-    const n = storage.readFile("etc/authorized_keys", out) orelse return null;
+    if (dev_lan and storage.live == null) return null;
+    const n = try storage.readOptional("etc/authorized_keys", out) orelse return null;
     return out[0..n];
+}
+
+fn allowDevelopmentLogin(enabled: bool, file: anyerror!?[]const u8) bool {
+    const keys = file catch return false;
+    return enabled and keys == null;
+}
+
+test "only explicit development builds with absent keys allow development login" {
+    const t = std.testing;
+    try t.expect(allowDevelopmentLogin(true, null));
+    try t.expect(!allowDevelopmentLogin(false, null));
+    try t.expect(!allowDevelopmentLogin(true, error.BadRecord));
+    try t.expect(!allowDevelopmentLogin(true, ""));
+    try t.expect(!allowDevelopmentLogin(true, "bad key"));
 }
 
 pub const SshSession = struct {
@@ -576,6 +593,10 @@ pub const SshSession = struct {
                 return .none;
             },
             MSG_NEWKEYS => {
+                if (!self.has_session_id or !self.tx_encrypted) {
+                    conn.close();
+                    return .none;
+                }
                 self.rx_encrypted = true;
                 self.phase = .established;
                 log_mod.logFmt("SSH: encrypted session established (chacha20-poly1305)", .{});
@@ -584,6 +605,10 @@ pub const SshSession = struct {
             MSG_SERVICE_REQUEST => {
                 var r: BufReader = .{ .buf = body };
                 const svc = r.readStr() orelse return .none;
+                if (!self.rx_encrypted or !std.mem.eql(u8, svc, "ssh-userauth")) {
+                    conn.close();
+                    return .none;
+                }
                 var buf: [64]u8 = undefined;
                 var w: BufWriter = .{ .buf = &buf };
                 w.putU8(MSG_SERVICE_ACCEPT);
@@ -597,21 +622,24 @@ pub const SshSession = struct {
                 const svc = r.readStr() orelse return .none;
                 const method = r.readStr() orelse return .none;
 
+                if (!self.rx_encrypted or !self.tx_encrypted or !self.has_session_id or
+                    !std.mem.eql(u8, svc, "ssh-connection") or !std.mem.eql(u8, user, "remox"))
+                {
+                    conn.close();
+                    return .none;
+                }
                 var ak_buf: [2048]u8 = undefined;
-                const ak_opt = loadAuthorizedKeysFile(&ak_buf);
-                const dummy_key: [32]u8 = @splat(0);
-                const enforce_pk = if (ak_opt) |ak| checkAuthorizedKeys(ak, &dummy_key).any_keys else false;
-
-                if (!enforce_pk) {
-                    // Isolated dev-LAN mode when `/etc/authorized_keys` is not provisioned yet.
+                const keys = loadAuthorizedKeysFile(&ak_buf);
+                if (allowDevelopmentLogin(dev_lan, keys)) {
                     self.authed = true;
                     log_mod.logFmt("SSH: dev-LAN auth accepted for '{s}' (install /etc/authorized_keys to enforce ssh-ed25519)", .{user});
                     self.sendPacket(conn, &[_]u8{MSG_USERAUTH_SUCCESS});
                     return .none;
                 }
 
+                const ak_opt = keys catch null;
                 // Strict RFC 4252 §7 `ssh-ed25519` publickey enforcement!
-                if (std.mem.eql(u8, method, "publickey")) {
+                if (ak_opt != null and std.mem.eql(u8, method, "publickey")) {
                     const has_sig = (r.readU8() orelse 0) != 0;
                     const alg = r.readStr() orelse "";
                     const blob = r.readStr() orelse "";
@@ -873,7 +901,7 @@ pub const SshSession = struct {
                 ChaCha20IETF.xor(&poly_key, &zeros32, 0, k_main, nonce);
                 var expected_tag: [16]u8 = undefined;
                 Poly1305.create(&expected_tag, rx[0 .. 4 + plen], &poly_key);
-                if (!std.mem.eql(u8, &expected_tag, rx[4 + plen .. wire_len])) {
+                if (!std.crypto.timing_safe.eql([16]u8, expected_tag, rx[4 + plen ..][0..16].*)) {
                     log_mod.logFmt("SSH: Poly1305 MAC verification failed (seq={d})", .{self.rx_seq});
                     conn.close();
                     break;

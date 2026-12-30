@@ -4,6 +4,7 @@ pub fn build(b: *std.Build) void {
     // Default to ReleaseFast (-O3) so bare-metal Pi 1 runs full-speed without extra flags.
     const debug_mode = b.option(bool, "debug", "Build unoptimized Debug kernels") orelse false;
     const optimize: std.builtin.OptimizeMode = if (debug_mode) .Debug else .ReleaseFast;
+    const dev_lan = b.option(bool, "dev-lan", "Allow legacy unauthenticated control on an isolated LAN") orelse false;
     const with_nexus7 = b.option(bool, "nexus7", "Build optional Nexus 7 service (requires ../nexus7)") orelse hasNexus7(b);
 
     if (!(b.option(bool, "pi2-only", "Skip the legacy ARMv6 image and its embedded assets") orelse false)) {
@@ -22,6 +23,7 @@ pub fn build(b: *std.Build) void {
             .is_armv7 = false,
             .periph_base = 0x2000_0000,
             .with_nexus7 = true,
+            .dev_lan = dev_lan,
         });
 
         b.getInstallStep().dependOn(&b.addInstallBinFile(rpi1_bin, "kernel.img").step);
@@ -42,6 +44,7 @@ pub fn build(b: *std.Build) void {
         .is_armv7 = true,
         .periph_base = 0x3F00_0000,
         .with_nexus7 = with_nexus7,
+        .dev_lan = dev_lan,
     });
 
     b.getInstallStep().dependOn(&b.addInstallBinFile(rpi2_bin, "kernel7.img").step);
@@ -91,15 +94,20 @@ pub fn build(b: *std.Build) void {
 
     const unit_test_files = [_][]const u8{
         "src/aac.zig",
+        "src/control_auth.zig",
         "src/cta.zig",
         "src/display_profile.zig",
         "src/edge_preview.zig",
+        "src/fat32.zig",
         "src/foundation_abi.zig",
         "src/foundation_crypto.zig",
         "src/foundation_policy.zig",
+        "src/frame_times.zig",
         "src/io_queue.zig",
+        "src/irq_latency.zig",
         "src/kernel_delta.zig",
         "src/mailbox_crc.zig",
+        "src/map_format.zig",
         "src/outline.zig",
         "src/player_scene.zig",
         "src/pointer.zig",
@@ -133,8 +141,8 @@ pub fn build(b: *std.Build) void {
         const trun = b.addRunArtifact(texe);
         test_step.dependOn(&trun.step);
     }
-    const py_rpg = b.addSystemCommand(&.{ "python3", "tools/test_rpg.py" });
-    test_step.dependOn(&py_rpg.step);
+    const python_tests = b.addSystemCommand(&.{ "python3", "-m", "unittest", "discover", "-s", "tools" });
+    test_step.dependOn(&python_tests.step);
 }
 
 fn addAdaRappApp(
@@ -230,6 +238,7 @@ const KernelSpec = struct {
     is_armv7: bool,
     periph_base: u32,
     with_nexus7: bool,
+    dev_lan: bool,
 };
 
 fn hasNexus7(b: *std.Build) bool {
@@ -240,6 +249,7 @@ fn hasNexus7(b: *std.Build) bool {
 fn addRpiKernel(b: *std.Build, spec: KernelSpec) std.Build.LazyPath {
     const corridor = spec.is_armv7 and (b.option(bool, "corridor", "Build the P2D3 corridor from the sibling working tree") orelse false);
     const cfg_opts = b.addOptions();
+    cfg_opts.addOption(bool, "dev_lan", spec.dev_lan);
     cfg_opts.addOption(bool, "corridor", corridor);
     cfg_opts.addOption([]const u8, "kernel_name", spec.name);
     cfg_opts.addOption(bool, "is_armv7", spec.is_armv7);

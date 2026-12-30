@@ -242,116 +242,20 @@ const LEVEL_NAMES = [28][]const u8{
     "28: TOMIKO REACTOR (D3DM1)",
 };
 
-// Zero-copy real id Tech 4 .proc/.map binary structures (D3M4: 128-area u128 PVS + real .map entities!)
-const MapArea = extern struct {
-    min_x: f32,
-    min_y: f32,
-    min_z: f32,
-    max_x: f32,
-    max_y: f32,
-    max_z: f32,
-    first_tri: u32,
-    num_tris: u32,
-    pvs_lo: u64,
-    pvs_hi: u64,
-    adj_lo: u64,
-    adj_hi: u64,
-};
-inline fn bitTest128(lo: u64, hi: u64, idx: usize) bool {
-    if (idx < 64) return (lo & (@as(u64, 1) << @intCast(idx))) != 0;
-    if (idx < 128) return (hi & (@as(u64, 1) << @intCast(idx - 64))) != 0;
-    return false;
-}
-const MapVert = extern struct {
-    x: f32,
-    y: f32,
-    z: f32,
-    u: f32,
-    v: f32,
-    nx: i8,
-    ny: i8,
-    nz: i8,
-    pad: u8,
-    lr: u8,
-    lg: u8,
-    lb: u8,
-    la: u8,
-};
-const MapTri = extern struct {
-    v0: u32,
-    v1: u32,
-    v2: u32,
-    tex_id: u8,
-    emissive: u8,
-    spec: u8,
-    flags: u8,
-};
-const MapLight = extern struct {
-    x: f32,
-    y: f32,
-    z: f32,
-    r: f32,
-    g: f32,
-    b: f32,
-    radius: f32,
-};
-const MapEntity = extern struct {
-    x: f32,
-    y: f32,
-    z: f32,
-    yaw: f32,
-    kind: u8, // 0=zsec/zombie, 1=imp, 2=pinky, 3=hellknight/boss, 10=barrel, 20..22=pickups, 30=waypoint
-    subtype: u8,
-    pad: u16,
-    hp: f32,
-};
-const Md5ModelRec = extern struct {
-    first_vert: u32,
-    num_verts: u32,
-    first_tri: u32,
-    num_tris: u32,
-};
-const Md5Vert = extern struct {
-    x: f32,
-    y: f32,
-    z: f32,
-    u: f32,
-    v: f32,
-    nx: i8,
-    ny: i8,
-    nz: i8,
-    tex_id: u8,
-};
-const Md5Tri = extern struct {
-    v0: u16,
-    v1: u16,
-    v2: u16,
-    pad: u16,
-};
-comptime {
-    if (@sizeOf(MapArea) != 64) @compileError("MapArea size");
-    if (@sizeOf(MapVert) != 28) @compileError("MapVert size");
-    if (@sizeOf(MapTri) != 16) @compileError("MapTri size");
-    if (@sizeOf(MapLight) != 28) @compileError("MapLight size");
-    if (@sizeOf(MapEntity) != 24) @compileError("MapEntity size");
-    if (@sizeOf(Md5ModelRec) != 16) @compileError("Md5ModelRec size");
-    if (@sizeOf(Md5Vert) != 24) @compileError("Md5Vert size");
-    if (@sizeOf(Md5Tri) != 8) @compileError("Md5Tri size");
-}
+const map_format = @import("map_format.zig");
+const MapArea = map_format.MapArea;
+const MapVert = map_format.MapVert;
+const MapTri = map_format.MapTri;
+const MapLight = map_format.MapLight;
+const MapEntity = map_format.MapEntity;
+const Md5ModelRec = map_format.Md5ModelRec;
+const Md5Vert = map_format.Md5Vert;
+const Md5Tri = map_format.Md5Tri;
+const LoadedMap = map_format.LoadedMap;
+const bitTest128 = map_format.bitTest128;
+const readU32LE = map_format.readU32LE;
+const parseD3M4Map = map_format.parseD3M4Map;
 
-const LoadedMap = struct {
-    valid: bool = false,
-    is_d3m5: bool = false,
-    n_mats: u32 = 0,
-    mats_ptr: ?[*]const u8 = null,
-    areas: []align(1) const MapArea = &.{},
-    verts: []align(1) const MapVert = &.{},
-    tris: []align(1) const MapTri = &.{},
-    lights: []align(1) const MapLight = &.{},
-    ents: []align(1) const MapEntity = &.{},
-    spawn_pos: Vec3 = .{ .x = 0, .y = 0, .z = 0 },
-    spawn_yaw: f32 = 0.0,
-};
 var g_maps: [2]LoadedMap = .{ .{}, .{} };
 var g_is_d3m5: bool = false;
 var g_num_level_mats: u32 = 0;
@@ -834,6 +738,18 @@ fn buildMarsHellWorld() void {
     }
 }
 
+fn clearLoadedMap() void {
+    g_has_proc_map = false;
+    g_is_d3m5 = false;
+    g_num_level_mats = 0;
+    host.bind_tex_pool(0, 0, 128);
+    g_map_areas = &.{};
+    g_map_verts = &.{};
+    g_map_tris = &.{};
+    g_map_lights = &.{};
+    g_map_ents = &.{};
+}
+
 fn bindLoadedMap(m: LoadedMap) bool {
     if (!m.valid) return false;
     g_map_areas = m.areas;
@@ -841,7 +757,7 @@ fn bindLoadedMap(m: LoadedMap) bool {
     g_map_tris = m.tris;
     g_map_lights = m.lights;
     g_map_ents = m.ents;
-    g_map_spawn_pos = m.spawn_pos;
+    g_map_spawn_pos = .{ .x = m.spawn_pos.x, .y = m.spawn_pos.y, .z = m.spawn_pos.z };
     g_map_spawn_yaw = m.spawn_yaw;
     g_has_proc_map = true;
     g_is_d3m5 = false;
@@ -869,13 +785,16 @@ fn startLevel(level_idx: u8) void {
     g_intro_banner_t = 6.5;
 
     // Stream real campaign level on demand from `usr/share/doom3-campaign.rpg`!
+    // A failed read can overwrite part of the shared level buffer.
+    clearLoadedMap();
     var lvl_len: u32 = 0;
     if (host.load_level(lid, &lvl_len)) |lvl_ptr| {
         const m = parseD3M4Map(lvl_ptr, lvl_len, 0, lvl_len);
         if (m.valid) {
             _ = bindLoadedMap(m);
         }
-    } else if (g_maps[0].valid) {
+    }
+    if (!g_has_proc_map and g_maps[0].valid) {
         _ = bindLoadedMap(g_maps[0]);
     }
 
@@ -2610,75 +2529,12 @@ fn drawRect(fb: [*]u32, pitch: u32, w: u32, h: u32, x0: u32, y0: u32, rw: u32, r
     }
 }
 
-inline fn readU32LE(p: [*]const u8, off: usize) u32 {
-    return @as(u32, p[off]) |
-        (@as(u32, p[off + 1]) << 8) |
-        (@as(u32, p[off + 2]) << 16) |
-        (@as(u32, p[off + 3]) << 24);
-}
-
-inline fn readF32LE(p: [*]const u8, off: usize) f32 {
-    return @bitCast(readU32LE(p, off));
-}
-
-fn parseD3M4Map(raw: [*]const u8, pack_len: u32, map_off: u32, map_len: u32) LoadedMap {
-    if (map_len < 64 or map_off + map_len > pack_len) return .{};
-    const mp = raw + map_off;
-    const is_d3m5 = std.mem.eql(u8, mp[0..4], "D3M5");
-    if (!is_d3m5 and !std.mem.eql(u8, mp[0..4], "D3M4")) return .{};
-    const n_areas = readU32LE(mp, 4);
-    const n_verts = readU32LE(mp, 8);
-    const n_tris = readU32LE(mp, 12);
-    const n_lights = readU32LE(mp, 16);
-    const n_ents = readU32LE(mp, 20);
-    const a_off = readU32LE(mp, 24);
-    const v_off = readU32LE(mp, 28);
-    const t_off = readU32LE(mp, 32);
-    const l_off = readU32LE(mp, 36);
-    const e_off = readU32LE(mp, 40);
-    if (n_areas == 0 or n_areas > 128 or
-        a_off + n_areas * @sizeOf(MapArea) > map_len or
-        v_off + n_verts * @sizeOf(MapVert) > map_len or
-        t_off + n_tris * @sizeOf(MapTri) > map_len or
-        l_off + n_lights * @sizeOf(MapLight) > map_len or
-        e_off + n_ents * @sizeOf(MapEntity) > map_len) return .{};
-    var n_mats: u32 = 0;
-    var mats_ptr: ?[*]const u8 = null;
-    if (is_d3m5 and map_len >= 68) {
-        const nm = readU32LE(mp, 60);
-        const mo = readU32LE(mp, 64);
-        const need = @as(u64, nm) * 128 * 128 * 4;
-        if (nm > 0 and nm <= 255 and @as(u64, mo) + need <= map_len) {
-            n_mats = nm;
-            mats_ptr = mp + mo;
-        }
-    }
-    const ap: [*]align(1) const MapArea = @ptrCast(mp + a_off);
-    const vp: [*]align(1) const MapVert = @ptrCast(mp + v_off);
-    const tp: [*]align(1) const MapTri = @ptrCast(mp + t_off);
-    const lp: [*]align(1) const MapLight = @ptrCast(mp + l_off);
-    const ep: [*]align(1) const MapEntity = @ptrCast(mp + e_off);
-    return .{
-        .valid = true,
-        .is_d3m5 = (n_mats > 0),
-        .n_mats = n_mats,
-        .mats_ptr = mats_ptr,
-        .areas = ap[0..n_areas],
-        .verts = vp[0..n_verts],
-        .tris = tp[0..n_tris],
-        .lights = lp[0..n_lights],
-        .ents = ep[0..n_ents],
-        .spawn_yaw = readF32LE(mp, 44),
-        .spawn_pos = .{ .x = readF32LE(mp, 48), .y = readF32LE(mp, 52), .z = readF32LE(mp, 56) },
-    };
-}
-
 fn loadRealAssetPack(use_tformat: bool) bool {
     g_sfx.has_real_pcm = false;
     g_sfx.voices = @splat(.{});
     g_sfx.clips = @splat(.{});
     g_sfx.amb_pos_q16 = 0;
-    g_has_proc_map = false;
+    clearLoadedMap();
     g_maps = .{ .{}, .{} };
     g_logo_bgra = null;
     g_logo_w = 0;
@@ -2688,12 +2544,6 @@ fn loadRealAssetPack(use_tformat: bool) bool {
     g_md5_recs = &.{};
     g_md5_verts = &.{};
     g_md5_tris = &.{};
-    g_map_areas = &.{};
-    g_map_verts = &.{};
-    g_map_tris = &.{};
-    g_map_lights = &.{};
-    g_map_ents = &.{};
-
     var pack_len: u32 = 0;
     const raw = host.asset_pack(&pack_len) orelse return false;
     if (!use_tformat or pack_len < 256 + 512 * 512 * 4) return false;

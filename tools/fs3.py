@@ -11,6 +11,7 @@ import struct
 import time
 import zlib
 
+from control_auth import ControlSocket
 from remo import MAGIC, REMO_PORT
 
 MIGRATE, BEGIN, DATA, FLUSH, FINISH, STAT, CANCEL, SNAPS, READ, HEALTH, GOLLUM, SCRUB, HARDWARE = range(0x40, 0x4d)
@@ -22,8 +23,7 @@ PROGRESS = struct.Struct("<QI")
 
 class Board:
     def __init__(self, ip):
-        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        self.sock.connect((ip, REMO_PORT))
+        self.sock = ControlSocket(ip, REMO_PORT)
         self.seq = secrets.randbits(16)
 
     def call(self, cmd, payload=b"", timeout=0.4, attempts=8):

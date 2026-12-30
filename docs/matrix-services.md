@@ -56,7 +56,7 @@ python3 tools/remo.py --ip "$PI" log
 * An active native player can accept a new version between frames. The signed `N7STATE1` contract must match the schema, workspace size, base address and pack digest. There can be no initial data to restore. Bump the schema for any change to layout, pointer lifetime or ownership. A matching size alone cannot prove compatibility.
 * Core 2 runs the old mixer during SD reads and verification. It pauses briefly for code replacement. The handoff retains the workspace and timeline. Look for `state retained` in the log. During two consecutive updates on the Pi, Gollum stayed at epoch 12 and the HDMI and HLS audio counters advanced without extra padding. This check gives no worst-case scheduling guarantee.
 * Incompatible player changes wait for relaunch. QuickJS is refreshed at a safe initialization outside an active JS player. Changes to the Foundation, Matrix, drivers or ABI still require coordinated restart. The upload tool can send an LZ4-compressed XOR delta when the board verifies the cached base and the patch saves space. The board checks the reconstructed digest. Use `push --full` to skip deltas.
-* Service signatures apply only to RMS files. There is no authenticated boot chain, anti-rollback mechanism or authenticated kernel upload. See [the audit](foundation-audit.md#protection-boundary).
+* Service signatures apply only to RMS files. The default kernel authenticates REMO-NET uploads with the [board control key](../README.md#remote-access-setup). Authenticated boot and rollback protection remain open work. See [the audit](foundation-audit.md#protection-boundary).
 
 ## Renderer and stream
 

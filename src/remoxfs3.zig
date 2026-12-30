@@ -315,7 +315,7 @@ pub fn Volume(comptime Disk: type) type {
                 var off: u64 = 0;
                 while (off < e.size) {
                     const chunk_len: usize = @intCast(@min(record_size, e.size - off));
-                    // Read + CRC-verify old record into a temporary slice of `v.buf.io`, then write with updated sector trailer!
+                    // Read + CRC-verify old record into a temporary slice of `v.buf.verify`, then write with updated sector trailer!
                     const old_sector = e.start + off / record_size * stride;
                     const old_n: usize = @intCast(sectorsFor(chunk_len) * 512);
                     const old_buf = v.buf.verify[0..old_n];
@@ -343,17 +343,26 @@ pub fn Volume(comptime Disk: type) type {
             const before = v.root.next;
             // Compute exact live sector footprint
             var live_sectors: u64 = if (v.root.identity_sector != 0) 1 else 0;
+            var first_live = if (v.root.identity_sector != 0) v.root.identity_sector else before;
             var scan_c = v.root.files;
-            while (try v.pop(&scan_c)) |e| {
+            while (scan_c.count != 0) {
+                first_live = @min(first_live, scan_c.head);
+                const e = (try v.pop(&scan_c)).?;
+                if (e.size != 0) first_live = @min(first_live, e.start);
                 live_sectors += sectorsFor(e.size) + 1;
             }
             if (before <= 2 + live_sectors) {
                 return .{ .before_sectors = before, .after_sectors = before, .reclaimed_sectors = 0, .live_files = v.root.files.count };
             }
-            if (live_sectors > v.root.sectors - before) return error.NoSpace;
-            // Phase 1: Atomic tail stage (old [2..before) untouched until commit succeeds)
-            const staged = try v.relocateLiveTree(before);
-            try v.commit(staged);
+            // After a reset during phase 2 the committed tree is already in
+            // the tail. A second staging copy may no longer fit on this disk.
+            if (first_live < 2 + live_sectors) {
+                if (live_sectors > v.root.sectors - before) return error.NoSpace;
+                const staged = try v.relocateLiveTree(before);
+                try v.commit(staged);
+            }
+            // Both fallback roots must reference the safe copy before reuse.
+            try v.commit(v.root);
             // Phase 2: Atomic compact to sector 2 (tail stage untouched until both roots commit!)
             const compact = try v.relocateLiveTree(2);
             try v.commit(compact);
@@ -659,4 +668,34 @@ test "reclaim compacts overwritten and deleted files while preserving identity a
     var scan = Scrub.init(&v.root);
     while (!try scan.step(&v)) {}
     try std.testing.expectEqual(@as(u64, 1), scan.checked);
+}
+
+test "reclaim resumes from a committed staging tree without another tail allocation" {
+    const t = std.testing;
+    const bytes = try t.allocator.alloc(u8, 24 * 512);
+    defer t.allocator.free(bytes);
+    var buf: Buffers = undefined;
+    const disk = FakeDisk{ .bytes = bytes, .sectors = bytes.len / 512 };
+    const V = Volume(FakeDisk);
+    var v = try V.create(disk, &buf, 1);
+    const seed: [32]u8 = @splat(1);
+    try v.installIdentity(&seed);
+    const payload: [1536]u8 = @splat(42);
+    const e = try Entry.init("x", payload.len, Crc.hash(&payload), 0);
+    for (0..3) |_| try v.put(e, &payload);
+    // Simulate power loss immediately after publishing the tail copy.
+    try v.commit(try v.relocateLiveTree(v.root.next));
+    v = try V.open(disk, &buf);
+    try t.expectEqual(disk.sectors, v.root.next);
+    const result = try v.reclaim();
+    try t.expectEqual(8, result.after_sectors);
+    // Either compacted root must survive the loss of its peer.
+    bytes[(v.root.txg % 2) * 512] ^= 1;
+    v = try V.open(disk, &buf);
+    var got: [payload.len]u8 = undefined;
+    try v.readAt(&(try v.lookup("x", false)).?, 0, &got);
+    try t.expectEqualSlices(u8, &payload, &got);
+    var restored: [32]u8 = undefined;
+    try t.expect(try v.loadIdentity(&restored));
+    try t.expectEqualSlices(u8, &seed, &restored);
 }

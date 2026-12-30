@@ -475,7 +475,31 @@ pub fn listRoot(out: []u8) []const u8 {
     return out[0..pos];
 }
 
+// The control key is provisioned offline. Never return it through FAT_CAT
+// or the interactive shell, including case and whitespace aliases.
+fn reserved(name: []const u8) bool {
+    const target = toFat83(name) orelse return false;
+    return std.mem.eql(u8, &target, "REMONET KEY");
+}
+
+test "control key is reserved even through FAT short-name aliases" {
+    try std.testing.expect(reserved("REMONET.KEY"));
+    try std.testing.expect(reserved(" /remonet.key "));
+    try std.testing.expect(!reserved("CONFIG.TXT"));
+}
+
+pub fn readControlKey(key: *[32]u8) bool {
+    const loc = findFile("REMONET.KEY") orelse return false;
+    if (loc.file_size != key.len) return false;
+    return (readRootFile("REMONET.KEY", key) orelse return false) == key.len and !std.mem.allEqual(u8, key, 0);
+}
+
 pub fn readFile(name: []const u8, dst: []u8) ?usize {
+    if (reserved(name)) return null;
+    return readRootFile(name, dst);
+}
+
+fn readRootFile(name: []const u8, dst: []u8) ?usize {
     const loc = findFile(name) orelse return null;
     if ((loc.attr & 0x10) != 0) return null; // directory
     const to_read = @min(@as(usize, loc.file_size), dst.len);
@@ -553,6 +577,7 @@ pub fn writeFile(name: []const u8, data: []const u8) bool {
 /// CoW-safe FAT32 write: allocates fresh contiguous clusters, writes in 16 KB multi-block CMD25 bursts,
 /// verifies CRC32 read-back with CMD18 bursts, atomically updates the directory sector, then frees old chain!
 pub fn writeFileEx(name: []const u8, data: []const u8, audio_tick: ?*const fn () callconv(.c) void) bool {
+    if (reserved(name)) return false;
     if (!vol.mounted) return false;
     const fat_name = toFat83(name) orelse return false;
 

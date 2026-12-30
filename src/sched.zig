@@ -971,32 +971,13 @@ fn rearmTicklessTimerLocked(cid: u32, now_us: u64) void {
     smp.armCoreTimerUs(cid, best_us);
 }
 
-// Exact silicon hardware Timer IRQ response latency stats per core (from -CNTP_TVAL in 19.2 MHz ticks!)
-pub const IrqLatStats = struct {
-    min_ticks: u32 = 0xFFFF_FFFF,
-    max_ticks: u32 = 0,
-    sum_ticks: u64 = 0,
-    samples: u32 = 0,
-};
-pub var irq_lat_stats: [4]IrqLatStats = @splat(.{});
+const IrqLatStats = @import("irq_latency.zig").Stats;
+var irq_lat_stats: [4]IrqLatStats = @splat(.{});
 
 /// Preemptive Timer IRQ Scheduler Entry (called from `remox_irq_entry` in start_v7.S!).
 export fn remoxIrqPreempt(cid: u32, cur_sp: usize) callconv(.c) usize {
-    // 0. Sample EXACT hardware timer IRQ latency (-CNTP_TVAL) BEFORE re-arming!
-    //    Include `tv == 0` (sub-1-tick / <1us hardware IRQ response!) so fast entries aren't excluded.
-    if (hw.IS_ARMV7 and cid < 4 and initialized) {
-        const tv = smp.readCntpTval();
-        if (tv <= 0) {
-            const lag: u32 = @intCast(-tv);
-            if (lag < 50_000) {
-                const st = &irq_lat_stats[cid];
-                if (lag < st.min_ticks) st.min_ticks = lag;
-                if (lag > st.max_ticks) st.max_ticks = lag;
-                st.sum_ticks +%= lag;
-                st.samples +%= 1;
-            }
-        }
-    }
+    // Capture before rearming, then publish under the same lock as reset and snapshot.
+    const countdown = if (hw.IS_ARMV7) smp.readCntpTval() else 1;
     // 1. Re-arm THIS core's ARM Generic Physical Timer (refined to tickless one-shot below for Cores 1/2!)
     smp.rearmCoreTimer();
 
@@ -1022,6 +1003,8 @@ export fn remoxIrqPreempt(cid: u32, cur_sp: usize) callconv(.c) usize {
     const now_us = hw.nowUs();
     sched_lock.lock();
     defer sched_lock.unlock();
+
+    irq_lat_stats[cid].record(countdown);
 
     // Update global jiffies, broadcast QNX VSync Pulses, & wake sleeping/throttled processes
     if (cid == 0) {
@@ -2021,33 +2004,32 @@ pub fn formatGauntletHw(out: []u8) []const u8 {
     }
     const hvc_ns: u32 = (hvc_cyc * 1000) / cpu_mhz;
 
-    // 3. Report exact silicon Hardware Timer IRQ entry latency (-CNTP_TVAL) on Core 1 (RT worker) & Core 0
-    const hz: u64 = if (smp.timer_freq_hz != 0) smp.timer_freq_hz else 19_200_000;
+    const hz = smp.timer_freq_hz;
+    const fl = sched_lock.lockIrqSave();
     const s1 = irq_lat_stats[1];
-    const min_ns: u32 = if (s1.samples > 0) @intCast((@as(u64, s1.min_ticks) * 1_000_000_000) / hz) else 0;
-    const avg_ns: u32 = if (s1.samples > 0) @intCast(((s1.sum_ticks / s1.samples) * 1_000_000_000) / hz) else 0;
-    const max_ns: u32 = if (s1.samples > 0) @intCast((@as(u64, s1.max_ticks) * 1_000_000_000) / hz) else 0;
     const s2 = irq_lat_stats[2];
-    const c2_min_ns: u32 = if (s2.samples > 0) @intCast((@as(u64, s2.min_ticks) * 1_000_000_000) / hz) else 0;
-    const c2_avg_ns: u32 = if (s2.samples > 0) @intCast(((s2.sum_ticks / s2.samples) * 1_000_000_000) / hz) else 0;
-    const c2_max_ns: u32 = if (s2.samples > 0) @intCast((@as(u64, s2.max_ticks) * 1_000_000_000) / hz) else 0;
+    const boosts = pi_table.mutexes[3].boosts;
+    sched_lock.unlockIrqRestore(fl);
+    const c1 = s1.nanoseconds(hz);
+    const c2 = s2.nanoseconds(hz);
 
     return std.fmt.bufPrint(
         out,
-        "[GAUNTLET-HW] cpu_mhz={d} hvc_cyc={d} hvc_ns={d} irq_c1_min_ns={d} irq_c1_avg_ns={d} irq_c1_max_ns={d} irq_c1_samples={d} irq_c2_min_ns={d} irq_c2_avg_ns={d} irq_c2_max_ns={d} irq_c2_samples={d} pi_boosts={d}\n",
+        "[GAUNTLET-HW] cpu_mhz={d} hvc_cyc={d} hvc_ns={d} irq_c1_min_ns={d} irq_c1_avg_ns={d} irq_c1_max_ns={d} irq_c1_samples={d} irq_c2_min_ns={d} irq_c2_avg_ns={d} irq_c2_max_ns={d} irq_c2_samples={d} pi_boosts={d} timer_hz={d}\n",
         .{
             cpu_mhz,
             hvc_cyc,
             hvc_ns,
-            min_ns,
-            avg_ns,
-            max_ns,
+            c1.min,
+            c1.avg,
+            c1.max,
             s1.samples,
-            c2_min_ns,
-            c2_avg_ns,
-            c2_max_ns,
+            c2.min,
+            c2.avg,
+            c2.max,
             s2.samples,
-            pi_table.mutexes[3].boosts,
+            boosts,
+            hz,
         },
     ) catch out[0..0];
 }

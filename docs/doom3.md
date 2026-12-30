@@ -70,7 +70,7 @@ On first launch, `src/doom3.zig` unpacks `usr/share/doom3-data.rpg` (`1.54 MiB` 
 
 ## 3. Running & Controls (Keyboard/Mouse + Sony PS5 DualSense)
 
-Launch over SSH (`ssh root@remox.local`):
+Launch over SSH (`ssh remox@remox.local`):
 
 ```sh
 doom3              # Interactive 1280x720 -> 4K UHD HVS
@@ -135,6 +135,8 @@ REMOX guarantees that a heavy 3D game or rogue task can never jam remote SSH / R
 
 ## 6. Verified Real-Silicon Raspberry Pi 2 Model B Benchmarks
 
+The table records earlier hardware runs. Current playbench runs use one warmup frame followed by the stated number of full frame intervals. Each interval includes network polling between completions. The reported 1% low is the reciprocal of the nearest-rank 99th-percentile interval. Compare runs using the same build, mode, assets and display timing.
+
 Measured on a physical **Raspberry Pi 2 Model B** (Quad-Core Cortex-A7 @ 1.0 GHz, VideoCore IV 12-QPU @ 300 MHz, 4K30 LG CX OLED, `mt_qpu=1`):
 
 | Scene / Asset Source | Resolution | Mode | Verified FPS | 1%-Low FPS | Core 1+2 T&L | 12-QPU GPU | Audio Quality |
@@ -172,7 +174,7 @@ python3 tools/doom3_hq_pack.py --src /path/to/doom3/base --out-rpg /tmp/doom3-hq
 python3 tools/fs3.py --ip "$PI" put /tmp/doom3-hq.rpg usr/share/doom3-hq.rpg
 
 # Lock Pi camera to any exact id Tech 4 `getviewpos` coordinate for pixel-locked FLIP verification:
-ssh root@remox.local "doom3 cam 27 -1132 396 -263.5 25 0 nohud"
+ssh remox@remox.local "doom3 cam 27 -1132 396 -263.5 25 0 nohud"
 ```
 
 ### Official NVIDIA `flip-evaluator` (LDR-FLIP @ 67 PPD) — Native `dhewm3` OpenGL vs. Bare-Metal Pi 2B

@@ -65,7 +65,8 @@ pub fn readTail(out: []u8) usize {
 }
 
 pub fn logFmt(comptime fmt: []const u8, args: anytype) void {
-    var buf: [192]u8 = undefined;
+    // Long benchmark summaries include timing, frame counts and audio quality.
+    var buf: [if (fmt.len > 144) 512 else 192]u8 = undefined;
     const s = std.fmt.bufPrint(&buf, fmt, args) catch buf[0..];
     hw.uartPuts(s);
     hw.uartPuts("\n");

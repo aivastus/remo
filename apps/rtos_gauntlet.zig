@@ -313,23 +313,24 @@ export fn _rapp_entry(_: usize) linksection(".text.entry") callconv(.c) void {
     // SUITE 2: `rt-tests` TORTURE TRIO (`cyclictest` + `pi_stress` + `hackbench`)
     // ========================================================================
     // 2A. Hard-RT Priority-0 `cyclictest` (1,000 cycles x 2 ms = 2.0 s, Core 2 Isolated RT Core!)
-    _ = posix.set_prio(0, 3); // Core 2 (Autumn: no USB/LAN/V3D MMIO contention -> true isolcpus RT!)
+    var cyclic_ok = posix.set_prio(0, 3) == 0 and posix.sched_getcpu() == 2; // Core 2 (Autumn: no USB/LAN/V3D MMIO contention -> true isolcpus RT!)
     const N_CYC: usize = 1000;
     const CYC_PERIOD_US: u64 = 2_000; // 500 Hz hard-RT control loop
     var cyc_samples: [N_CYC]u32 = @splat(0);
     var cur: posix.Timespec = .{};
-    _ = posix.clock_gettime(posix.CLOCK_MONOTONIC, &cur);
+    if (posix.clock_gettime(posix.CLOCK_MONOTONIC, &cur) != 0) cyclic_ok = false;
     var next_ts = addUs(cur, CYC_PERIOD_US);
     var min_j: u32 = 0xFFFF_FFFF;
     var max_j: u32 = 0;
     var sum_j: u64 = 0;
 
     for (0..N_CYC) |i| {
-        _ = posix.clock_nanosleep(posix.CLOCK_MONOTONIC, posix.TIMER_ABSTIME, &next_ts);
+        if (posix.clock_nanosleep(posix.CLOCK_MONOTONIC, posix.TIMER_ABSTIME, &next_ts) != 0) cyclic_ok = false;
         var woke: posix.Timespec = .{};
-        _ = posix.clock_gettime(posix.CLOCK_MONOTONIC, &woke);
+        if (posix.clock_gettime(posix.CLOCK_MONOTONIC, &woke) != 0) cyclic_ok = false;
         const tgt = tsToUs(next_ts);
         const got = tsToUs(woke);
+        if (got < tgt) cyclic_ok = false;
         const j: u32 = if (got >= tgt) @intCast(@min(got - tgt, 0xFFFF_FFFF)) else 0;
         cyc_samples[i] = j;
         if (j < min_j) min_j = j;
@@ -346,8 +347,8 @@ export fn _rapp_entry(_: usize) linksection(".text.entry") callconv(.c) void {
         }
         cyc_samples[sj] = key;
     }
-    logLine("[GAUNTLET-CYCLIC] n={d} hz=500 prio=0 core=2 min_us={d} p50_us={d} avg_us={d} p99_us={d} p999_us={d} max_us={d}\n", .{
-        N_CYC, min_j, cyc_samples[N_CYC / 2], @as(u32, @intCast(sum_j / N_CYC)), cyc_samples[990], cyc_samples[999], max_j,
+    logLine("[GAUNTLET-CYCLIC] n={d} hz=500 prio=0 core=2 min_us={d} p50_us={d} avg_us={d} p99_us={d} p999_us={d} max_us={d} valid={d}\n", .{
+        N_CYC, min_j, cyc_samples[N_CYC / 2 - 1], @as(u32, @intCast(sum_j / N_CYC)), cyc_samples[989], cyc_samples[998], max_j, @intFromBool(cyclic_ok),
     });
 
     // 2B. `pi_stress` (Mars Pathfinder Priority Inversion on Core 2: Low=2, Med=1, High=0!)
@@ -469,7 +470,8 @@ export fn _rapp_entry(_: usize) linksection(".text.entry") callconv(.c) void {
     _ = posix.munmap(@bitCast(raw), 1024 * 1024);
     _ = posix.close(sfd);
 
-    const ok = (pi_done == 20 and misses == 0 and hb_msgs == 2000 and xcore_rtt_cyc > 0);
+    const ok = cyclic_ok and max_j < CYC_PERIOD_US and iso_max <= DEADLINE_US and thrash_passes > 0 and
+        (pi_done == 20 and misses == 0 and hb_msgs == 2000 and xcore_rtt_cyc > 0);
     logLine("[GAUNTLET-DONE] status={s}\n", .{if (ok) "ALL_4_SUITES_PASSED" else "FAILED"});
     posix.exit(if (ok) 0 else 1);
 }

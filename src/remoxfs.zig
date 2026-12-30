@@ -268,12 +268,17 @@ pub fn readRange(name: []const u8, offset: u64, dst: []u8) ?usize {
 }
 
 pub fn readFile(name: []const u8, dst: []u8) ?usize {
+    return readOptional(name, dst) catch null;
+}
+
+/// Preserve the distinction between absent files and unreadable content.
+pub fn readOptional(name: []const u8, dst: []u8) !?usize {
     const flags = posix_fs_lock.lockIrqSave();
     defer posix_fs_lock.unlockIrqRestore(flags);
-    const v = if (live) |*vol| vol else return null;
-    const e = (v.lookup(name, false) catch return null) orelse return null;
-    if (e.size > dst.len) return null;
-    v.readAt(&e, 0, dst[0..@intCast(e.size)]) catch return null;
+    const v = if (live) |*vol| vol else return error.NoVolume;
+    const e = try v.lookup(name, false) orelse return null;
+    if (e.size > dst.len) return error.TooLarge;
+    try v.readAt(&e, 0, dst[0..@intCast(e.size)]);
     return @intCast(e.size);
 }
 
@@ -445,6 +450,8 @@ test "pure REMOXFS v3 native format, write, remount, read, snapshot, and rollbac
     try t.expect(mount());
     try t.expect(live != null);
     var dst: [2048]u8 = undefined;
+    try t.expectEqual(@as(?usize, null), try readOptional("missing", &dst));
+    try t.expectError(error.TooLarge, readOptional("etc/a", dst[0..1024]));
     try t.expectEqualStrings(later, dst[0..readFile("etc/a", &dst).?]);
     try t.expectEqual(@as(?u32, 1200), statFileSize("etc/a"));
     try t.expect(rollbackSnapshot("prior"));

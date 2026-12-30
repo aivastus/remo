@@ -104,9 +104,9 @@ var d3p_loaded_meta: remoxfs.FileMeta = .{};
 var d3l_loaded_idx: u32 = 0xFFFF_FFFF;
 var d3l_loaded_len: u32 = 0;
 var d3l_loaded_meta: remoxfs.FileMeta = .{};
-var roq_idlogo_len: u32 = 0;
-var roq_introid_len: u32 = 0;
-var roq_loop_len: u32 = 0;
+var roq_idlogo_meta: remoxfs.FileMeta = .{};
+var roq_introid_meta: remoxfs.FileMeta = .{};
+var roq_loop_meta: remoxfs.FileMeta = .{};
 
 fn playIntroCinematics(stats: *net_mod.LiveStats, net_stack: *net_mod.NetStack, bench_uncapped: bool) void {
     // 1. Authentic mechanical id Software logo intro (`video/idlogo.roq`, 12.5s @ 30Hz + synced 44.1 kHz stereo audio!)
@@ -114,7 +114,7 @@ fn playIntroCinematics(stats: *net_mod.LiveStats, net_stack: *net_mod.NetStack, 
         "usr/share/doom3-idlogo.roq",
         ROQ_IDLOGO_ADDR,
         ROQ_IDLOGO_MAX,
-        &roq_idlogo_len,
+        &roq_idlogo_meta,
         ROQ_WORK_ADDR,
         stats,
         net_stack,
@@ -126,7 +126,7 @@ fn playIntroCinematics(stats: *net_mod.LiveStats, net_stack: *net_mod.NetStack, 
         "usr/share/doom3-introid.roq",
         ROQ_INTROID_ADDR,
         ROQ_INTROID_MAX,
-        &roq_introid_len,
+        &roq_introid_meta,
         ROQ_WORK_ADDR,
         stats,
         net_stack,
@@ -167,10 +167,17 @@ const CAMPAIGN_LEVELS = [_][]const u8{
 
 fn ensureAssetPackLoaded() void {
     const dst_ptr: [*]u8 = @ptrFromInt(D3P_RAM_ADDR);
+    // Only publish a cache hit or a complete load. The decoder writes in place.
+    const prior_len = d3p_loaded_len;
+    d3p_loaded_len = 0;
     // 1. Primary path: Native REMOX Package (`usr/share/doom3-data.rpg` -> member `doom3.d3p`, XZ + per-chunk CRC32!)
     //    Keyed on (size, CRC32, txg) so even a same-size package replacement invalidates the RAM cache!
-    if (remoxfs.statFileMeta("usr/share/doom3-data.rpg")) |meta| {
-        if (meta.size > 0 and d3p_loaded_len > 0 and d3p_loaded_meta.eql(meta)) return;
+    const package = remoxfs.statFileMeta("usr/share/doom3-data.rpg");
+    if (package) |meta| {
+        if (meta.size > 0 and prior_len > 0 and d3p_loaded_meta.eql(meta)) {
+            d3p_loaded_len = prior_len;
+            return;
+        }
         const t0 = hw.nowUs();
         const scratch_ptr: [*]u8 = @ptrFromInt(D3P_SCRATCH_ADDR);
         multikernel.beat(0);
@@ -191,7 +198,10 @@ fn ensureAssetPackLoaded() void {
     const raw_meta = remoxfs.statFileMeta("assets/doom3.d3p") orelse return;
     const total_sz = raw_meta.size;
     if (total_sz == 0 or total_sz > D3P_MAX_BYTES) return;
-    if (d3p_loaded_len == total_sz and d3p_loaded_meta.eql(raw_meta)) return;
+    if (package == null and prior_len == total_sz and d3p_loaded_meta.eql(raw_meta)) {
+        d3p_loaded_len = prior_len;
+        return;
+    }
     const t0 = hw.nowUs();
     var off: usize = 0;
     const chunk: usize = 256 * 1024;
@@ -240,6 +250,7 @@ fn hostLoadLevel(level_idx: u32, out_len: *u32) callconv(.c) ?[*]const u8 {
         const t0 = hw.nowUs();
         multikernel.beat(0);
         const member = CAMPAIGN_LEVELS[level_idx];
+        d3l_loaded_len = 0;
         if (rpg.loadMember("usr/share/doom3-hq.rpg", member, scratch_ptr[0..D3P_SCRATCH_BYTES], dst_ptr[0..D3L_MAX_BYTES])) |unpacked| {
             d3l_loaded_idx = hq_key;
             d3l_loaded_len = @intCast(unpacked.len);
@@ -264,6 +275,7 @@ fn hostLoadLevel(level_idx: u32, out_len: *u32) callconv(.c) ?[*]const u8 {
     const t0 = hw.nowUs();
     multikernel.beat(0);
     const member = CAMPAIGN_LEVELS[level_idx];
+    d3l_loaded_len = 0;
     if (rpg.loadMember("usr/share/doom3-campaign.rpg", member, scratch_ptr[0..D3P_SCRATCH_BYTES], dst_ptr[0..D3L_MAX_BYTES])) |unpacked| {
         d3l_loaded_idx = level_idx;
         d3l_loaded_len = @intCast(unpacked.len);
@@ -320,7 +332,7 @@ var g_tl2_done_seq: u32 align(32) = 0;
 var g_tl2_stopped: u32 align(32) = 0;
 var g_tl2_out_tris: u32 align(32) = 0;
 var g_tl2_out_us: u32 align(32) = 0;
-var g_frame_us_hist: [600]u32 = @splat(0);
+var frame_times: @import("frame_times.zig").Intervals = .{};
 
 fn doom3Core1TlWorker(_: usize) callconv(.c) void {
     while (@atomicLoad(u32, &g_tl_stop, .acquire) == 0) {
@@ -449,7 +461,7 @@ pub fn run(stats: *net_mod.LiveStats, net_stack: *net_mod.NetStack) u8 {
     ensureAssetPackLoaded();
     var menu_roq: roq.LoopStepper = .{};
     if (req_mode == .play and !native_4k) {
-        if (roq.loadToCache("usr/share/doom3-introloop.roq", ROQ_LOOP_ADDR, ROQ_LOOP_MAX, &roq_loop_len)) |loop_bytes| {
+        if (roq.loadToCache("usr/share/doom3-introloop.roq", ROQ_LOOP_ADDR, ROQ_LOOP_MAX, &roq_loop_meta)) |loop_bytes| {
             menu_roq = roq.LoopStepper.init(loop_bytes, ROQ_WORK_ADDR);
         }
     }
@@ -528,15 +540,12 @@ pub fn run(stats: *net_mod.LiveStats, net_stack: *net_mod.NetStack) u8 {
     const drop_thresh_us: u32 = if (is_hd60) 19_000 else 36_000;
     var frame_idx: u32 = 0;
     var bench_t0: u64 = hw.nowUs();
-    var prev_bench_frame_t0: u64 = bench_t0;
     var sum_cpu_us: u64 = 0;
     var sum_bin_us: u64 = 0;
     var sum_ren_us: u64 = 0;
     var sum_hud_us: u64 = 0;
     var sum_tris: u64 = 0;
-    var max_frame_us: u32 = 0;
-    var dropped_30hz: u32 = 0;
-    @memset(&g_frame_us_hist, 0);
+    frame_times = .{};
     var fps_t0: u64 = prev_us;
     var fps_frames: u32 = 0;
     var live_fps_x10: u32 = 0;
@@ -725,7 +734,6 @@ pub fn run(stats: *net_mod.LiveStats, net_stack: *net_mod.NetStack) u8 {
                 // Reset bench clock AFTER initial on-demand level stream completes on frame 0!
                 if (bench_mode or playbench_mode) {
                     bench_t0 = hw.nowUs();
-                    prev_bench_frame_t0 = bench_t0;
                     hdmi_audio.resetAudioQuality();
                 }
                 const t0 = hw.nowUs();
@@ -771,7 +779,7 @@ pub fn run(stats: *net_mod.LiveStats, net_stack: *net_mod.NetStack) u8 {
         if ((feedback_bits & (1 << 14)) != 0) return 0;
         if ((feedback_bits & (1 << 15)) != 0) {
             playIntroCinematics(stats, net_stack, false);
-            if (roq.loadToCache("usr/share/doom3-introloop.roq", ROQ_LOOP_ADDR, ROQ_LOOP_MAX, &roq_loop_len)) |loop_bytes| {
+            if (roq.loadToCache("usr/share/doom3-introloop.roq", ROQ_LOOP_ADDR, ROQ_LOOP_MAX, &roq_loop_meta)) |loop_bytes| {
                 menu_roq = roq.LoopStepper.init(loop_bytes, ROQ_WORK_ADDR);
             }
             if (!native_4k) _ = mailbox.setUhdPlaneScaled(uhd.base, w, h, w * 4);
@@ -900,40 +908,17 @@ pub fn run(stats: *net_mod.LiveStats, net_stack: *net_mod.NetStack) u8 {
             svc.pump_audio();
 
             if (playbench_mode) {
-                // Measure COMPLETE wall-clock frame interval (including net_stack.poll, step_and_snap,
-                // Core 1/2 T&L sync, merge_c2, V3D 12-QPU, HUD, and HVS VSync!) for honest 1%-low FPS!
-                const now_done = hw.nowUs();
-                const f_us: u32 = @truncate(now_done -% prev_bench_frame_t0);
-                prev_bench_frame_t0 = now_done;
-                // Ignore frame 0 (level stream startup spike already excluded from bench_t0!)
-                if (frame_idx > 0) {
-                    const hi = @min(frame_idx - 1, g_frame_us_hist.len - 1);
-                    g_frame_us_hist[hi] = f_us;
-                    if (f_us > max_frame_us) max_frame_us = f_us;
-                    if (f_us > drop_thresh_us) dropped_30hz += 1;
+                // Consecutive completion timestamps include network polling and VSync.
+                if (frame_times.record(hw.nowUs(), drop_thresh_us)) {
+                    sum_cpu_us += cpu_us;
+                    sum_bin_us += v3d.info.last_bin_us;
+                    sum_ren_us += v3d.info.last_ren_us;
+                    sum_hud_us += hud_us;
+                    sum_tris += render_tris;
                 }
-                sum_cpu_us += cpu_us;
-                sum_bin_us += v3d.info.last_bin_us;
-                sum_ren_us += v3d.info.last_ren_us;
-                sum_hud_us += hud_us;
-                sum_tris += render_tris;
-                frame_idx += 1;
-                if (frame_idx >= bench_frames) {
-                    const total_us = @max(hw.nowUs() -% bench_t0, 1);
-                    const fps_x10: u32 = @intCast((@as(u64, bench_frames) * 10_000_000) / total_us);
-                    // Compute 99th-percentile frame time (1%-Low FPS) via partial selection on g_frame_us_hist!
-                    const n_hist: usize = @min(bench_frames - 1, g_frame_us_hist.len);
-                    const k_top: usize = @max(1, n_hist / 100);
-                    for (0..k_top) |ki| {
-                        var best_j = ki;
-                        for (ki + 1..n_hist) |ji| {
-                            if (g_frame_us_hist[ji] > g_frame_us_hist[best_j]) best_j = ji;
-                        }
-                        const tmp = g_frame_us_hist[ki];
-                        g_frame_us_hist[ki] = g_frame_us_hist[best_j];
-                        g_frame_us_hist[best_j] = tmp;
-                    }
-                    const p99_us: u32 = @max(g_frame_us_hist[k_top - 1], 1);
+                if (frame_times.count == bench_frames) {
+                    const fps_x10 = frame_times.fpsTenths();
+                    const p99_us = @max(frame_times.p99(), 1);
                     const low1_x10: u32 = @intCast(10_000_000 / @as(u64, p99_us));
                     const kills: u32 = (feedback_bits >> 16) & 0xFF;
                     var abuf: [128]u8 = undefined;
@@ -950,8 +935,8 @@ pub fn run(stats: *net_mod.LiveStats, net_stack: *net_mod.NetStack) u8 {
                         low1_x10 / 10,
                         low1_x10 % 10,
                         p99_us,
-                        max_frame_us,
-                        dropped_30hz,
+                        frame_times.longest,
+                        frame_times.late,
                         sum_cpu_us / bench_frames,
                         sum_bin_us / bench_frames,
                         sum_ren_us / bench_frames,

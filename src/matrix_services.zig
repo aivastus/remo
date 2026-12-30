@@ -15,6 +15,8 @@ const Slot = struct {
     active: bool = false,
     generation: u64 = 0,
     sector: u64 = 0,
+    file_txg: u64 = 0,
+    file_crc: u32 = 0,
     version: u64 = 0,
     code_len: usize = 0,
     const_len: usize = 0,
@@ -59,7 +61,8 @@ fn refresh(role: abi.Role, slot: *Slot, quiesce: ?Quiesce) !void {
     const volume = if (fs.live) |*v| v else return error.NoVolume;
     if (slot.active and slot.generation == volume.root.txg) return;
     const file = try volume.lookup(role.path(), false) orelse return error.NotInstalled;
-    if (slot.active and slot.sector == file.start) {
+    // Compaction can reuse an earlier service sector for a later version.
+    if (slot.active and slot.sector == file.start and slot.file_txg == file.txg and slot.file_crc == file.crc) {
         slot.generation = volume.root.txg;
         return;
     }
@@ -102,7 +105,7 @@ fn refresh(role: abi.Role, slot: *Slot, quiesce: ?Quiesce) !void {
         .quake => .quake_execute,
         .doom3 => .doom3_execute,
     }, @intCast(image.text.len), @intCast(image.constants.len))) return error.SealFailed;
-    slot.* = .{ .active = true, .generation = volume.root.txg, .sector = file.start, .version = file.version, .code_len = image.text.len, .const_len = image.constants.len };
+    slot.* = .{ .active = true, .generation = volume.root.txg, .sector = file.start, .file_txg = file.txg, .file_crc = file.crc, .version = file.version, .code_len = image.text.len, .const_len = image.constants.len };
     log.logFmt("Matrix loaded {s} v{d} ({d} B, signature verified)", .{ role.path(), file.version, file.size });
 }
 

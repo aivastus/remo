@@ -1,5 +1,5 @@
 //! BCM283x hardware random FIFO. Core 0 is the only consumer. No raw
-//! samples leave the driver except as input to the local SSH implementation.
+//! samples leave the driver except as input to SSH and authenticated REMO-NET.
 const std = @import("std");
 const hw = @import("hw.zig");
 const base = hw.PERIPH_BASE + 0x0010_4000;

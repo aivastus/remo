@@ -13,6 +13,8 @@ import sys
 import time
 import zlib
 
+from control_auth import ControlSocket
+
 REMO_PORT = 7777
 BEACON_PORT = 7778
 MAGIC = b"REMO"
@@ -59,14 +61,14 @@ def discover(timeout: float = 4.0) -> tuple[str, str]:
 
 
 def send_cmd(ip: str, cmd: int, payload: bytes = b"", seq: int = 1, retries: int = 6, timeout: float = 0.25) -> bytes:
-    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock = ControlSocket(ip, REMO_PORT)
     sock.settimeout(timeout)
     pkt = MAGIC + struct.pack("<BHB", cmd, seq & 0xFFFF, 0) + payload
     try:
         for _ in range(retries):
-            sock.sendto(pkt, (ip, REMO_PORT))
+            sock.send(pkt)
             try:
-                data, _ = sock.recvfrom(1500)
+                data = sock.recv(1500)
                 if data.startswith(MAGIC) and len(data) >= 8:
                     return data
             except socket.timeout:
@@ -96,16 +98,16 @@ def fetch_log(ip: str) -> str:
     return out.decode("utf-8", errors="replace")
 
 
-def fetch_core3_rle_frame(ip: str, sock: socket.socket, seq_box: list[int]) -> tuple[int, int, int, int, bytes]:
+def fetch_core3_rle_frame(sock: ControlSocket, seq_box: list[int]) -> tuple[int, int, int, int, bytes]:
     """Fetch one triple-buffered 640x360 HD RLE16 frame from Core 3 via 16-packet UDP bursts (~15-30 FPS!)."""
     sock.settimeout(0.20)
     info_pkt = MAGIC + struct.pack("<BHBH", 0x09, seq_box[0] & 0xFFFF, 0, 0xFFFF)
     seq_box[0] += 1
     w = h = fseq = cap_us = byte_len = 0
     for _ in range(6):
-        sock.sendto(info_pkt, (ip, REMO_PORT))
+        sock.send(info_pkt)
         try:
-            r, _ = sock.recvfrom(1500)
+            r = sock.recv(1500)
             if r.startswith(MAGIC) and len(r) >= 26 and r[4] == 0x89:
                 w, h, fseq, cap_us, byte_len, _flags = struct.unpack_from("<HHIIIH", r, 8)
                 break
@@ -124,11 +126,11 @@ def fetch_core3_rle_frame(ip: str, sock: socket.socket, seq_box: list[int]) -> t
         cnt = min(burst, total_chunks - base)
         pkt = MAGIC + struct.pack("<BHBHH", 0x09, seq_box[0] & 0xFFFF, 0, base, cnt)
         seq_box[0] += 1
-        sock.sendto(pkt, (ip, REMO_PORT))
+        sock.send(pkt)
         sock.settimeout(0.035)
         for _ in range(cnt):
             try:
-                r, _ = sock.recvfrom(1500)
+                r = sock.recv(1500)
                 if r.startswith(MAGIC) and r[4] == 0x89 and len(r) > 12:
                     ch = struct.unpack_from("<H", r, 8)[0]
                     if ch < total_chunks:
@@ -147,9 +149,9 @@ def fetch_core3_rle_frame(ip: str, sock: socket.socket, seq_box: list[int]) -> t
         for _ in range(4):
             pkt = MAGIC + struct.pack("<BHBHH", 0x09, seq_box[0] & 0xFFFF, 0, ch, 1)
             seq_box[0] += 1
-            sock.sendto(pkt, (ip, REMO_PORT))
+            sock.send(pkt)
             try:
-                r, _ = sock.recvfrom(1500)
+                r = sock.recv(1500)
                 if r.startswith(MAGIC) and r[4] == 0x89 and len(r) > 12:
                     rch = struct.unpack_from("<H", r, 8)[0]
                     if rch == ch:
@@ -200,12 +202,12 @@ def decode_rle16_to_rgb888(w: int, h: int, raw_rle: bytes) -> bytes:
 
 
 def run_live_stream(ip: str, port: int, once_path: str | None) -> None:
-    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock = ControlSocket(ip, REMO_PORT)
     sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 256 * 1024)
     seq_box = [1]
     if once_path:
         t0 = time.time()
-        w, h, fseq, cap_us, rle = fetch_core3_rle_frame(ip, sock, seq_box)
+        w, h, fseq, cap_us, rle = fetch_core3_rle_frame(sock, seq_box)
         rgb = decode_rle16_to_rgb888(w, h, rle)
         ppm_path = once_path if once_path.endswith(".ppm") else once_path + ".ppm"
         with open(ppm_path, "wb") as f:
@@ -229,7 +231,7 @@ def run_live_stream(ip: str, port: int, once_path: str | None) -> None:
         cnt = 0
         while True:
             try:
-                w, h, fseq, cap_us, rle = fetch_core3_rle_frame(ip, sock, seq_box)
+                w, h, fseq, cap_us, rle = fetch_core3_rle_frame(sock, seq_box)
                 cnt += 1
                 now = time.time()
                 fps = latest["fps"]
@@ -342,8 +344,7 @@ def grab_screen(ip: str, out_path: str, step: int = 1) -> None:
     out_h = (fb_h + step - 1) // step
     print(f"Capturing live framebuffer {fb_w}x{fb_h} -> {out_w}x{out_h} (step={step}) from {ip}...")
 
-    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    ip = socket.gethostbyname(ip)
+    sock = ControlSocket(ip, REMO_PORT)
     row_timeout = 1.0 if fb_w >= 3840 else 0.25
     rgb = bytearray(out_w * out_h * 3)
     t0 = time.time()
@@ -358,17 +359,17 @@ def grab_screen(ip: str, out_path: str, step: int = 1) -> None:
                 pkt = MAGIC + struct.pack("<BHBHHHH", 0x05, seq & 0xFFFF, 0, sy, sx, cnt, step)
                 got = None
                 for _ in range(8):
-                    sock.sendto(pkt, (ip, REMO_PORT))
+                    sock.send(pkt)
                     deadline = time.monotonic() + row_timeout
                     while (left := deadline - time.monotonic()) > 0:
                         sock.settimeout(left)
                         try:
-                            r, sender = sock.recvfrom(1500)
+                            r = sock.recv(1500)
                         except socket.timeout:
                             break
                         # Drain late duplicates without retransmitting the next
                         # fragment. A desktop redraw may delay the first reply.
-                        if (sender[0] == ip and len(r) == 12 + 3 * cnt
+                        if (len(r) == 12 + 3 * cnt
                                 and r.startswith(MAGIC) and r[4] == 0x85
                                 and struct.unpack_from("<HH", r, 8) == (sy, sx)):
                             got = r[12:]
@@ -481,7 +482,7 @@ def send_windowed_chunks(ip: str, data: bytes, chunk_op: int, ack_op: int, seq_s
     acked = [False] * n_chunks
     off_to_idx = {off: idx for idx, off in enumerate(offsets)}
 
-    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock = ControlSocket(ip, REMO_PORT)
     sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 256 * 1024)
     sock.settimeout(0.06)
 
@@ -499,7 +500,7 @@ def send_windowed_chunks(ip: str, data: bytes, chunk_op: int, ack_op: int, seq_s
                     off = offsets[idx]
                     chunk = data[off : off + CHUNK_SIZE]
                     pkt = MAGIC + struct.pack("<BHBI", chunk_op, seq & 0xFFFF, 0, off) + chunk
-                    sock.sendto(pkt, (ip, REMO_PORT))
+                    sock.send(pkt)
                     seq = (seq + 1) & 0xFFFF
 
             got_any = False
@@ -509,7 +510,7 @@ def send_windowed_chunks(ip: str, data: bytes, chunk_op: int, ack_op: int, seq_s
                     break
                 try:
                     sock.settimeout(max(0.005, deadline - time.time()))
-                    r, _ = sock.recvfrom(256)
+                    r = sock.recv(256)
                     if r.startswith(MAGIC) and len(r) >= 12 and r[4] == ack_op:
                         ack_off = struct.unpack_from("<I", r, 8)[0]
                         idx = off_to_idx.get(ack_off)
@@ -625,7 +626,7 @@ def install_rapp(ip: str, rapp_path: str) -> None:
     if resp[4] != 0xA4:
         raise RuntimeError(f"RAPP_BEGIN rejected (reply=0x{resp[4]:02X})")
 
-    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock = ControlSocket(ip, REMO_PORT)
     sock.settimeout(0.25)
     seq = 2
     offset = 0
@@ -635,9 +636,9 @@ def install_rapp(ip: str, rapp_path: str) -> None:
             pkt = MAGIC + struct.pack("<BHBI", 0x25, seq & 0xFFFF, 0, offset) + chunk
             acked = False
             for _ in range(10):
-                sock.sendto(pkt, (ip, REMO_PORT))
+                sock.send(pkt)
                 try:
-                    r, _ = sock.recvfrom(256)
+                    r = sock.recv(256)
                     if r.startswith(MAGIC) and len(r) >= 12 and r[4] == 0xA5:
                         if struct.unpack_from("<I", r, 8)[0] == offset:
                             acked = True

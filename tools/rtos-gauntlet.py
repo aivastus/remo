@@ -28,15 +28,15 @@ def ssh_cmd(ip, remote_cmd):
     return subprocess.run(
         [
             "ssh",
-            "-o", "StrictHostKeyChecking=no",
-            "-o", "UserKnownHostsFile=/dev/null",
+            "-o", "StrictHostKeyChecking=yes",
+            "-o", "BatchMode=yes",
             "-o", "LogLevel=ERROR",
             f"remox@{ip}",
             remote_cmd,
         ],
         capture_output=True,
         text=True,
-        timeout=20,
+        check=True, timeout=20,
     ).stdout
 
 
@@ -44,11 +44,48 @@ def parse_kv(line: str) -> dict[str, str]:
     return dict(re.findall(r"([a-zA-Z0-9_]+)=([^\s]+)", line))
 
 
+def current_run(log, timestamp):
+    """Discard earlier reports, including any remaining after ring-buffer wrap."""
+    _, marker, tail = log.partition(f"[GAUNTLET-START] t={timestamp}\n")
+    if not marker or "[GAUNTLET-START]" in tail:
+        raise ValueError("Missing or superseded run marker")
+    result = {}
+    for ln in tail.splitlines():
+        match = re.search(r"\[GAUNTLET-[A-Z0-9]+\]", ln)
+        if match:
+            name = match.group()
+            if name in result:
+                raise ValueError(f"Duplicate report {name}")
+            result[name] = ln
+    return result
+
+
+def timing_passes(cyc, wcet, hw, limit_us):
+    """Require a full 500 Hz sample, a contending worker and both IRQ clocks."""
+    try:
+        percentiles = [int(cyc[k]) for k in ("min_us", "p50_us", "p99_us", "p999_us", "max_us")]
+        return (cyc["valid"] == "1" and int(cyc["n"]) == 1000 and int(cyc["hz"]) == 500
+                and cyc["core"] == "2" and cyc["prio"] == "0"
+                and sorted(percentiles) == percentiles and 0 <= percentiles[0] <= int(cyc["avg_us"]) <= percentiles[-1] <= limit_us
+                and int(wcet["frames"]) == 300 and int(wcet["misses"]) == 0
+                and 0 < int(wcet["iso_wcet_us"]) <= 2000 and 0 < int(wcet["load_wcet_us"]) <= 2000
+                and int(wcet["thrash_mb"]) > 0 and int(hw["timer_hz"]) > 0
+                and all(int(hw[f"irq_c{i}_samples"]) > 0 and
+                        0 <= int(hw[f"irq_c{i}_min_ns"]) <= int(hw[f"irq_c{i}_avg_ns"]) <= int(hw[f"irq_c{i}_max_ns"])
+                        for i in (1, 2)))
+    except (ValueError, KeyError):
+        return False
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--ip", default="10.0.0.155")
     ap.add_argument("--load", choices=["desktop", "v3d", "nexus7"], default=None)
+    ap.add_argument("--max-wakeup-us", type=int, default=1999,
+                    help="Largest acceptable wakeup delay, below the 2000 us period")
     args = ap.parse_args()
+    if not 0 <= args.max_wakeup_us < 2000:
+        ap.error("--max-wakeup-us must be in 0..1999")
 
     profile = f"CONCURRENT_{args.load.upper()}" if args.load else "BASELINE_4K30_DESKTOP"
     ts = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -58,10 +95,10 @@ def main():
         time.sleep(0.6)
 
     # Reset steady-state hardware IRQ & PI-boost counters so boot artifacts are excluded
-    ssh_cmd(args.ip, "gauntlet-hw reset")
-
-    before_log = run_cmd(REMO + ["--ip", args.ip, "log"]).stdout
-    before_done = before_log.count("[GAUNTLET-DONE]")
+    reset = ssh_cmd(args.ip, "gauntlet-hw reset")
+    marker = re.search(r"\[GAUNTLET-HW\] counters reset t=(\d+)", reset)
+    if not marker:
+        raise SystemExit("Hardware counters did not reset, check firmware and SSH access")
 
     run_cmd(REMO + ["--ip", args.ip, "install", str(ROOT / "zig-out/bin/gauntlet_worker.rapp")])
     run_cmd(REMO + ["--ip", args.ip, "install", str(ROOT / "zig-out/bin/rtos_gauntlet.rapp")])
@@ -72,21 +109,11 @@ def main():
     while time.monotonic() < deadline:
         time.sleep(0.5)
         log = run_cmd(REMO + ["--ip", args.ip, "log"]).stdout
-        if log.count("[GAUNTLET-DONE]") > before_done:
-            for ln in log.splitlines():
-                for tag in (
-                    "[GAUNTLET-SEL4]",
-                    "[GAUNTLET-TM]",
-                    "[GAUNTLET-CYCLIC]",
-                    "[GAUNTLET-RTTESTS]",
-                    "[GAUNTLET-WCET]",
-                    "[GAUNTLET-DONE]",
-                ):
-                    if tag in ln:
-                        glines[tag] = ln
+        glines = current_run(log, marker.group(1))
+        if "[GAUNTLET-DONE]" in glines:
             break
     else:
-        raise SystemExit(f"ERROR: rtos_gauntlet exceeded 25s timeout under profile={profile}")
+        raise SystemExit(f"ERROR: rtos_gauntlet exceeded 35s timeout under profile={profile}")
 
     hw_line = ssh_cmd(args.ip, "gauntlet-hw").strip()
     sel4 = parse_kv(glines.get("[GAUNTLET-SEL4]", ""))
@@ -138,9 +165,7 @@ def main():
         f"      Min={cyc.get('min_us')} us | P50={cyc.get('p50_us')} us | Avg={cyc.get('avg_us')} us | "
         f"P99={cyc.get('p99_us')} us | P99.9={cyc.get('p999_us')} us | Max={cyc_max} us"
     )
-    print(
-        f"      Reference (PREEMPT_RT Linux on Pi 2B): Idle Max 30-70 us | Loaded Max 50-200 us"
-    )
+    print(f"      Wakeup budget={args.max_wakeup_us} us, one period=2000 us")
     print(
         f"    pi_stress (Mars Pathfinder, Core 2, Low=2/Med=1/High=0):"
     )
@@ -186,18 +211,20 @@ def main():
     print(thin)
     print("  SECTION 4: RT-BENCH / TACLEBENCH MULTI-CORE WCET INTERFERENCE ANALYSIS")
     print(f"    Workload   : 300 frames (12x12 Q16 MatMul + 64-tap FIR + 4 KiB CRC32), 20-frame warmup")
-    print(f"    Isolated   : Avg={wcet.get('iso_avg_us')} us | WCET={wcet.get('iso_wcet_us')} us | Rate={int(wcet.get('fps', 0)):,} frames/s")
-    print(f"    Contended  : Avg={wcet.get('load_avg_us')} us | WCET={wcet.get('load_wcet_us')} us | Peer Bus Load={wcet.get('thrash_mb')} MiB L2/DRAM")
+    print(f"    Isolated   : Avg={wcet.get('iso_avg_us')} us | Observed max={wcet.get('iso_wcet_us')} us | Rate={int(wcet.get('fps', 0)):,} frames/s")
+    print(f"    Contended  : Avg={wcet.get('load_avg_us')} us | Observed max={wcet.get('load_wcet_us')} us | Peer Bus Load={wcet.get('thrash_mb')} MiB L2/DRAM")
     print(f"    Result     : Interference Ratio={ratio:.2f}x | Hard Deadline Misses (2000 us)={misses}/300")
 
     pi_ok = (pi_boosts >= 15)
-    overall = done_ok and pi_ok and (misses == 0)
+    timing_ok = timing_passes(cyc, wcet, hw, args.max_wakeup_us)
+    throughput_ok = all(value > 0 for _, value in tm_rows)
+    overall = done_ok and pi_ok and timing_ok and throughput_ok
     print(sep)
     print(
         f"  QUALIFICATION VERDICT ({profile}): "
         f"{'PASS (ALL ACCEPTANCE CRITERIA MET)' if overall else 'FAIL (SEE CRITERIA)'}"
     )
-    print(f"    [Criteria: suites_ok={done_ok}, real_pi_boosts={pi_boosts}>=15, deadline_misses={misses}==0]")
+    print(f"    [Criteria: suites_ok={done_ok}, real_pi_boosts={pi_boosts}>=15, timing_ok={timing_ok}, wakeup_limit_us={args.max_wakeup_us}, throughput_ok={throughput_ok}]")
     print(sep)
     if not overall:
         raise SystemExit(1)

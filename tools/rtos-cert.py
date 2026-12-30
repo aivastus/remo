@@ -24,10 +24,10 @@ def run_cmd(cmd, check=True):
 
 def ssh_cmd(ip, remote_cmd):
     res = subprocess.run(
-        ["ssh", "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null", "-o", "LogLevel=ERROR", f"remox@{ip}", remote_cmd],
+        ["ssh", "-o", "StrictHostKeyChecking=yes", "-o", "BatchMode=yes", "-o", "LogLevel=ERROR", f"remox@{ip}", remote_cmd],
         capture_output=True,
         text=True,
-        timeout=15,
+        check=True, timeout=15,
     )
     return res.stdout
 

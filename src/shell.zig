@@ -460,7 +460,9 @@ pub fn execute(cmdline: []const u8, ctx: *const ShellCtx, out: []u8) ShellResult
     if (std.mem.eql(u8, cmd, "gauntlet-hw")) {
         if (std.mem.eql(u8, rest, "reset")) {
             sched.resetGauntletHw();
-            return .{ .text = copyOut(out, "[GAUNTLET-HW] counters reset\n") };
+            const timestamp = hw.nowUs();
+            log_mod.logFmt("[GAUNTLET-START] t={d}", .{timestamp});
+            return .{ .text = std.fmt.bufPrint(out, "[GAUNTLET-HW] counters reset t={d}\n", .{timestamp}) catch out[0..0] };
         }
         return .{ .text = sched.formatGauntletHw(out) };
     }

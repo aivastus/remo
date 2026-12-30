@@ -96,6 +96,8 @@ with tempfile.TemporaryDirectory() as tmp:
                 proc.kill()
     log = serial.read_text(errors="replace") if serial.exists() else ""
     print(log[-1600:])
+    if "REMO-NET: disabled" not in log:
+        raise SystemExit("Expected the default image to disable UDP control without a boot card")
     values = [int(x, 16) for x in re.findall(r"(?m)^[0-9a-f]+: (?:0x)?([0-9a-f]+)", result)]
     print(dict(zip(names, values)))
     if not all(token in log for token in ("mask=0x0F", "4/4 cores ONLINE", "fib(20)=6765")) or not any(
